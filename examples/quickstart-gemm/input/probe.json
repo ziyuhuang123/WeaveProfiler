@@ -1,0 +1,11 @@
+{
+  "kernel": "tiled_gemm",
+  "sources": {
+    "kernel.cu": "sha256:c0032d9fa8f53bdabd8e404989e99e9831688b3ffe6c9bf7e2cb5590a9f13099"
+  },
+  "regions": [
+    {"name": "init_accum", "file": "kernel.cu", "lines": [19, 25]},
+    {"name": "gemm_stage", "file": "kernel.cu", "lines": [28, 62], "role": "gemm"},
+    {"name": "store",      "file": "kernel.cu", "lines": [65, 75]}
+  ]
+}

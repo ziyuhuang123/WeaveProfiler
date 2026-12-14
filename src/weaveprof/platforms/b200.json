@@ -1,0 +1,59 @@
+{
+  "name": "B200",
+  "vendor": "nvidia",
+  "archs": ["sm_100a", "sm_100f", "sm_100"],
+  "warp_size": 32,
+  "compute_units": 148,
+  "main_instructions": [
+    "UTCQMMA", "UTCMMA", "UTCHMMA", "UTCIMMA", "UTCBGMMA",
+    "HGMMA", "QGMMA", "IGMMA", "BGMMA", "HMMA", "IMMA", "DMMA",
+    "UTMALDG", "UTMASTG", "UTMAREDG", "UBLKCP", "UBLKRED", "UTCCP", "LDGSTS"
+  ],
+  "sync_instructions": ["SYNCS", "BAR", "UTCBAR", "UCGABAR_ARV", "UCGABAR_WAIT"],
+  "stack_instructions": ["LDL", "STL"],
+  "metric_set": "gb10x",
+  "metric_frequency_hz": 100000,
+  "metric_frequency_secondary_hz": 20000,
+  "curves": [
+    {
+      "name": "tensor_active_pct",
+      "metrics": ["Tensor Active [Throughput %]"],
+      "scale": 1.0,
+      "label": "Compute — Tensor Active %",
+      "short": "Compute"
+    },
+    {
+      "name": "sm_active_pct",
+      "metrics": ["SMs Active [Throughput %]"],
+      "label": "Active SMs %",
+      "short": "Active SMs"
+    },
+    {
+      "name": "memory_bw_pct",
+      "metrics": ["DRAM Read Bandwidth [Throughput %]", "DRAM Write Bandwidth [Throughput %]"],
+      "label": "HBM / DRAM Bandwidth (R+W) %",
+      "short": "HBM BW"
+    },
+    {
+      "name": "link_tx_pct",
+      "metrics": ["NVLink TX Requests User Data [Throughput %]", "NVLink TX Responses User Data [Throughput %]"],
+      "label": "NVLink TX (Egress) %",
+      "short": "NVLink TX"
+    },
+    {
+      "name": "link_rx_pct",
+      "metrics": ["NVLink RX Requests User Data [Throughput %]", "NVLink RX Responses User Data [Throughput %]"],
+      "label": "NVLink RX (Ingress) %",
+      "short": "NVLink RX"
+    }
+  ],
+  "unit": {
+    "threads": 2048,
+    "ctas": 32,
+    "registers": 65536,
+    "register_unit": 256,
+    "shared": 233472,
+    "shared_unit": 128,
+    "shared_reserved": 1024
+  }
+}

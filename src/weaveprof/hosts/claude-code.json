@@ -1,0 +1,15 @@
+{
+  "name": "claude-code",
+  "format": "json",
+  "root": null,
+  "root_variable": null,
+  "config": ".claude.json",
+  "mcp_key": "mcpServers",
+  "skill_dir": ".claude/skills",
+  "instructions": null,
+  "instructions_override": null,
+  "restart_needed": null,
+  "restart_note": "not known: the documentation does not say whether a session that is already open picks up a user-level MCP server registered meanwhile. Look at the tool list instead.",
+  "mcp_cli": ["claude", "mcp", "add", "--scope", "user"],
+  "mcp_cli_why": "wp does not write this host's configuration itself: the documentation names this file as where a user-level MCP server is kept but does not name the key an entry goes under, and the file is this host's own state file, with its account in it."
+}

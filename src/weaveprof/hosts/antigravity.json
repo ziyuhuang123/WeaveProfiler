@@ -1,0 +1,15 @@
+{
+  "name": "antigravity",
+  "format": "json",
+  "root": ".gemini/config",
+  "root_variable": null,
+  "config": "mcp_config.json",
+  "mcp_key": "mcpServers",
+  "skill_dir": "skills",
+  "instructions": null,
+  "instructions_override": null,
+  "restart_needed": null,
+  "restart_note": "not known: on the command-line version a person can reload from its own MCP screen; for the app and the editor the documentation does not say.",
+  "mcp_cli": null,
+  "mcp_cli_why": null
+}

@@ -1,0 +1,4 @@
+{
+  "build": ["nvcc -arch=native --shared -Xcompiler -fPIC -O3 kernel.cu -o libgemm.so"],
+  "run": ["python3", "run_once.py"]
+}

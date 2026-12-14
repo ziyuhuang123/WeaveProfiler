@@ -1,0 +1,245 @@
+"""Access: the `weaveprof` command-line interface.
+
+Responsible for: parsing arguments, delegating each command to its underlying
+function, printing the result, and returning the exit status.
+Not responsible for: business logic or environment preparation.
+
+Exit statuses 0..3 match `ExitCode` (0 pass, 1 agent-fixable, 2 stop/user,
+3 internal error). Argument parse errors exit with 64 (`USAGE_ERROR`).
+"""
+
+import argparse
+import json
+import sys
+import traceback
+from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import NoReturn
+
+from weaveprof import doctor, hosts, install, pipeline, seal
+from weaveprof.export import Selection
+from weaveprof.formats import paths
+from weaveprof.formats.feedback import Feedback, Rejected
+from weaveprof.formats.vocab import ExitCode, HardwareMode
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point of the `weaveprof` command; returns the exit status."""
+    args = _parser().parse_args(argv)
+    try:
+        return args.run(args)
+    except Exception as error:
+        traceback.print_exc()
+        print(f"weaveprof: internal error: {type(error).__name__}: {error}", file=sys.stderr)
+        return ExitCode.INTERNAL
+
+
+MATCHES = (
+    "{out_dir} matches its seal: nothing inside it has changed, and neither have the "
+    "source files it names, since that seal was written. That is what can be said - not "
+    "that a measurement produced these bytes."
+)
+
+# Exit status for CLI parse errors, kept distinct from ExitCode 0..3.
+USAGE_ERROR = 64
+
+
+def _version() -> str:
+    """Installed distribution version, or an explicit message when run off PYTHONPATH."""
+    try:
+        return version("weaveprof")
+    except PackageNotFoundError:
+        return "unknown: the engine is on PYTHONPATH here, not installed"
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(USAGE_ERROR, f"{self.prog}: error: {message}\n")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog="weaveprof", description="In-kernel timelines for GPU kernels.")
+    parser.add_argument("--version", action="version", version=_version())
+    commands = parser.add_subparsers(metavar="command", required=True)
+
+    cmd = commands.add_parser("profile", help="profile one kernel; the last output line is JSON")
+    cmd.add_argument("source_dir", type=Path, help="the kernel's source; read and copied only")
+    cmd.add_argument("input_dir", type=Path, help="run.json, probe.json and what they need")
+    cmd.add_argument("--hardware", required=True, choices=[m.value for m in HardwareMode])
+    cmd.add_argument("--out", type=Path, help="artifact directory")
+    cmd.set_defaults(run=_profile)
+
+    cmd = commands.add_parser(
+        "plan",
+        help="validate probe/run inputs and compute AST probe sites offline",
+    )
+    cmd.add_argument("source_dir", type=Path, help="the kernel's source; read only")
+    cmd.add_argument(
+        "input_dir",
+        type=Path,
+        help="directory holding probe.json (and optional run.json)",
+    )
+    cmd.add_argument(
+        "--diff",
+        action="store_true",
+        help="include unified diff of instrumented source in the JSON output",
+    )
+    cmd.set_defaults(run=_plan)
+
+    cmd = commands.add_parser("doctor", help="report facts about this machine, as one JSON line")
+    cmd.set_defaults(run=_doctor)
+
+    cmd = commands.add_parser("verify", help="check the seal of an artifact directory")
+    cmd.add_argument("out_dir", type=Path)
+    cmd.add_argument(
+        "source_dir",
+        type=Path,
+        help="where the sources the seal names live; required so that 0 means both halves",
+    )
+    cmd.set_defaults(run=_verify)
+
+    cmd = commands.add_parser("trace", help="export a Perfetto trace again from kept records")
+    cmd.add_argument("out_dir", type=Path)
+    which = cmd.add_mutually_exclusive_group(required=True)
+    which.add_argument("--sm", type=_int_list, help="SMs to export in detail, e.g. 3,17")
+    which.add_argument("--cta", type=_int_list, help="CTAs to export in detail")
+    cmd.add_argument("--gpu", type=int, default=0)
+    cmd.add_argument(
+        "--out",
+        type=Path,
+        help="trace file to write; the default is in this directory, never in <out_dir>",
+    )
+    cmd.set_defaults(run=_trace)
+
+    cmd = commands.add_parser("clean", help="empty the default run directory")
+    cmd.set_defaults(run=_clean)
+
+    cmd = commands.add_parser("mcp", help="serve MCP; started by the agent host")
+    cmd.set_defaults(run=_mcp)
+
+    cmd = commands.add_parser("install", help="register skill and MCP server")
+    cmd.add_argument("--agent", required=True, choices=list(hosts.known()))
+    cmd.add_argument("--system", action="store_true", help="system level; not supported")
+    cmd.set_defaults(run=_install)
+    return parser
+
+
+def _int_list(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split(","))
+
+
+def _profile(args: argparse.Namespace) -> int:
+    result = pipeline.profile(
+        args.source_dir, args.input_dir, HardwareMode(args.hardware), args.out
+    )
+    print(result.line())
+    return result.code
+
+
+def _plan(args: argparse.Namespace) -> int:
+    """Validate inputs and compute the read-only AST instrumentation plan offline."""
+    try:
+        answer = pipeline.plan_inputs(
+            args.source_dir, args.input_dir, include_diff=bool(args.diff)
+        )
+    except Rejected as refused:
+        code = (
+            ExitCode.STOP
+            if any(problem.who == "user" for problem in refused.problems)
+            else ExitCode.AGENT_CAN_FIX
+        )
+        feedback = Feedback(code=code, problems=refused.problems, next=refused.next)
+        print(feedback.model_dump_json(by_alias=True))
+        return code
+    print(json.dumps(answer, separators=(",", ":")))
+    return ExitCode.PASS
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    print(doctor.line(doctor.doctor()))
+    return ExitCode.PASS
+
+
+def _verify(args: argparse.Namespace) -> int:
+    """Check whether an artifact directory still matches its seal and exit with its code."""
+    try:
+        answer = seal.verify(args.out_dir, args.source_dir)
+    except Rejected as refused:
+        for problem in refused.problems:
+            print(problem.what, file=sys.stderr)
+        print(refused.next, file=sys.stderr)
+        return ExitCode.STOP
+    print(answer.why or MATCHES.format(out_dir=args.out_dir))
+    print(answer.model_dump_json(by_alias=True))
+    return answer.code
+
+
+def _trace(args: argparse.Namespace) -> int:
+    """Export a Perfetto trace from kept records in an artifact directory."""
+    shown = Selection(sms=args.sm, ctas=args.cta)
+    effective = args.out if args.out is not None else Path(pipeline._trace_name(args.gpu, shown))
+    try:
+        inside = paths.is_inside(effective, args.out_dir)
+    except (OSError, RuntimeError) as error:
+        print(f"weaveprof trace: invalid output path ({effective}): {error}", file=sys.stderr)
+        return ExitCode.STOP
+    if inside:
+        print(
+            f"weaveprof trace: output path ({effective}) must not point inside the sealed "
+            f"artifact directory ({args.out_dir}); pass --out outside it.",
+            file=sys.stderr,
+        )
+        return ExitCode.STOP
+    try:
+        answer = pipeline.export_trace(args.out_dir, args.gpu, shown, args.out)
+    except Rejected as refused:
+        for problem in refused.problems:
+            print(problem.what, file=sys.stderr)
+        print(refused.next, file=sys.stderr)
+        return ExitCode.STOP
+    print(f"{answer['path']}  {answer['bytes']} bytes")
+    print(json.dumps(answer, separators=(",", ":")))
+    return ExitCode.PASS
+
+
+def _clean(args: argparse.Namespace) -> int:
+    freed, refused = pipeline.clean()
+    if refused is not None:
+        print(refused, file=sys.stderr)
+        return ExitCode.STOP
+    print(f"{freed} bytes freed")
+    return ExitCode.PASS
+
+
+def _mcp(args: argparse.Namespace) -> int:
+    """Serve MCP over stdio; exit 2 cleanly when the optional MCP SDK is absent."""
+    try:
+        from weaveprof import mcp_server
+    except ImportError as error:
+        if install.engine_s_own(error):
+            raise
+        print(
+            f"weaveprof mcp: the MCP server cannot be served here: {error}. Its own "
+            f"packages are an extra, because profiling does not need them. Install them "
+            f"and start the server again:\n\n    {install.WITH_MCP}",
+            file=sys.stderr,
+        )
+        return ExitCode.STOP
+
+    mcp_server.serve()
+    return ExitCode.PASS
+
+
+def _install(args: argparse.Namespace) -> int:
+    """Register skill and MCP server with an agent host."""
+    try:
+        for line in install.install(args.agent, args.system):
+            print(line)
+    except install.Refused as refused:
+        for line in refused.done:
+            print(line)
+        print(f"weaveprof install: {refused}", file=sys.stderr)
+        return ExitCode.STOP
+    return ExitCode.PASS

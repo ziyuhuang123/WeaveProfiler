@@ -1,0 +1,142 @@
+"""Two of the three structure rules of Spec 9, checked on the source text.
+
+- Capability modules do not call each other: a module imports only from
+  layers below its own, and capability modules do not import each other.
+- Capability and orchestration modules name no device, vendor or frontend.
+
+The third rule, one implementation per concept, cannot be checked by a
+test; it is a matter for review.
+"""
+
+import ast
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+import weaveprof
+from weaveprof.formats import artifacts
+
+ROOT = Path(weaveprof.__file__).parent
+
+DESCRIPTIONS = {"formats", "model", "frontends", "platforms", "hosts"}
+CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal"}
+ORCHESTRATION = {"pipeline", "doctor"}
+ACCESS = {"cli", "mcp_server", "install"}
+IN_KERNEL = {"recorders", "runonce"}
+
+# Names of devices, vendors, vendor tools and kernel languages: the ones in
+# use now and the ones on the roadmap (Spec 4.2). Short ones match as words.
+SPECIFIC_NAMES = re.compile(
+    r"cuda|cupti|cuobjdump|nvidia|nvcc|nvdisasm|nsys|h20|b300|sm_90|hgmma|qgmma|tree.?sitter"
+    r"|triton|cutedsl|rocm|rocprof|mi308|\b(amd|hip|ptx|sass)\b",
+    re.IGNORECASE,
+)
+
+
+def _imported(path: Path) -> set[str]:
+    """Top-level weaveprof modules that the file at `path` imports."""
+    found = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.ImportFrom):
+            # A relative import would hide the module name from this test.
+            assert node.level == 0, f"relative import in {path}"
+            parts = node.module.split(".")
+            if parts[0] == "weaveprof":
+                found.update(parts[1:2] or [alias.name for alias in node.names])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] == "weaveprof":
+                    found.update(parts[1:2])
+    return found
+
+
+def _files(layer: set[str]) -> list[Path]:
+    files = []
+    for name in sorted(layer):
+        single = ROOT / f"{name}.py"
+        files += [single] if single.exists() else sorted((ROOT / name).rglob("*.py"))
+    return files
+
+
+def test_every_module_belongs_to_a_layer():
+    present = {path.stem for path in ROOT.iterdir() if not path.name.startswith("_")}
+    assert present == DESCRIPTIONS | CAPABILITIES | ORCHESTRATION | ACCESS | IN_KERNEL
+
+
+@pytest.mark.parametrize("path", _files(DESCRIPTIONS), ids=lambda p: str(p.relative_to(ROOT)))
+def test_descriptions_import_only_descriptions_and_the_layer_below(path):
+    assert _imported(path) <= DESCRIPTIONS | IN_KERNEL
+
+
+@pytest.mark.parametrize("path", _files(CAPABILITIES), ids=lambda p: p.stem)
+def test_capabilities_do_not_import_each_other(path):
+    own_package = path.relative_to(ROOT).parts[0]
+    assert _imported(path) - {own_package} <= DESCRIPTIONS
+
+
+@pytest.mark.parametrize("path", _files(ORCHESTRATION), ids=lambda p: p.stem)
+def test_orchestration_does_not_import_access(path):
+    assert _imported(path) <= DESCRIPTIONS | CAPABILITIES
+
+
+# ACCESS is in this list: 0 hits across `cli`, `mcp_server` and `install`.
+#
+# IN_KERNEL is deliberately outside, and that is a fact about the layer rather than an
+# exemption: it is CUDA source and the PTX it needs, so the names this pattern bans are
+# the names that layer is written in - [measured] 28 hits there (`cuda` 23, `nvcc` 5),
+# every one of them in a legitimate place. A ban that fires where the code is right
+# teaches the next person to silence it.
+#
+# And `b300` is already in the pattern above: the next device's name cannot reach these
+# layers without this test going red, so nothing needs adding here when it arrives.
+@pytest.mark.parametrize(
+    "path",
+    _files(CAPABILITIES | ORCHESTRATION | ACCESS | {"model"}),
+    ids=lambda p: str(p.relative_to(ROOT)),
+)
+def test_no_device_or_frontend_names_above_the_descriptions(path):
+    # The whole match of each hit, not `findall`: the pattern has a group in it, so
+    # `findall` returns that group and a hit outside it comes back as an empty string -
+    # [measured] the failure then read `assert [''] == []` and named nothing, leaving
+    # whoever hit it to go and read the pattern. A gate that fires without saying what
+    # it found costs the reader the trip this layer exists to save them.
+    found = sorted({match.group(0) for match in SPECIFIC_NAMES.finditer(path.read_text())})
+    assert found == [], f"{path.relative_to(ROOT)} names {found}"
+
+
+@pytest.mark.parametrize(
+    "path", _files(IN_KERNEL), ids=lambda p: str(p.relative_to(ROOT))
+)
+def test_in_kernel_layer_imports_nothing_of_weaveprof(path):
+    """The lowest layer: nothing below it to take from."""
+    assert _imported(path) == set()
+
+
+def test_the_helper_library_and_the_engine_spell_the_records_file_the_same():
+    """The one artifact name that cannot come from a constant, held equal by a test.
+
+    The helper library writes `records.bin` in its run directory and the engine reads it
+    from there and copies it into the artifacts, so the two must agree. They cannot share
+    the constant: the helper runs inside the program under test and may import nothing of
+    weaveprof, which the test below pins. So the agreement is checked here instead, and
+    this is the test that fails if either side is renamed alone.
+    """
+    source = (ROOT / "runonce" / "__init__.py").read_text()
+    assert f'"{artifacts.RECORDS}"' in source, (
+        f"the helper library no longer writes {artifacts.RECORDS}; the engine reads that "
+        "name from its run directory and cannot ask it for the name"
+    )
+
+
+def test_helper_library_uses_only_the_standard_library():
+    tree = ast.parse((ROOT / "runonce" / "__init__.py").read_text())
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            modules.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Import):
+            modules.update(alias.name.split(".")[0] for alias in node.names)
+    assert modules <= sys.stdlib_module_names

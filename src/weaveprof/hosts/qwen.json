@@ -1,0 +1,15 @@
+{
+  "name": "qwen",
+  "format": "json",
+  "root": ".qwen",
+  "root_variable": "QWEN_HOME",
+  "config": "settings.json",
+  "mcp_key": "mcpServers",
+  "skill_dir": "skills",
+  "instructions": null,
+  "instructions_override": null,
+  "restart_needed": false,
+  "restart_note": "a user-level registration takes effect in an interactive session as it stands; this is the documentation's answer, not a measured one.",
+  "mcp_cli": null,
+  "mcp_cli_why": null
+}

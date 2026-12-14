@@ -1,0 +1,15 @@
+{
+  "name": "codex",
+  "format": "toml",
+  "root": ".codex",
+  "root_variable": "CODEX_HOME",
+  "config": "config.toml",
+  "mcp_key": "mcp_servers",
+  "skill_dir": null,
+  "instructions": "AGENTS.md",
+  "instructions_override": "AGENTS.override.md",
+  "restart_needed": null,
+  "restart_note": "not known: the documentation says to restart the desktop application or the editor extension, and does not say anything about the command line.",
+  "mcp_cli": null,
+  "mcp_cli_why": null
+}
