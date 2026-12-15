@@ -1330,9 +1330,11 @@ def test_corrupted_launch_json_ino_still_reads_and_cleans_while_replacement_is_r
     # Replace directory on disk -> brand-new inode; plant forged OWNER_FILE + marker file.
     import shutil
 
+    replacement = tmp_path / "replacement_dir"
+    os.mkdir(replacement, 0o700)  # allocate before rmtree so ext4 cannot recycle rec_rep.ino
+    os.chmod(replacement, 0o700)
     shutil.rmtree(rec_rep.path)
-    os.mkdir(rec_rep.path, 0o700)
-    os.chmod(rec_rep.path, 0o700)
+    os.replace(replacement, rec_rep.path)
     new_st = os.lstat(rec_rep.path)
     assert new_st.st_ino != rec_rep.ino
     (rec_rep.path / "keep.txt").write_text("replaced dir")
@@ -1487,9 +1489,11 @@ def test_cleanup_collector_tmp_enforces_run_binding_symlinks_and_post_rmtree_ide
     real_rmtree = capture.shutil.rmtree
 
     def swap_during_rmtree(path, ignore_errors=False):
+        replacement = tmp_path / "swapped_new_inode"
+        os.mkdir(replacement, 0o700)  # allocate before rmtree so ext4 cannot recycle swap_rec.ino
+        os.chmod(replacement, 0o700)
         real_rmtree(path, ignore_errors=True)
-        os.mkdir(path, 0o700)  # recreated with a DIFFERENT inode
-        os.chmod(path, 0o700)
+        os.replace(replacement, path)
 
     monkeypatch.setattr(capture.shutil, "rmtree", swap_during_rmtree)
     capture._cleanup_collector_tmp(swap_rec, sudo_cleanup=True)
