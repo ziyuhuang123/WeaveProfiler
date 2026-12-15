@@ -13,7 +13,7 @@ fact the engine measures (UI 2.2).
 
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
@@ -21,7 +21,7 @@ from pydantic import Field, StringConstraints, field_validator
 
 from weaveprof.formats._base import Strict
 from weaveprof.formats.feedback import Problem, Rejected, pointer, read_json, validate
-from weaveprof.formats.vocab import Action, Check
+from weaveprof.formats.vocab import Action, Check, StrEnum
 
 FILE_NAME = "probe.json"
 
@@ -30,6 +30,17 @@ _WARP_SPEC = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
 MAX_WARP_INDEX = 255
 Sha256 = Annotated[str, StringConstraints(pattern=_SHA256)]
 Name = Annotated[str, StringConstraints(min_length=1)]
+Category = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
+
+
+class WarpRoleState(StrEnum):
+    """Five-state classification of a warp lane's diagnostic observability."""
+
+    ACTIVE = "active"
+    IDLE = "idle"
+    UNOBSERVED = "unobserved"
+    INACTIVE_PATH = "inactive_path"
+    MISSING = "missing"
 
 
 class FileLine(Strict):
@@ -66,6 +77,7 @@ class Region(Strict):
     lines: tuple[int, int]  # first and last line, both included
     role: Name | None = None  # a label for the group of warps that run it
     waiting: bool = False  # true when the region does nothing but wait
+    category: Category | None = None  # optional semantic category (compute, memory, sync, wait)
 
     @field_validator("lines")
     @classmethod
@@ -218,74 +230,80 @@ def resolve_warp_roles(
     executed_region_indices: Mapping[int, Sequence[int]],
     region_durations: Mapping[tuple[int, int], float] | None = None,
     active_issue_warps: Mapping[int, str] | None = None,
+    *,
+    active_wait_warps: Mapping[int, str] | None = None,
+    observed_warps: Collection[int] | None = None,
+    unreliable_warps: Collection[int] | None = None,
+    inactive_path_warps: Collection[int] | None = None,
 ) -> dict[int, str]:
-    """Resolve a display role name for every warp lane `0..warps_per_cta - 1`.
+    """Resolve a five-state display role name for every warp lane `0..warps_per_cta - 1`.
 
-    Three-tier resolution per warp `w`:
-    1. Explicit `probe.warp_roles` (raises `ValueError` if any declared warp is >= `warps_per_cta`).
-    2. Deduplicated, order-preserving `Region.role` values from regions executed by `w`
-       (joined with `"/"` when multiple roles appear).
-    3. Smart fallback when neither is declared:
-       - no regions, but `active_issue_warps[w]` present -> that async op name;
-       - no regions and no async issues -> `"idle"`;
-       - all active warps share identical executed region sets (uniform kernel) -> `""`;
-       - differentiated warps -> non-waiting region with largest cumulative duration
-         (or first executed when `region_durations` is None; falls back to waiting
-         regions when all executed regions are waiting).
+    1. Explicit `probe.warp_roles` (only explicit `"idle"` yields `idle`).
+    2. Executed regions: uniform kernels return the single shared `Region.role` or `""`
+       (never `"/"`-joining multiple roles); differentiated kernels join `Region.role`
+       values or pick the dominant non-waiting region name.
+    3. No executed regions: active async issue/wait name, else `missing` (absent anchor
+       or unreliable), `inactive_path`, or `unobserved` (never auto-labeled `"idle"`).
     """
     explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=warps_per_cta)
-    issues = active_issue_warps or {}
+    issues, waits = active_issue_warps or {}, active_wait_warps or {}
+    observed = {int(w) for w in observed_warps} if observed_warps is not None else None
+    unreliable = {int(w) for w in unreliable_warps} if unreliable_warps is not None else set()
+    inactive = {int(w) for w in inactive_path_warps} if inactive_path_warps is not None else set()
     n_regions = len(probe.regions)
-    executed: dict[int, tuple[int, ...]] = {}
-    for w in range(warps_per_cta):
-        ordered: list[int] = []
-        seen_idx: set[int] = set()
-        for raw_idx in executed_region_indices.get(w, ()):
-            idx = int(raw_idx)
-            if 0 <= idx < n_regions and idx not in seen_idx:
-                seen_idx.add(idx)
-                ordered.append(idx)
-        executed[w] = tuple(ordered)
-
-    active_sigs: set[tuple[frozenset[int], str]] = set()
-    for w in range(warps_per_cta):
-        if executed[w]:
-            active_sigs.add((frozenset(executed[w]), ""))
-        elif issues.get(w):
-            active_sigs.add((frozenset(), str(issues[w])))
+    executed = {
+        w: tuple(
+            dict.fromkeys(
+                int(i) for i in executed_region_indices.get(w, ()) if 0 <= int(i) < n_regions
+            )
+        )
+        for w in range(warps_per_cta)
+    }
+    active_sigs = {
+        (frozenset(executed[w]), "", "")
+        if executed[w]
+        else (frozenset(), str(issues[w]), "")
+        if issues.get(w)
+        else (frozenset(), "", str(waits[w]))
+        for w in range(warps_per_cta)
+        if executed[w] or issues.get(w) or waits.get(w)
+    }
     differentiated = len(active_sigs) > 1
 
     resolved: dict[int, str] = {}
     for w in range(warps_per_cta):
         if w in explicit:
             resolved[w] = explicit[w]
-            continue
-        reg_indices = executed[w]
-        roles_seen: list[str] = []
-        for idx in reg_indices:
-            role = probe.regions[idx].role
-            if role and role not in roles_seen:
-                roles_seen.append(role)
-        if roles_seen:
-            resolved[w] = "/".join(roles_seen)
-            continue
-        if not reg_indices:
-            issue_name = issues.get(w)
-            resolved[w] = str(issue_name) if issue_name else "idle"
-            continue
-        if not differentiated:
-            resolved[w] = ""
-            continue
-        non_waiting = [idx for idx in reg_indices if not probe.regions[idx].waiting]
-        pool = non_waiting if non_waiting else list(reg_indices)
-        if region_durations is not None:
-            best = max(
-                pool,
-                key=lambda idx: (float(region_durations.get((w, idx), 0.0)), -pool.index(idx)),
-            )
+        elif not executed[w]:
+            if issues.get(w):
+                resolved[w] = str(issues[w])
+            elif waits.get(w):
+                resolved[w] = str(waits[w])
+            elif (observed is not None and w not in observed) or w in unreliable:
+                resolved[w] = WarpRoleState.MISSING.value
+            elif w in inactive:
+                resolved[w] = WarpRoleState.INACTIVE_PATH.value
+            else:
+                resolved[w] = WarpRoleState.UNOBSERVED.value
         else:
-            best = pool[0]
-        resolved[w] = probe.regions[best].name
+            roles_seen = list(
+                dict.fromkeys(probe.regions[i].role for i in executed[w] if probe.regions[i].role)
+            )
+            if not differentiated:
+                resolved[w] = roles_seen[0] if len(roles_seen) == 1 else ""
+            elif roles_seen:
+                resolved[w] = "/".join(roles_seen)
+            else:
+                pool = [i for i in executed[w] if not probe.regions[i].waiting] or list(executed[w])
+                best = (
+                    max(
+                        pool,
+                        key=lambda i: (float(region_durations.get((w, i), 0.0)), -pool.index(i)),
+                    )
+                    if region_durations is not None
+                    else pool[0]
+                )
+                resolved[w] = probe.regions[best].name
     return resolved
 
 

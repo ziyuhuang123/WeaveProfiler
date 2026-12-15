@@ -487,3 +487,131 @@ def test_entry_that_opens_with_a_stray_conditional_offers_no_position():
     (found,) = problems("stray_kernel", [f], [(f, "stray_work")])
     assert found.measured["line"] == line(f, "stray_call-1")
     assert "does not line up with its braces" in found.what
+
+
+def test_dependent_template_member_calls_and_typename_ctor_plan_across_files(tmp_path):
+    """`.template` / `->template` calls (structured bindings, complex template args,
+    and `typename T::Op{}` call arguments) resolve across files and wrap cleanly."""
+    epilogue_src = (
+        "struct CollectiveEpilogue {\n"
+        "    struct CopyOpT2R {};\n"
+        "    template <bool IsOverlappingAccum>\n"
+        "    __device__ auto store(int args) {\n"
+        "        int out = args + 1;\n"
+        "        return out;\n"
+        "    }\n"
+        "};\n"
+    )
+    helpers_src = (
+        "struct Scheduler {\n"
+        "    template <bool IsSplitK, class CopyOp>\n"
+        "    __device__ void fixup(CopyOp op) {\n"
+        "        (void)op;\n"
+        "    }\n"
+        "};\n"
+        "struct Mask {\n"
+        "    template <bool SeqlenkMask, bool Causal, bool Local>\n"
+        "    __device__ void apply(int tSrS, int m_block, int n_block) {\n"
+        "        int sum = tSrS + m_block + n_block;\n"
+        "        (void)sum;\n"
+        "    }\n"
+        "};\n"
+        "struct Helper {\n"
+        "    template <class T>\n"
+        "    __device__ void method(T args) {\n"
+        "        T v = args;\n"
+        "        (void)v;\n"
+        "    }\n"
+        "};\n"
+    )
+    kernel_src = (
+        "struct UniversalKernel {\n"
+        "    __device__ void operator()(\n"
+        "        CollectiveEpilogue& collective_epilogue,\n"
+        "        Scheduler& scheduler,\n"
+        "        Mask& mask,\n"
+        "        Helper* ptr,\n"
+        "        int args,\n"
+        "        int tSrS,\n"
+        "        int m_block,\n"
+        "        int n_block\n"
+        "    ) {\n"
+        "        for (int iter = 0; iter < 2; ++iter) {\n"
+        "            auto [load_state_next, store_state_next, acc_state_next] =\n"
+        "                collective_epilogue.template store<IsOverlappingAccum>(args);\n"
+        "            scheduler.template fixup<IsSplitK>("
+        "typename CollectiveEpilogue::CopyOpT2R{});\n"
+        "            scheduler.template fixup<false>("
+        "typename CollectiveEpilogue::CopyOpT2R{});\n"
+        "            mask.template apply<\n"
+        "                true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local\n"
+        "            >(tSrS, m_block, n_block);\n"
+        "            ptr->template method<int>(args);\n"
+        "        }\n"
+        "    }\n"
+        "};\n"
+    )
+    (tmp_path / "epilogue.cuh").write_text(epilogue_src, encoding="utf-8")
+    (tmp_path / "helpers.cuh").write_text(helpers_src, encoding="utf-8")
+    (tmp_path / "kernel.cuh").write_text(kernel_src, encoding="utf-8")
+
+    spec = ProbeSpec.model_validate(
+        {
+            "kernel": "device_kernel",
+            "entry": {"file": "kernel.cuh", "line": 2},
+            "sources": {
+                "kernel.cuh": HASH,
+                "epilogue.cuh": HASH,
+                "helpers.cuh": HASH,
+            },
+            "regions": [
+                {"name": "store_body", "file": "epilogue.cuh", "lines": [5, 5]},
+                {"name": "fixup_body", "file": "helpers.cuh", "lines": [4, 4]},
+                {"name": "apply_body", "file": "helpers.cuh", "lines": [10, 10]},
+                {"name": "method_body", "file": "helpers.cuh", "lines": [17, 17]},
+                # Enclosing loop containing `scheduler.template fixup<...>(typename T::Op{})`
+                {"name": "outer_loop", "file": "kernel.cuh", "lines": [12, 21]},
+            ],
+        }
+    )
+    result = inject.plan(spec, tmp_path)
+    by_fn = {sc.function: sc for sc in result.scopes}
+    assert set(by_fn) == {"operator()", "store", "fixup", "apply", "method"}
+    assert by_fn["operator()"].is_kernel_entry is True
+    assert by_fn["operator()"].call_sites == ((13, 14), (15, 15), (16, 16), (17, 19), (20, 20))
+    assert by_fn["fixup"].called_from == 2
+    for callee in ("store", "apply", "method"):
+        assert by_fn[callee].called_from == 1
+
+    # Also verify a region directly on both `typename T::Op{}` call forms succeeds.
+    direct_spec = ProbeSpec.model_validate(
+        {
+            "kernel": "device_kernel",
+            "entry": {"file": "kernel.cuh", "line": 2},
+            "sources": {"kernel.cuh": HASH},
+            "regions": [{"name": "fixup_calls", "file": "kernel.cuh", "lines": [15, 16]}],
+        }
+    )
+    direct = inject.plan(direct_spec, tmp_path)
+    assert len(direct.sites) == 2 and (direct.sites[0].line, direct.sites[1].line) == (15, 16)
+
+    # Controls: genuinely malformed `typename` expressions are still refused.
+    for idx, stmt in enumerate(
+        ("foo(typename 42);", "foo(typename + );", "int x = typename 42;"),
+        start=1,
+    ):
+        bad_file = f"bad_{idx}.cu"
+        (tmp_path / bad_file).write_text(
+            f"__global__ void bad_k() {{\n    {stmt}\n}}\n",
+            encoding="utf-8",
+        )
+        bad_spec = ProbeSpec.model_validate(
+            {
+                "kernel": "bad_k",
+                "sources": {bad_file: HASH},
+                "regions": [{"name": "broken", "file": bad_file, "lines": [2, 2]}],
+            }
+        )
+        with pytest.raises(Rejected) as rejected:
+            inject.plan(bad_spec, tmp_path)
+        assert any("cannot read part of these lines" in p.what for p in rejected.value.problems)

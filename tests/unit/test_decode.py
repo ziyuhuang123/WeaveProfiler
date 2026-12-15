@@ -213,7 +213,13 @@ def test_waits_pair_with_issues_of_their_slot_in_their_cta():
     s = decode.summarize(decode.timeline_of(buffer, 2, PLAN), PLAN, PROBE, None)
     (consumer,) = s["async"][0]["consumers"]
     assert consumer["waits"] == 3 and consumer["unpaired"] == 1
-    assert consumer["in_flight"] == {"mean": 1.0, "max": 2}  # 2-0, 2-1, 2-2
+    assert consumer["in_flight"]["mean"] == 1.0  # 2-0, 2-1, 2-2
+    assert consumer["in_flight"]["max"] == 2
+    assert consumer["in_flight"]["mean_in_flight_at_wait_begin"] == 1.0
+    # Extra unpaired wait on slot 1 -> reconstructed depth is omitted (None) rather than misleading.
+    assert consumer["in_flight"]["mean_depth_while_active"] is None
+    assert consumer["in_flight"]["mean_depth_over_full_window"] is None
+    assert "depth_note" not in consumer["in_flight"]
 
 
 def test_two_regions_that_share_a_begin_nest_the_longer_outside():
@@ -381,10 +387,11 @@ def test_a_wait_shared_by_two_operations_is_counted_once():
     )
     s = decode.summarize(decode.timeline_of(buffer, 2, plan), plan, probe, None)
     by_name = {g["name"]: g for g in s["groups"]}
-    # Warp 0 issued async ops without regions -> group "a"; warp 1 only waited -> "(no phase)".
-    assert by_name["a"]["warps"] == "0" and by_name["a"]["waiting_pct"] is None
-    assert by_name["(no phase)"]["warps"] == "1"
-    assert by_name["(no phase)"]["waiting_pct"] == 50.0  # 100 of 200 ns, counted once (not 100%)
+    # Warp 0 issued async ops without regions, warp 1 only waited -> disambiguated groups.
+    assert by_name["a (warps 0)"]["warps"] == "0"
+    assert by_name["a (warps 0)"]["waiting_pct"] is None
+    assert by_name["a (warps 1)"]["warps"] == "1"
+    assert by_name["a (warps 1)"]["waiting_pct"] == 50.0  # 100 of 200 ns, counted once (not 100%)
 
 
 def test_a_waiting_region_two_levels_inside_another_is_counted_once():
@@ -453,7 +460,11 @@ def test_nesting_and_counting_stay_exact_with_many_warps():
     (consumer,) = s["async"][0]["consumers"]
     # CTA 10000: a key cta * 1e13 + time is near 1e17, where floats are 16 apart: 18 and 20 ns
     # would become one value and the issue would count as before the wait.
-    assert consumer["in_flight"] == {"mean": 0.0, "max": 0}
+    assert consumer["in_flight"]["mean"] == 0.0
+    assert consumer["in_flight"]["max"] == 0
+    assert consumer["in_flight"]["mean_in_flight_at_wait_begin"] == 0.0
+    assert consumer["in_flight"]["mean_depth_while_active"] == 1.0
+    assert consumer["in_flight"]["mean_depth_over_full_window"] == 0.01
 
 
 def test_records_with_ids_not_in_the_plan_are_counted():
@@ -1474,27 +1485,600 @@ def test_groups_share_resolve_warp_roles_for_region_order_and_differentiated_fal
     assert decode._groups(uniform_tl, roleless) == {0: "warps 0-1", 1: "warps 0-1"}
 
 
-def test_groups_separate_async_issuer_only_warps_from_idle_warps_and_keep_explicit_priority():
-    """Warps without regions that emit async issues are grouped by their async op name
-    (matching Panel C and Perfetto tracks), distinct from genuinely idle warps `(no phase)`,
-    while explicit `probe.warp_roles` retains highest priority."""
+def test_groups_separate_async_issuer_and_wait_only_warps_from_unobserved_and_missing():
+    """Warps without regions that emit async issues or async waits keep their own groups
+    (matching Panel C and Perfetto tracks), separated from anchored unobserved warps
+    `(no phase)` and unanchored `missing` warps, while explicit `probe.warp_roles` wins."""
     segs = {
         0: {"records": [(120, ISSUE, 0)], "end": 200},
         1: {"records": [(130, WAIT, 0), (150, WAIT_, 0)], "end": 200},
         2: {"records": [], "end": 200},
+        # segment 3 omitted -> warp 3 has no anchor at all ("missing")
     }
-    tl = decode.timeline_of(make(segs, 3), 3, PLAN)
+    tl = decode.timeline_of(make(segs, 4), 4, PLAN)
     summary = decode.summarize(tl, PLAN, PROBE, None)
     assert [(g["name"], g["warps"]) for g in summary["groups"]] == [
-        ("tile", "0"),
-        ("(no phase)", "1-2"),
+        ("tile (warps 0)", "0"),
+        ("tile (warps 1)", "1"),
+        ("(no phase)", "2"),
+        ("missing", "3"),
     ]
 
-    # Explicit warp_roles overrides both async-issuer-only and idle warps
+    # Explicit warp_roles overrides issuer and unobserved warps; wait-only warp 1 stays "tile".
     override = PROBE.model_copy(update={"warp_roles": {"0": "dma_producer", "2": "reserved"}})
     summary2 = decode.summarize(tl, PLAN, override, None)
     assert [(g["name"], g["warps"]) for g in summary2["groups"]] == [
         ("dma_producer", "0"),
-        ("(no phase)", "1"),
+        ("tile", "1"),
         ("reserved", "2"),
+        ("missing", "3"),
     ]
+
+
+# --- Phase denominators, async depth disambiguation, short-kernel alignment, diagnostic_quality ---
+
+
+def test_phase_denominators_and_active_path_fraction_explain_two_cta_and_writeback():
+    """Phases expose inclusive_ns, exclusive_ns, denominator_ns, denominator_scope,
+    executing_ctas, total_ctas, executing_warps, and active_path_fraction."""
+    # 1. Two-CTA cluster: CTA 0 (Leader) runs math on W01; CTA 1 (Follower) skips math completely.
+    probe_cat = PROBE.model_copy(
+        update={
+            "regions": (
+                PROBE.regions[0].model_copy(update={"category": "memory"}),
+                PROBE.regions[1].model_copy(update={"category": "compute"}),
+                PROBE.regions[2].model_copy(update={"category": "wait"}),
+            )
+        }
+    )
+    segs = {
+        0: {"t0": 1000, "c0": 0, "rate": 1.0, "records": [(100, A, 0), (500, A_, 0)], "end": 1000},
+        1: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "records": [(100, B, 0), (200, C, 0), (400, C_, 0), (900, B_, 0)],
+            "end": 1000,
+        },
+        2: {"t0": 1000, "c0": 0, "rate": 1.0, "records": [(100, A, 0), (500, A_, 0)], "end": 1000},
+        3: {"t0": 1000, "c0": 0, "rate": 1.0, "records": [], "end": 1000},
+    }
+    s = decode.summarize(decode.timeline_of(make(segs, 4), 2, PLAN), PLAN, probe_cat, None)
+    by_name = {p["name"]: p for p in s["phases"]}
+
+    load = by_name["load"]
+    assert load["category"] == "memory"
+    assert load["inclusive_ns"] == 800.0 and load["exclusive_ns"] == 800.0
+    assert load["denominator_ns"] == 2000.0
+    assert "2 recorded warp segments" in load["denominator_scope"]
+    assert (load["executing_ctas"], load["total_ctas"], load["executing_warps"]) == (2, 2, 2)
+    assert load["active_path_fraction"] == 1.0
+
+    math_p = by_name["math"]
+    assert math_p["category"] == "compute"
+    assert math_p["inclusive_ns"] == 800.0 and math_p["exclusive_ns"] == 600.0
+    assert math_p["denominator_ns"] == 2000.0  # W01 across BOTH CTAs
+    assert math_p["total_pct"] == 40.0 and math_p["self_pct"] == 30.0
+    assert (math_p["executing_ctas"], math_p["total_ctas"], math_p["executing_warps"]) == (1, 2, 1)
+    assert math_p["active_path_fraction"] == 0.5  # only 1 of 2 W01 segments ran it
+
+    # 2. 16-warp CTA where only W00 does real writeback (12 us) and W01-W15 hit 150 ns empty branch.
+    wb_segs = {}
+    for w in range(16):
+        dur = 12_000 if w == 0 else 150
+        wb_segs[w] = {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "records": [(1_000, A, 0), (1_000 + dur, A_, 0)],
+            "end": 20_000,
+        }
+    s_wb = decode.summarize(decode.timeline_of(make(wb_segs, 16), 16, PLAN), PLAN, PROBE, None)
+    wb = s_wb["phases"][0]
+    assert (wb["executing_ctas"], wb["total_ctas"], wb["executing_warps"]) == (1, 1, 16)
+    assert wb["active_path_fraction"] == 0.0625  # 1/16 effective warps
+
+
+def test_async_depth_disambiguates_wait_begin_vs_active_vs_full_window():
+    """Explains why mean_in_flight_at_wait_begin can be 0.0 while mean_depth_while_active is 1.0
+    (wait begins before issue arrives and ends after), and verifies overlapping depth > 1.0."""
+    # Consumer begins waiting at t=10 before producer issues at t=100; wait ends at t=110.
+    buf = make(
+        {
+            0: {"t0": 1000, "c0": 0, "rate": 1.0, "records": [(100, ISSUE, 0)], "end": 1000},
+            1: {
+                "t0": 1000,
+                "c0": 0,
+                "rate": 1.0,
+                "records": [(10, WAIT, 0), (110, WAIT_, 0)],
+                "end": 1000,
+            },
+        },
+        2,
+    )
+    s = decode.summarize(decode.timeline_of(buf, 2, PLAN), PLAN, PROBE, None)
+    inf = s["async"][0]["consumers"][0]["in_flight"]
+    assert inf["mean"] == 0.0
+    assert inf["mean_in_flight_at_wait_begin"] == 0.0
+    assert inf["mean_depth_while_active"] == 1.0
+    assert inf["mean_depth_over_full_window"] == 0.01  # 10 ns / 1000 ns
+    assert "hardware completion" in inf["depth_note"]
+
+
+def test_align_hardware_short_kernel_joint_tolerance_and_diagnostics():
+    """Short kernels with 1% < rel_err <= 3% within max(1.5*sample_period, 5000ns) keep curves
+    with alignment_confidence='low'; long kernels exceeding abs_tol or any kernel >3% reject."""
+    # 1. Short kernel: 120 us collector vs 122 us recorded (+2000 ns, 1.667%), 10 us period.
+    tl_short = decode.timeline_of(
+        make(
+            {
+                0: {
+                    "t0": 1000,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "records": [(100, A, 0), (500, A_, 0)],
+                    "end": 122_000,
+                },
+            },
+            1,
+        ),
+        1,
+        PLAN,
+    )
+    samples_10us = np.zeros(13, HW)
+    samples_10us["time"] = np.arange(13) * 10_000  # 10 us sample period -> abs_tol = 15 us
+    samples_10us["tensor_active_pct"] = 70.0
+    samples_10us["sm_active_pct"] = 90.0
+
+    aligned_low, blk_low = decode.align_hardware(tl_short, (0, 120_000), samples_10us, "hw")
+    assert aligned_low is not None and blk_low["available"] is True
+    assert blk_low["alignment_confidence"] == "low"
+    assert blk_low["window_duration_mismatch_pct"] == blk_low["alignment_error_pct"] == 1.667
+    assert blk_low["duration_delta_ns"] == 2000.0  # signed: recorded - collector
+    assert blk_low["sample_period_ns"] == 10_000.0
+    assert "short-kernel sampling tolerance" in blk_low["alignment_note"]
+
+    # Signed delta is negative when recorded span is shorter than collector window.
+    aligned_neg, blk_neg = decode.align_hardware(tl_short, (0, 124_000), samples_10us, "hw")
+    assert aligned_neg is not None and blk_neg["alignment_confidence"] == "low"
+    assert blk_neg["duration_delta_ns"] == -2000.0
+
+    # 2. High-confidence alignment (<= 1.0%) gets alignment_confidence='ok' with no alignment_note.
+    aligned_ok, blk_ok = decode.align_hardware(tl_short, (0, 122_000), samples_10us, "hw")
+    assert aligned_ok is not None and blk_ok["alignment_confidence"] == "ok"
+    assert "alignment_note" not in blk_ok and blk_ok["duration_delta_ns"] == 0.0
+
+    # 3. Long kernel (2 ms) with 2.0% mismatch (40 us > 15 us abs_tol) is REJECTED.
+    tl_long = decode.timeline_of(
+        make({0: {"t0": 1000, "c0": 0, "rate": 1.0, "records": [], "end": 2_040_000}}, 1), 1, PLAN
+    )
+    samples_long = np.zeros(5, HW)
+    samples_long["time"] = np.arange(5) * 10_000
+    samples_long["tensor_active_pct"] = 70.0
+    aligned_rej, blk_rej = decode.align_hardware(tl_long, (0, 2_000_000), samples_long, "hw")
+    assert aligned_rej is None and blk_rej["available"] is False
+    assert blk_rej["alignment_confidence"] == "rejected"
+    assert blk_rej["window_duration_mismatch_pct"] == 2.0
+    assert blk_rej["duration_delta_ns"] == 40_000.0
+    assert "not placed" in blk_rej["why"]
+
+    # 4. Relative error > 3.0% is ALWAYS rejected even when absolute error is small (e.g. 2 us).
+    tl_tiny = decode.timeline_of(
+        make({0: {"t0": 1000, "c0": 0, "rate": 1.0, "records": [], "end": 52_000}}, 1), 1, PLAN
+    )
+    aligned_over3, blk_over3 = decode.align_hardware(tl_tiny, (0, 50_000), samples_10us, "hw")
+    assert aligned_over3 is None and blk_over3["available"] is False
+    assert blk_over3["alignment_confidence"] == "rejected"
+    assert blk_over3["window_duration_mismatch_pct"] == 4.0 and "not placed" in blk_over3["why"]
+
+
+def test_diagnostic_quality_grades_shell_and_unobserved_patterns_f_or_c_and_fine_grained_a():
+    """Multi-dimensional diagnostic_quality evaluates 6 signals beyond event density:
+    - Outer-shell profile with unobserved warps and no wait probes -> F
+    - Coarse 1 ev/warp shell with 50% cluster follower empty branch -> F
+    - Sparse high-density shell with 14/16 warps unobserved -> F (not fooled by event density!)
+    - Redundant parent-child + single-phase monopoly -> C/F with both signals
+    - Explicit 'idle' warp is NOT penalized as unobserved
+    - Genuine fine-grained multi-stage inner-loop profile with wait/async -> A
+    """
+    no_wait_probe = ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "shell_a", "file": "k.cu", "lines": [10, 12], "role": "wg0"},
+                {"name": "shell_b", "file": "k.cu", "lines": [20, 30], "role": "wg1"},
+                {"name": "inner_b", "file": "k.cu", "lines": [22, 24], "role": "wg1"},
+            ],
+        }
+    )
+
+    # 1. Outer-shell with unobserved warps: W0-W4 run 1 outer shell (0.625 ev/warp), W5-W7 unprobed.
+    unobs_shell_segs = {}
+    for w in range(8):
+        if w < 4:
+            recs = [(1_000, A, 0), (99_000, A_, 0)]
+        elif w == 4:
+            recs = [(1_000, B, 0), (99_000, B_, 0)]
+        else:
+            recs = []
+        unobs_shell_segs[w] = {"t0": 1000, "c0": 0, "rate": 1.0, "end": 100_000, "records": recs}
+    dq_unobs_shell = decode.summarize(
+        decode.timeline_of(make(unobs_shell_segs, 8), 8, PLAN), PLAN, no_wait_probe, None
+    )["diagnostic_quality"]
+    assert dq_unobs_shell["grade"] == "F"
+    assert dq_unobs_shell["unobserved_warps"] == [5, 6, 7]
+    assert {"low_granularity_shell", "unobserved_warps", "missing_wait_probes"} <= set(
+        dq_unobs_shell["warnings"]
+    )
+
+    # 2. Cluster follower empty branch: 1 ev/warp outer shell + 50% near-zero follower CTAs.
+    follower_segs = {}
+    for cta in range(4):
+        is_leader = cta % 2 == 0
+        dur = 95_000 if is_leader else 150
+        follower_segs[cta] = {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 100_000,
+            "records": [(1_000, A, 0), (1_000 + dur, A_, 0)],
+        }
+    dq_follower = decode.summarize(
+        decode.timeline_of(make(follower_segs, 4), 1, PLAN), PLAN, no_wait_probe, None
+    )["diagnostic_quality"]
+    assert dq_follower["grade"] == "F"
+    assert {"low_granularity_shell", "empty_branch_candidate"} <= set(dq_follower["warnings"])
+
+    # 3. Sparse shell with most warps unobserved: W0-W1 emit 160 events each, 14/16 unprobed -> F.
+    sparse_segs = {}
+    for w in range(16):
+        if w < 2:
+            recs = []
+            for i in range(160):
+                t0 = 1_000 + i * 500
+                recs.extend([(t0, A, 0), (t0 + 200, A_, 0)])
+        else:
+            recs = []
+        sparse_segs[w] = {"t0": 1000, "c0": 0, "rate": 1.0, "end": 100_000, "records": recs}
+    dq_sparse = decode.summarize(
+        decode.timeline_of(make(sparse_segs, 16, size_log2=9), 16, PLAN), PLAN, no_wait_probe, None
+    )["diagnostic_quality"]
+    assert dq_sparse["events_per_warp"] == 20.0  # high overall density, yet grade MUST be F!
+    assert dq_sparse["grade"] == "F"
+    assert dq_sparse["unobserved_warps"] == list(range(2, 16))
+    assert "unobserved_warps" in dq_sparse["warnings"]
+
+    # 4. Redundant parent-child (parent self/total = 0.5% < 2%, child = 99.5%) + leaf monopoly 98%.
+    red_segs = {
+        0: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 100_000,
+            "records": [
+                (1_000, B, 0),
+                (1_250, C, 0),
+                (99_250, C_, 0),
+                (99_500, B_, 0),
+            ],
+        }
+    }
+    dq_red = decode.summarize(
+        decode.timeline_of(make(red_segs, 1), 1, PLAN), PLAN, no_wait_probe, None
+    )["diagnostic_quality"]
+    assert dq_red["grade"] in ("C", "F")
+    assert {"parent_child_redundant", "single_phase_monopoly"} <= set(dq_red["warnings"])
+
+    # 5. Fine-grained inner-loop multi-stage profile with wait & async + explicit idle warp -> A!
+    fine_probe = PROBE.model_copy(update={"warp_roles": {"2": "idle"}})
+    recs_w0, recs_w1 = [], []
+    for it in range(10):
+        base = 1_000 + it * 10_000
+        recs_w0.extend([(base, A, 0), (base + 2_000, ISSUE, it % 2), (base + 4_000, A_, 0)])
+        recs_w1.extend(
+            [
+                (base + 1_000, B, 0),
+                (base + 2_500, C, 0),
+                (base + 2_600, WAIT, it % 2),
+                (base + 4_500, WAIT_, it % 2),
+                (base + 5_000, C_, 0),
+                (base + 8_000, B_, 0),
+            ]
+        )
+    fine_segs = {
+        0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 110_000, "records": recs_w0},
+        1: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 110_000, "records": recs_w1},
+        2: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 110_000, "records": []},  # explicit idle
+    }
+    dq_fine = decode.summarize(
+        decode.timeline_of(make(fine_segs, 3, size_log2=8), 3, PLAN), PLAN, fine_probe, None
+    )["diagnostic_quality"]
+    assert dq_fine["grade"] == "A"
+    assert dq_fine["unobserved_warps"] == []
+    assert dq_fine["warnings"] == []
+    assert dq_fine["per_role"]["producer"]["grade"] == "A"
+    assert dq_fine["per_role"]["producer"]["has_wait_probes"] is False
+    assert dq_fine["per_role"]["consumer"]["has_wait_probes"] is True
+    assert dq_fine["per_role"]["idle"]["unobserved"] is False
+
+    # 6. Single-warp writeback: 15/16 warps (93.75%) execute an empty branch.
+    wb_segs = {}
+    for w in range(16):
+        wb_dur = 12_000 if w == 0 else 150
+        wb_segs[w] = {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 40_000,
+            "records": [
+                (1_000, B, 0),
+                (5_000, C, 0),
+                (7_000, C_, 0),
+                (15_000, B_, 0),
+                (20_000, A, 0),
+                (20_000 + wb_dur, A_, 0),
+            ],
+        }
+    dq_wb = decode.summarize(
+        decode.timeline_of(make(wb_segs, 16), 16, PLAN), PLAN, PROBE, None
+    )["diagnostic_quality"]
+    assert "empty_branch_candidate" in dq_wb["warnings"]
+    empty_sig = next(s for s in dq_wb["signals"] if s["kind"] == "empty_branch_candidate")
+    assert empty_sig["severity"] == "critical"
+    assert empty_sig["measured"]["phases"][0]["empty_fraction"] == 0.9375
+
+
+def test_diagnostic_quality_async_issue_only_warp_does_not_claim_wait_probes():
+    """Bug 1 & Bug 2 regression: a producer warp with only async issues has
+    has_wait_probes=False, a wait-only warp has has_wait_probes=True and its own group,
+    and an anchored unprobed warp stays isolated as unobserved."""
+    recs_issue = [(1_000 + i * 2_000, ISSUE, i % 2) for i in range(6)]
+    recs_wait = []
+    for i in range(6):
+        t0 = 1_500 + i * 2_000
+        recs_wait.extend([(t0, WAIT, i % 2), (t0 + 400, WAIT_, i % 2)])
+    segs = {
+        0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 20_000, "records": recs_issue},
+        1: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 20_000, "records": recs_wait},
+        2: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 20_000, "records": []},
+    }
+    dq = decode.summarize(decode.timeline_of(make(segs, 3), 3, PLAN), PLAN, PROBE, None)[
+        "diagnostic_quality"
+    ]
+    assert dq["per_role"]["tile (warps 0)"]["has_wait_probes"] is False
+    assert dq["per_role"]["tile (warps 1)"]["has_wait_probes"] is True
+    assert dq["per_role"]["(no phase)"]["unobserved"] is True
+    assert dq["per_role"]["(no phase)"]["grade"] == "F"
+    assert dq["unobserved_warps"] == [2]
+    assert "missing_wait_probes" not in dq["warnings"]
+
+
+def test_align_hardware_marks_all_nan_and_empty_skewed_windows_not_collected():
+    """Window finite-value check runs before alignment rejection: all-NaN curves inside an
+    aligned window and empty windows with duration skew both report not_collected=True."""
+    tl = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(tl.warps["end"].max())
+
+    # 1. Zero alignment skew, samples fall in window, but all curve values are NaN -> not_collected
+    nan_samples = np.zeros(4, HW)
+    nan_samples["time"] = [0, last // 3, 2 * last // 3, last]
+    nan_samples["tensor_active_pct"] = np.nan
+    nan_samples["sm_active_pct"] = np.nan
+    aligned_nan, blk_nan = decode.align_hardware(tl, (0, last), nan_samples, "hw")
+    assert aligned_nan is None and blk_nan["available"] is False
+    assert blk_nan["not_collected"] is True and blk_nan["samples_in_window"] == 4
+
+    # 2. Empty window (0 samples inside) + 5% skew -> not_collected (not pure alignment rejection)
+    outside = np.zeros(3, HW)
+    outside["time"] = [last + 500, last + 600, last + 700]
+    outside["tensor_active_pct"] = 42.0
+    aligned_out, blk_out = decode.align_hardware(tl, (0, int(last * 1.05)), outside, "hw")
+    assert aligned_out is None and blk_out["available"] is False
+    assert blk_out["not_collected"] is True and blk_out["samples_in_window"] == 0
+
+
+def test_align_hardware_clips_right_edge_to_software_span_with_short_kernel_fallback():
+    """Samples in `(sw_span, span]` are excluded so summary stats match the overview figure
+    sample-for-sample, while ultra-short kernels still fall back to `span` if the intersection
+    has no sample."""
+    from weaveprof.export import figure
+
+    # 1. Collector span=641_300 ns, recorded sw_span=639_500 ns, spillover spike at 640_200 ns.
+    sw_span, hw_span = 639_500, 641_300
+    tl = decode.timeline_of(
+        make(
+            {
+                0: {
+                    "t0": 1_000,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "end": sw_span,
+                    "records": [(1_000, A, 0), (10_000, A_, 0)],
+                }
+            },
+            1,
+        ),
+        1,
+        PLAN,
+    )
+    in_times = np.arange(1, 64, dtype=np.int64) * 10_000  # 63 samples in [10_000, 630_000]
+    samples = np.zeros(len(in_times) + 1, HW)
+    samples["time"][:-1] = in_times
+    samples["time"][-1] = 640_200  # trailing post-kernel spillover sample in (sw_span, hw_span]
+    samples["tensor_active_pct"][:-1] = 20.0
+    samples["tensor_active_pct"][29] = 40.0
+    samples["tensor_active_pct"][-1] = 63.0  # spike from adjacent launch
+    samples["sm_active_pct"] = 50.0
+
+    aligned, blk = decode.align_hardware(tl, (0, hw_span), samples, "hw")
+    assert aligned is not None and blk["available"] is True
+    assert blk["samples_in_window"] == len(aligned) == 63
+    assert int(aligned["time"].max()) <= sw_span
+    expected_mean = round(float(samples["tensor_active_pct"][:-1].mean()), 1)
+    assert blk["curves"]["tensor_active_pct"] == {"mean": expected_mean, "peak": 40.0}
+
+    # Overview figure curve preparation agrees sample-for-sample with summary.json.
+    (tensor_curve,) = [
+        c
+        for c in figure._prepare_hardware_curves(aligned, span=(0.0, sw_span / 1e3))
+        if c.name == "tensor_active_pct"
+    ]
+    assert tensor_curve.sample_count == blk["samples_in_window"] == 63
+    assert round(tensor_curve.peak, 1) == blk["curves"]["tensor_active_pct"]["peak"] == 40.0
+    assert round(tensor_curve.mean, 1) == blk["curves"]["tensor_active_pct"]["mean"]
+
+    # 2. Ultra-short kernel fallback: intersection [0, 11_800] is empty, sole sample at 11_900.
+    tl_short = decode.timeline_of(
+        make(
+            {
+                0: {
+                    "t0": 1_000,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "end": 11_800,
+                    "records": [(1_000, A, 0), (5_000, A_, 0)],
+                }
+            },
+            1,
+        ),
+        1,
+        PLAN,
+    )
+    sole = np.zeros(1, HW)
+    sole["time"] = [11_900]
+    sole["tensor_active_pct"] = [55.0]
+    sole["sm_active_pct"] = [60.0]
+    aligned_fb, blk_fb = decode.align_hardware(tl_short, (0, 12_000), sole, "hw")
+    assert aligned_fb is not None and blk_fb["available"] is True
+    assert blk_fb["samples_in_window"] == 1
+    assert blk_fb["curves"]["tensor_active_pct"] == {"mean": 55.0, "peak": 55.0}
+
+
+def test_curve_stats_filters_non_finite_values():
+    """`_curve_stats` ignores +/-inf and NaN so mixed curves stay JSON-safe and match figure.py."""
+    assert decode._curve_stats(np.array([20.0, 40.0, np.inf])) == {"mean": 30.0, "peak": 40.0}
+    assert decode._curve_stats(np.array([20.0, np.nan, 40.0, -np.inf, np.inf])) == {
+        "mean": 30.0,
+        "peak": 40.0,
+    }
+    assert decode._curve_stats(np.array([np.inf, -np.inf])) is None
+    assert decode._curve_stats(np.array([np.nan, np.inf])) is None
+    assert decode._curve_stats(np.array([], dtype=np.float64)) is None
+
+
+def test_unreliable_unprobed_warp_classified_as_missing_consistently_across_export_and_decode():
+    """Unreliable-anchor unprobed warps map to 'missing' in export, summary groups, and
+    diagnostic_quality (never mixed as missing vs (no phase) vs unobserved)."""
+    from weaveprof import export
+
+    segs = {
+        0: {"t0": 1000, "c0": 0, "rate": 2.0, "end": 200, "records": [(110, A, 0), (150, A_, 0)]},
+        1: {"t0": 1000, "c0": 0, "closed": False, "records": []},  # unreliable rate -> missing
+        2: {"t0": 1000, "c0": 0, "rate": 2.0, "end": 200, "records": []},  # reliable -> unobserved
+        # segment 3 omitted -> unanchored missing
+    }
+    tl = decode.timeline_of(make(segs, 4), 4, PLAN)
+    assert export.warp_roles_of(tl, PROBE) == {
+        0: "producer",
+        1: "missing",
+        2: "unobserved",
+        3: "missing",
+    }
+    assert export.warp_roles_by_cta(tl, PROBE) == {
+        0: {0: "producer", 1: "missing", 2: "unobserved", 3: "missing"}
+    }
+    assert decode._groups(tl, PROBE) == {
+        0: "producer",
+        1: "missing",
+        2: "(no phase)",
+        3: "missing",
+    }
+    dq = decode.summarize(tl, PLAN, PROBE, None)["diagnostic_quality"]
+    assert dq["missing_warps"] == [1]
+    assert dq["unobserved_warps"] == [2]
+    assert dq["per_role"]["missing"]["unobserved"] is False
+    assert "missing_warps" in dq["per_role"]["missing"]["warnings"]
+    assert dq["per_role"]["(no phase)"]["unobserved"] is True
+    assert "unobserved_warps" in dq["per_role"]["(no phase)"]["warnings"]
+
+
+def test_diagnostic_quality_per_role_self_pct_nested_union_and_wrong_slot_depth():
+    """Regression tests for three decode edge cases:
+    1. Per-role dominant_self_pct slices each role's own lanes (98% vs 2%, not 50%/50%);
+    2. Multi-level redundant nesting takes the phase-event union (event_share <= 1.0);
+    3. Wrong-slot async waits return None for reconstructed depth instead of misleading values.
+    """
+    # 1. Shared phase A runs 98% on role_a (warp 0) and 2% on role_b (warp 1).
+    shared_probe = PROBE.model_copy(update={"warp_roles": {"0": "role_a", "1": "role_b"}})
+    segs_roles = {
+        0: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 100_000,
+            "records": [(1_000, A, 0), (99_000, A_, 0)],
+        },
+        1: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 100_000,
+            "records": [(1_000, A, 0), (3_000, A_, 0)],
+        },
+    }
+    dq_roles = decode.summarize(
+        decode.timeline_of(make(segs_roles, 2), 2, PLAN), PLAN, shared_probe, None
+    )["diagnostic_quality"]
+    assert dq_roles["per_role"]["role_a"]["dominant_self_pct"] == 98.0
+    assert "single_phase_monopoly" in dq_roles["per_role"]["role_a"]["warnings"]
+    assert dq_roles["per_role"]["role_b"]["dominant_self_pct"] == 2.0
+    assert "single_phase_monopoly" not in dq_roles["per_role"]["role_b"]["warnings"]
+
+    # 2. Three-level nesting (A -> B -> C, 1 event each): event_share MUST equal 1.0 (not 1.3333).
+    segs_nest = {
+        0: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 100_000,
+            "records": [
+                (1_000, A, 0),
+                (1_100, B, 0),
+                (1_200, C, 0),
+                (99_200, C_, 0),
+                (99_300, B_, 0),
+                (99_400, A_, 0),
+            ],
+        }
+    }
+    dq_nest = decode.summarize(
+        decode.timeline_of(make(segs_nest, 1), 1, PLAN), PLAN, PROBE, None
+    )["diagnostic_quality"]
+    red_sig = next(s for s in dq_nest["signals"] if s["kind"] == "parent_child_redundant")
+    assert len(red_sig["measured"]["pairs"]) == 2
+    assert red_sig["measured"]["event_share"] == 1.0
+
+    # 3. Wrong-slot pairing: producer issues slots 0 and 1; consumer waits twice on slot 0 only.
+    segs_slot = {
+        0: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 1_000,
+            "records": [(100, ISSUE, 0), (110, ISSUE, 1)],
+        },
+        1: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "end": 1_000,
+            "records": [(200, WAIT, 0), (220, WAIT_, 0), (300, WAIT, 0), (320, WAIT_, 0)],
+        },
+    }
+    s_slot = decode.summarize(decode.timeline_of(make(segs_slot, 2), 2, PLAN), PLAN, PROBE, None)
+    inf_slot = s_slot["async"][0]["consumers"][0]["in_flight"]
+    assert inf_slot is not None
+    assert inf_slot["mean_depth_while_active"] is None
+    assert inf_slot["mean_depth_over_full_window"] is None
+    assert "depth_note" not in inf_slot

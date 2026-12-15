@@ -1,6 +1,7 @@
 """The output check (UI 1.6)."""
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -9,8 +10,10 @@ from typing import Any
 import numpy as np
 
 from weaveprof.checks._common import (
+    CheckResult,
     Evidence,
     Process,
+    Run,
     _absent,
     _blocking,
     _Found,
@@ -31,6 +34,42 @@ def output(evidence: Evidence) -> _Found:
     the call: an output that jumps between two values at random rarely lines
     up three times.
     """
+    return _evaluate_output(evidence)
+
+
+def output_with_recorded(
+    evidence: Evidence,
+    recorded: Run | None,
+    *,
+    recorded_call: int | None = None,
+) -> CheckResult:
+    """Run the blocking output check and verify the final recording run's saved call outputs.
+
+    Keeps the recording run outside `evidence.instrumented` so it never perturbs timing checks,
+    while enforcing the exact same bitwise/tolerance contract strictly on the planned
+    `recorded_call` (defaulting to the first original saved call). Each `verified_tensors`
+    entry's `comparisons` counts all pairwise comparisons across `orig_vs_orig` (repeat and
+    rerun) plus `inst_vs_orig` (timed instrumented runs and run 6's `recorded_call`).
+    """
+    summary, problems, then = _evaluate_output(
+        evidence, recorded=recorded, recorded_call=recorded_call
+    )
+    passed = not problems
+    return CheckResult(
+        Check.OUTPUT,
+        passed,
+        {"pass": passed, **summary},
+        tuple(problems),
+        None if passed else then,
+    )
+
+
+def _evaluate_output(
+    evidence: Evidence,
+    *,
+    recorded: Run | None = None,
+    recorded_call: int | None = None,
+) -> _Found:
     tolerance = evidence.tolerance
     mode = {"mode": "tolerance" if tolerance else "bitwise"}
     problems = _absent(evidence, Check.OUTPUT) + _too_few(evidence)
@@ -44,6 +83,18 @@ def output(evidence: Evidence) -> _Found:
                 measured={"gpus": []},
             )
         )
+    if recorded is not None and evidence.original[0]:
+        orig_gpus = set(evidence.original[0])
+        for gpu, msg in [
+            *((g, f"run 6 has no process for GPU {g}") for g in sorted(orig_gpus - set(recorded))),
+            *(
+                (g, f"run 6 has unexpected process for GPU {g}")
+                for g in sorted(set(recorded) - orig_gpus)
+            ),
+        ]:
+            problems.append(
+                _problem(Check.OUTPUT, msg, Action.NONE, "user", measured={"gpu": gpu, "run": 6})
+            )
     non_finite_tol = tolerance is not None and not (
         math.isfinite(tolerance.rtol) and math.isfinite(tolerance.atol)
     )
@@ -69,6 +120,9 @@ def output(evidence: Evidence) -> _Found:
             unknown["tolerance"] = _tolerance_summary(tolerance)
         unknown["orig_vs_orig"] = None
         unknown["inst_vs_orig"] = None
+        unknown["recorded_call_verified"] = False
+        unknown["verified_tensors"] = []
+        unknown["degenerate_outputs"] = []
         then = (
             "Stop and show the user the problems marked who: user. Set finite non-negative "
             "values for `rtol` and `atol` in run.json:/tolerance."
@@ -80,10 +134,88 @@ def output(evidence: Evidence) -> _Found:
     repeat_within_tol = rerun_within_tol = True
     orig_stats = _Stats()
     inst_stats = _Stats()
+    verified_map: dict[tuple[str, str, tuple[int, ...]], dict[str, Any]] = {}
+    degenerate_checked: set[tuple[str, str]] = set()
+    degenerate_outputs: list[dict[str, Any]] = []
+    recorded_ok = recorded is not None
+    recorded_checked_gpus = 0
+    recorded_tensors_checked = 0
+
+    def _record_verified(name: str, ref: _Array) -> None:
+        # Count every pairwise comparison for this tensor across orig_vs_orig (repeat/rerun)
+        # and inst_vs_orig (timed instrumented runs + recorded run 6 when provided).
+        key = (name, ref.dtype, ref.shape)
+        entry = verified_map.get(key)
+        if entry is None:
+            verified_map[key] = {
+                "name": name,
+                "dtype": ref.dtype,
+                "shape": list(ref.shape),
+                "elements": int(math.prod(ref.shape)),
+                "comparisons": 1,
+            }
+        else:
+            entry["comparisons"] += 1
+
+    def _check_degenerate(gpu_id: str, name: str, ref: _Array) -> None:
+        tensor_key = (gpu_id, name)
+        if tensor_key in degenerate_checked:
+            return
+        degenerate_checked.add(tensor_key)
+        if (reason := _degenerate_kind(ref)) is not None:
+            degenerate_outputs.append(
+                {
+                    "gpu": gpu_id,
+                    "output": name,
+                    "reason": reason,
+                    "dtype": ref.dtype,
+                    "shape": list(ref.shape),
+                    "elements": int(math.prod(ref.shape)),
+                }
+            )
+
+    def _compare_runs(
+        saved_runs: list[dict[int, dict[str, _Saved]]],
+        name: str,
+        gpu_id: str,
+        a_arrs: dict[int, _Array],
+        a1: _Array,
+        check_diff: bool,
+    ) -> tuple[tuple[int, dict[str, Any]] | None, set[int]]:
+        first_hit: tuple[int, dict[str, Any]] | None = None
+        calls_seen: set[int] = set()
+        for saved in saved_runs:
+            for call in sorted(saved):
+                if name not in saved[call] or call not in a_arrs:
+                    continue
+                calls_seen.add(call)
+                cand = _load(saved[call][name])
+                ref = a_arrs[call]
+                bw = _difference(ref, cand, None)
+                inst_stats.record(ref, bw, gpu_id, name)
+                _record_verified(name, ref)
+                if bw is None:
+                    _check_degenerate(gpu_id, name, ref)
+                if check_diff and first_hit is None:
+                    same_call = (
+                        None
+                        if bw is None
+                        else (bw if tolerance is None else _difference(ref, cand, tolerance))
+                    )
+                    first_call = (
+                        None
+                        if same_call is not None or ref is a1
+                        else _difference(a1, cand, tolerance)
+                    )
+                    if (found := same_call or first_call) is not None:
+                        first_hit = (call, found)
+        return first_hit, calls_seen
+
     first, second = evidence.original
     for gpu in sorted(first):
         a, b = _saved(first[gpu]), _saved(second[gpu])
         inst_saved_runs = [_saved(run[gpu]) for run in evidence.instrumented]
+        rec_saved = _saved(recorded[gpu]) if recorded is not None else None
         a_calls, b_calls = sorted(a), sorted(b)
         if a_calls != b_calls:
             problems.append(
@@ -98,6 +230,7 @@ def output(evidence: Evidence) -> _Found:
             )
             rerun_identical = False
             rerun_within_tol = False
+            recorded_ok = False
             continue
         r3_calls = sorted(inst_saved_runs[0])
         if r3_calls != a_calls:
@@ -118,27 +251,64 @@ def output(evidence: Evidence) -> _Found:
                 )
             )
         for run_number, saved in enumerate(inst_saved_runs[1:], start=4):
-            extra_calls = sorted(set(saved) - set(a_calls))
-            if extra_calls:
+            if (extra_p := _extra_calls_problem(gpu, run_number, "instrumented", a_calls, saved)):
+                problems.append(extra_p)
+        expected_rec_call = recorded_call if recorded_call is not None else a_calls[0]
+        rec_target: dict[int, dict[str, _Saved]] | None = None
+        if rec_saved is not None:
+            orig_has_rec_call = expected_rec_call in a
+            if not orig_has_rec_call:
+                recorded_ok = False
                 problems.append(
                     _problem(
                         Check.OUTPUT,
-                        f"instrumented run {run_number} saved unexpected calls {extra_calls} "
-                        f"on GPU {gpu} not in original calls {a_calls}",
+                        f"original runs 1 and 5 did not save outputs for planned recorded call "
+                        f"{expected_rec_call} on GPU {gpu} (saved calls {a_calls})",
                         Action.NONE,
                         "user",
                         measured={
                             "gpu": gpu,
-                            "run": run_number,
-                            "expected_calls": a_calls,
-                            "actual_calls": sorted(saved),
-                            "extra_calls": extra_calls,
+                            "run": 6,
+                            "expected_call": expected_rec_call,
+                            "orig_calls": a_calls,
+                            "actual_calls": sorted(rec_saved),
                         },
                     )
                 )
+            if expected_rec_call not in rec_saved:
+                recorded_ok = False
+                problems.append(
+                    _problem(
+                        Check.OUTPUT,
+                        f"recorded run 6 did not save outputs for call {expected_rec_call} "
+                        f"on GPU {gpu}",
+                        Action.NONE,
+                        "user",
+                        measured={
+                            "gpu": gpu,
+                            "run": 6,
+                            "expected_call": expected_rec_call,
+                            "actual_calls": sorted(rec_saved),
+                        },
+                    )
+                )
+            elif orig_has_rec_call:
+                recorded_checked_gpus += 1
+            if (
+                extra_p := _extra_calls_problem(
+                    gpu, 6, "recorded", [expected_rec_call], rec_saved
+                )
+            ):
+                recorded_ok = False
+                problems.append(extra_p)
+            rec_target = (
+                {expected_rec_call: rec_saved[expected_rec_call]}
+                if orig_has_rec_call and expected_rec_call in rec_saved
+                else {}
+            )
         early, late = a_calls[0], a_calls[1]
-        key_problems, keys_repeat_ok, keys_rerun_ok = _validate_gpu_keys(
-            gpu, a, b, a_calls, inst_saved_runs
+        key_problems, keys_repeat_ok, keys_rerun_ok, keys_rec_ok = _validate_gpu_keys(
+            gpu, a, b, a_calls, inst_saved_runs, rec_target
         )
         problems.extend(key_problems)
         if not keys_repeat_ok:
@@ -147,6 +317,8 @@ def output(evidence: Evidence) -> _Found:
         if not keys_rerun_ok:
             rerun_identical = False
             rerun_within_tol = False
+        if not keys_rec_ok:
+            recorded_ok = False
 
         common_names = [
             name for name in a[early] if all(name in a[c] and name in b[c] for c in a_calls)
@@ -165,9 +337,15 @@ def output(evidence: Evidence) -> _Found:
             for ref, _, diff in across_bw:
                 orig_item_stats.record(ref, diff, gpu, name)
                 orig_stats.record(ref, diff, gpu, name)
+                _record_verified(name, ref)
+                if diff is None:
+                    _check_degenerate(gpu, name, ref)
             for _, ref, _, diff in within_bw:
                 orig_item_stats.record(ref, diff, gpu, name)
                 orig_stats.record(ref, diff, gpu, name)
+                _record_verified(name, ref)
+                if diff is None:
+                    _check_degenerate(gpu, name, ref)
             rerun_identical = rerun_identical and all(diff is None for _, _, diff in across_bw)
             repeat_identical = repeat_identical and all(
                 diff is None for _, _, _, diff in within_bw
@@ -201,39 +379,30 @@ def output(evidence: Evidence) -> _Found:
             within = within_hit[1] if within_hit is not None else None
             diff_call = within_hit[0] if within_hit is not None else late
 
-            inst_problem_found: tuple[int, dict[str, Any]] | None = None
-            for saved in inst_saved_runs:
-                for call in sorted(saved):
-                    if name not in saved[call]:
-                        continue
-                    inst_arr = _load(saved[call][name])
-                    stats_ref = a_arrs.get(call, a1)
-                    stats_bw = _difference(stats_ref, inst_arr, None)
-                    inst_stats.record(stats_ref, stats_bw, gpu, name)
-                    if not (across or within) and inst_problem_found is None:
-                        same_call_diff = (
-                            None
-                            if stats_bw is None
-                            else (
-                                stats_bw
-                                if tolerance is None
-                                else _difference(stats_ref, inst_arr, tolerance)
-                            )
-                        )
-                        first_call_diff = (
-                            None
-                            if same_call_diff is not None or stats_ref is a1
-                            else _difference(a1, inst_arr, tolerance)
-                        )
-                        found = same_call_diff or first_call_diff
-                        if found is not None:
-                            inst_problem_found = (call, found)
+            inst_problem_found, _ = _compare_runs(
+                inst_saved_runs, name, gpu, a_arrs, a1, not (across or within)
+            )
+            rec_problem_found: tuple[int, dict[str, Any]] | None = None
+            if rec_target is not None:
+                rec_problem_found, rec_calls_seen = _compare_runs(
+                    [rec_target], name, gpu, a_arrs, a1, not (across or within)
+                )
+                if expected_rec_call in rec_calls_seen:
+                    recorded_tensors_checked += 1
+                if rec_problem_found is not None:
+                    recorded_ok = False
 
             measured = {"gpu": gpu, "output": name}
             again = _instrumented_agrees(
-                evidence, gpu, name, *((c, a_arrs[c]) for c in a_calls)
+                evidence,
+                gpu,
+                name,
+                *((c, a_arrs[c]) for c in a_calls),
+                recorded=recorded,
+                recorded_call=expected_rec_call if rec_saved is not None else None,
             )
             if within and not across and again:
+                recorded_ok = False
                 problems.append(
                     _problem(
                         Check.OUTPUT,
@@ -248,6 +417,7 @@ def output(evidence: Evidence) -> _Found:
                     )
                 )
             elif across or within:
+                recorded_ok = False
                 beyond = " beyond the declared tolerance" if tolerance else ""
                 problems.append(
                     _problem(
@@ -261,26 +431,38 @@ def output(evidence: Evidence) -> _Found:
                         measured={**measured, **(across or within)},
                     )
                 )
-            elif inst_problem_found is not None:
-                problem_measured: dict[str, Any] = {
-                    **measured,
-                    "call": inst_problem_found[0],
-                    **inst_problem_found[1],
-                }
-                if tolerance is not None and orig_item_stats.has_diff:
-                    problem_measured["orig_vs_orig_bitwise"] = orig_item_stats.to_dict(
-                        include_location=False
+            else:
+                if inst_problem_found is not None:
+                    problems.append(
+                        _mismatch_problem(
+                            measured,
+                            f"the instrumented build's output {name!r} differs from the "
+                            "original's, which agrees with itself",
+                            inst_problem_found,
+                            orig_item_stats,
+                            tolerance,
+                        )
                     )
-                problems.append(
-                    _problem(
-                        Check.OUTPUT,
-                        f"the instrumented build's output {name!r} differs from the "
-                        "original's, which agrees with itself",
-                        Action.NONE,
-                        "user",
-                        measured=problem_measured,
+                if rec_problem_found is not None:
+                    problems.append(
+                        _mismatch_problem(
+                            measured,
+                            f"the recorded run's output {name!r} (run 6, call "
+                            f"{rec_problem_found[0]}) differs from the original's, "
+                            "which agrees with itself",
+                            rec_problem_found,
+                            orig_item_stats,
+                            tolerance,
+                            run=6,
+                        )
                     )
-                )
+    recorded_call_verified = bool(
+        recorded is not None
+        and recorded_ok
+        and not problems
+        and recorded_checked_gpus == len(first)
+        and recorded_tensors_checked > 0
+    )
     summary: dict[str, Any] = {
         **mode,
         "orig_repeat_identical": repeat_identical,
@@ -292,6 +474,9 @@ def output(evidence: Evidence) -> _Found:
         summary["tolerance"] = _tolerance_summary(tolerance)
     summary["orig_vs_orig"] = orig_stats.to_dict()
     summary["inst_vs_orig"] = inst_stats.to_dict()
+    summary["recorded_call_verified"] = recorded_call_verified
+    summary["verified_tensors"] = list(verified_map.values())
+    summary["degenerate_outputs"] = degenerate_outputs
     if any(p.who == "user" for p in problems):
         then = (
             "Stop and show the user the problems marked who: user. The probes do not change "
@@ -306,16 +491,63 @@ def output(evidence: Evidence) -> _Found:
 _ENDED_EARLY = "A run ended early or lost a GPU: read that run's run.log before calling again."
 
 
+def _extra_calls_problem(
+    gpu: str,
+    run_number: int,
+    label: str,
+    expected_calls: list[int],
+    saved: Mapping[int, Any],
+):
+    extra_calls = sorted(set(saved) - set(expected_calls))
+    if not extra_calls:
+        return None
+    return _problem(
+        Check.OUTPUT,
+        f"{label} run {run_number} saved unexpected calls {extra_calls} "
+        f"on GPU {gpu} not in expected calls {expected_calls}",
+        Action.NONE,
+        "user",
+        measured={
+            "gpu": gpu,
+            "run": run_number,
+            "expected_calls": expected_calls,
+            "actual_calls": sorted(saved),
+            "extra_calls": extra_calls,
+        },
+    )
+
+
+def _mismatch_problem(
+    base_measured: dict[str, Any],
+    what: str,
+    hit: tuple[int, dict[str, Any]],
+    orig_item_stats: "_Stats",
+    tolerance: Tolerance | None,
+    *,
+    run: int | None = None,
+):
+    measured: dict[str, Any] = {
+        **base_measured,
+        **({"run": run} if run is not None else {}),
+        "call": hit[0],
+        **hit[1],
+    }
+    if tolerance is not None and orig_item_stats.has_diff:
+        measured["orig_vs_orig_bitwise"] = orig_item_stats.to_dict(include_location=False)
+    return _problem(Check.OUTPUT, what, Action.NONE, "user", measured=measured)
+
+
 def _validate_gpu_keys(
     gpu: str,
     orig_first: dict[int, dict[str, "_Saved"]],
     orig_second: dict[int, dict[str, "_Saved"]],
     orig_calls: list[int],
     inst_saved_runs: list[dict[int, dict[str, "_Saved"]]],
-) -> tuple[list, bool, bool]:
+    rec_saved: dict[int, dict[str, "_Saved"]] | None = None,
+) -> tuple[list, bool, bool, bool]:
     """Check that all saved calls on `gpu` have non-empty, matching output key sets."""
     found = []
-    repeat_ok = rerun_ok = True
+    repeat_ok = rerun_ok = rec_ok = True
     early = orig_calls[0]
     expected = set(orig_first[early])
     if not expected:
@@ -330,6 +562,7 @@ def _validate_gpu_keys(
         )
         repeat_ok = False
         rerun_ok = False
+        rec_ok = False
 
     def _check_call(run_number: int, call: int, keys: set[str], label: str) -> bool:
         if keys == expected:
@@ -369,7 +602,11 @@ def _validate_gpu_keys(
         run_number = 3 + idx
         for call in sorted(saved):
             _check_call(run_number, call, set(saved[call]), "instrumented")
-    return found, repeat_ok, rerun_ok
+    if rec_saved is not None:
+        for call in sorted(rec_saved):
+            if not _check_call(6, call, set(rec_saved[call]), "recorded"):
+                rec_ok = False
+    return found, repeat_ok, rerun_ok, rec_ok
 
 
 def _too_few(evidence: Evidence) -> list:
@@ -396,10 +633,19 @@ def _tolerance_summary(tolerance: Tolerance) -> dict[str, int | float | str]:
     return {"rtol": _number(tolerance.rtol), "atol": _number(tolerance.atol)}
 
 
-def _instrumented_agrees(evidence: Evidence, gpu: str, name: str, *calls) -> bool:
-    """Whether every instrumented run agrees with the original's outputs for `name` on every
-    call that the run saved: what a stateful call does. True when none saved any."""
+def _instrumented_agrees(
+    evidence: Evidence,
+    gpu: str,
+    name: str,
+    *calls,
+    recorded: Run | None = None,
+    recorded_call: int | None = None,
+) -> bool:
+    """Whether every instrumented run (and planned call of recorded run 6) agrees with the
+    original's outputs for `name` on every call that the run saved: what a stateful call does."""
     for run in evidence.instrumented:
+        if gpu not in run:
+            return False
         saved = _saved(run[gpu])
         for call, original in calls:
             if call not in saved:
@@ -407,6 +653,18 @@ def _instrumented_agrees(evidence: Evidence, gpu: str, name: str, *calls) -> boo
             if name not in saved[call]:
                 return False
             if _difference(original, _load(saved[call][name]), evidence.tolerance):
+                return False
+    if recorded is not None and recorded_call is not None:
+        if gpu not in recorded:
+            return False
+        saved = _saved(recorded[gpu])
+        if recorded_call in saved:
+            orig_ref = next((orig for c, orig in calls if c == recorded_call), None)
+            if (
+                orig_ref is None
+                or name not in saved[recorded_call]
+                or _difference(orig_ref, _load(saved[recorded_call][name]), evidence.tolerance)
+            ):
                 return False
     return True
 
@@ -754,6 +1012,47 @@ def _difference(a: _Array, b: _Array, tolerance: Tolerance | None) -> dict[str, 
         "max_rel_at": _index(rel_at, a.shape),
         "max_rel_values": [_number(x[rel_at]), _number(y[rel_at])],
     }
+
+
+def _degenerate_kind(array: _Array) -> str | None:
+    """Return `'all_zero'` or `'all_nan'` for a non-empty degenerate tensor, else None."""
+    n = math.prod(array.shape)
+    raw = array.raw
+    if n <= 0 or not raw:
+        return None
+    if raw[0] == 0 and raw.count(0) == len(raw):
+        return "all_zero"
+    if array.dtype in ("torch.float8_e4m3fn", "torch.float8_e5m2"):
+        if len(raw) != n:
+            return None
+        mag0 = raw[0] & 0x7F
+        nan_ok = (mag0 == 0x7F) if array.dtype == "torch.float8_e4m3fn" else (mag0 > 0x7C)
+        if mag0 != 0 and not nan_ok:
+            return None
+        mag = np.frombuffer(raw, dtype=np.uint8) & np.uint8(0x7F)
+        if mag0 == 0:
+            return "all_zero" if bool((mag == 0).all()) else None
+        is_nan = (mag == 0x7F) if array.dtype == "torch.float8_e4m3fn" else (mag > 0x7C)
+        return "all_nan" if bool(is_nan.all()) else None
+    is_bf16 = array.dtype == "torch.bfloat16"
+    kind = None if is_bf16 else _dtype_of(array.dtype)
+    elem_size = 2 if is_bf16 else (kind.itemsize if kind is not None and kind.kind == "f" else 0)
+    if not elem_size or len(raw) != n * elem_size:
+        return None
+    first_vals = _values(_Array(raw[:elem_size], array.dtype, (1,)))
+    if first_vals is None or not len(first_vals):
+        return None
+    first_val = float(first_vals[0])
+    if first_val == 0.0:
+        vals = _values(array)
+        return "all_zero" if vals is not None and bool(np.all(vals == 0.0)) else None
+    if math.isnan(first_val):
+        view = np.frombuffer(raw, dtype=np.dtype(f"V{elem_size}"))
+        if bool(np.all(view == view[0])):
+            return "all_nan"
+        vals = _values(array)
+        return "all_nan" if vals is not None and bool(np.all(np.isnan(vals))) else None
+    return None
 
 
 def _index(flat: int, shape: tuple[int, ...]) -> list[int]:

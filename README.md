@@ -2,106 +2,126 @@
 
 [English](README_EN.md)
 
-**面向 AI Agent 与 CUDA 工程师的 GPU Kernel 内部时间线剖析引擎** — 零签名修改、单寄存器低开销（~2–5%）AST 自动插桩，结合 5 项科学校验门禁与高频硬件性能曲线，输出出版级 4 面板 `overview.png`、`summary.json`、全 SM Perfetto 轨迹与防篡改 `seal.json`。
+**让 AI 助手与 GPU 开发者一眼看透 GPU Kernel 内部的纳秒级时间线剖析工具** — **完全不改你的原仓库代码**，把一个 GPU Kernel 内部不同线程束（Warp）什么时候在算、什么时候在等、到底在等谁，以及同一时刻显卡的硬件利用率曲线画在同一张纳秒级时间线上；并通过五道自动质检门禁，确保测量本身没算错、没拖慢、没失真。
 
-## 核心特性
+| 维度 | Nsight Systems (`nsys`) | Nsight Compute (`ncu`) | **WeaveProfiler** |
+|---|---|---|---|
+| **能看到什么** | 整个 Kernel 表现为一条黑盒长条，看不到内部流水线 | 单个 Kernel 的指令/内存汇总指标，没有真实时间线 | **Kernel 内部每条 Warp 的角色分工、计算/等待阶段与异步流水深度，同屏对齐高频硬件利用率曲线** |
+| **对异步节奏的影响** | 几乎无影响，但缺乏核内细节 | 需多次重放 Kernel，容易改变真实异步重叠与多卡通信节奏 | **不靠重放，直接记录真实执行时间线，并自动对照原版核验偏差** |
+| **是否需要改源码** | 不需要 | 不需要 | **不需要**（自动复制临时副本插桩，原仓库一字节不动） |
 
-- **零源码修改、零签名侵入**：自动复制源码副本并以 `tree-sitter` 无预处理 AST 插桩，核内仅使用固定虚拟地址缓冲与单寄存器探针，不改 kernel 参数表、不引入额外 warp 同步。
-- **5 项科学校验门禁 + 寄存器 Spill 标记**：通过"三编六跑"自动核对**输出等价性、记录完整性、插桩开销、主指令结构、SM 占用率**，并透出寄存器溢出（Spill）告警。
-- **出版级 4 面板 `overview.png`（200 DPI）与多粒度产物**：
-  - **Panel A（硬件曲线）**：外置上方图例的高频硬件利用率曲线（计算 / 显存带宽 / SM 活跃度 / 多卡互联）、`y=100` 参考线、核尾竖线、洋红放大联动带，以及底部 2 行 **Hardware Summary Card**（`peak` / `mean`）；
-  - **Panel B（全 SM 彩色阶段瀑布图）**：向量化 RGB 光栅绘制每个 SM 上 CTA 的彩色阶段排布，自动抑制极短 wait 防淹没计算区间，空闲 SM 留白并与放大窗联动；
-  - **Panel C（代表性 SM/CTA 全时长 Warp 视图）**：`W00 · role` Warp 角色标签（优先读取 `probe.json` 的 `warp_roles` / `regions[].role`）、异步在途深度条、自适应 LOD 绿 `▼` 发射针、右侧每 warp 统计列与洋红虚线选框；
-  - **Panel D（确定性 32-iter 局部放大窗）**：对高密度持久核/多 CTA 核自动放大稳态/峰值 32-iter 窗（带整数深度数字、高密度 `▼` 发射针与窗内统计），与 Panel A–C 洋红选框联动；稀疏核清晰可读时自动省略冗余面板；
-  - **`summary.json` & `trace.perfetto-trace.gz` & `seal.json`**：结构化阶段耗时/在途深度统计；默认 500 万 slice 预算内导出全 SM Perfetto 轨迹（轨名同步显示 `CTA <n> · W00 (role)`，可在 `ui.perfetto.dev` 本地打开，支持 `weaveprof trace` / MCP `export_trace` 按 SM/CTA 重导出）；对称 HMAC-SHA256 封签支持 `weaveprof verify` 事后核验。
-- **跨架构 NVIDIA GPU 与高频 PMU 采样控制**：
-  - 内置 SM80（Ampere）/ SM89（Ada）/ SM90（Hopper）/ SM100–103（Blackwell）通用模板与运行时 SM 数动态探测，预置 H20 / B200 / B300 校准配置；
-  - 单卡默认高频采集（如 H20 200 kHz、B200/B300 100 kHz），多卡按卡数自动预算采样频率，若任一卡出现 0 采样自动降频至 20 kHz 重试一次；
-  - 支持环境变量 `WEAVEPROF_HW_FREQ_HZ`（显式覆写 PMU 采样频率，单位 Hz）、`WEAVEPROF_HW_DEVICES=first|all`（默认 `first` 仅采主卡满速高频；设 `all` 采全卡并折算频率）、`WEAVEPROF_HOME`（重定向默认 `~/.weaveprof` 锁/运行/缓存目录）、`WEAVEPROF_PLATFORM_FILE`（挂载自定义卡型 JSON）与 `WEAVEPROF_NSYS`（覆写采集器路径）。
-- **清晰职责边界**：支持 Python 3.10–3.14，`doctor` 全程零 `sudo` 调用、无 `.dist-info` 启动硬拒、无宿主机拦截 Hook；远端连接、装包、选卡、排队加锁与权限策略完全交由用户及用户的 Agent 自主管理。
+---
 
-## 5 分钟单卡无 `sudo` Quickstart
+## ⚡ 快速开始：用你的 AI Agent 一句话上手
 
-仓库内置零 PyTorch 依赖、仅需 `nvcc` 与 Python 的单卡 CUDA GEMM 示例（[`examples/quickstart-gemm/`](examples/quickstart-gemm/)，通过 `nvcc -arch=native` 自动匹配宿主机架构；若通过 pip 安装请先 clone 仓库以获取 `examples/` 目录）：
+你不需要先背命令或手写配置文件。只要把本仓库（`https://github.com/ziyuhuang123/WeaveProfiler`）和你的目标算子仓库交给常用的 AI Coding Agent（**Claude Code、Codex、Antigravity、Cursor、Qwen Code** 等），直接复制下面任一 Prompt 即可：
 
-### 1. 安装
+### 范例 1：单卡 CUDA 算子入门剖析
 
-```bash
-# 方式 A：使用 uv（推荐；本地带 MCP 服务加 [mcp]）
-uv tool install "weaveprof[mcp] @ ."
+> 请先阅读 `https://github.com/ziyuhuang123/WeaveProfiler` 里的文档与内置 Skill，在我的 GPU 环境中安装 WeaveProfiler。先做一次只读环境体检并离线预检探针位置，然后**在不修改目标算子仓库任何文件的前提下**，剖析 `<目标仓库路径>` 中的 `<kernel 名称>`，找出主要耗时和等待瓶颈，最后把 `overview.png`、关键数据摘要以及 `seal.json` 的验签结论发给我。
 
-# 方式 B：标准 pip 安装（纯 CLI / GPU 节点无需 [mcp]）
-pip install .
-```
+### 范例 2：多卡 / 异步流水线复杂算子剖析
 
-### 2. 检查机器环境（不调用 `sudo`）
+> 请使用 WeaveProfiler 剖析 `<目标仓库路径>` 中的 `<kernel 名称>`（不要改动原仓库）。请结合源码为不同分工的 Warp 命名清晰的角色（如加载 / 计算 / 归约），标注关键的异步发射与等待点，按默认主卡满速高频模式采集硬件利用率曲线，帮我定位是什么等待拖慢了整体流水线。
 
-```bash
-weaveprof doctor
-```
+### 范例 3：事后只读验签 & 按需导出指定 SM 的 Perfetto 轨迹
 
-输出单行 JSON，包含检测到的 GPU、`hardware.is_root`、`off`/`direct`/`sudo` 可用状态、构建工具与依赖版本。
+> 请用 WeaveProfiler 对已有产物目录 `<artifact 目录>` 和源码目录 `<source 目录>` 做一次只读防篡改验签；确认通过后，从保存的原始记录中导出 SM `<如 3,17>` 的 `.perfetto-trace.gz` 到产物目录外，方便我拖进 `ui.perfetto.dev` 缩放查看。
 
-### 3. 运行 5 分钟单卡 CUDA GEMM 剖析（无需 `sudo`）
+**Agent 在后台会自动帮你完成哪些事，你需要关注什么？**
+- **自动体检与 1 秒离线预检**：Agent 会先只读检查 GPU 型号、硬件计数器权限与编译工具（绝不悄悄提权），在上卡前先离线校验探针行号是否合法，避免白占 GPU 时间。
+- **自动隔离剖析与迭代**：Agent 准备独立输入目录并驱动 WeaveProfiler 在临时副本上编译、对照实测与质检；如果探针放得太密导致开销偏高，Agent 会根据结构化反馈自动调整后重跑。
+- **你只需要审核结论**：验收时只看最终状态码是否通过、阅读 `overview.png` 直观判断瓶颈，并确认 `seal.json` 验签有效即可。如需手动安装或 CLI 进阶用法，请参阅 [docs/cli-advanced.md](docs/cli-advanced.md)。
 
-```bash
-# 仅软件时间线（任何具备 nvcc + NVIDIA GPU 的环境均可零权限直接跑）
-weaveprof profile examples/quickstart-gemm/src examples/quickstart-gemm/input --hardware off
+---
 
-# 若 doctor 报告 hardware.direct.available == true（或处于 root 容器中），可直接采集硬件曲线：
-weaveprof profile examples/quickstart-gemm/src examples/quickstart-gemm/input --hardware direct
-```
+## 🔍 真实开源算子效果图（30 秒看懂这 4 个面板）
 
-> 如需在非 root 普通用户下用 `sudo` 采集硬件计数器，**必须由用户显式指定** `--hardware sudo`；引擎仅对 `nsys` 使用 `sudo -n ... --run-as=<user>`，被测程序仍以普通用户身份运行。
+下面 4 张图全部由 WeaveProfiler 在真实 GPU（单卡 `NVIDIA Blackwell SM100 (152 SMs)` 与 4 卡 `NVIDIA Hopper H20 (78 SMs/GPU)`）上直接产出，原算子仓库零改动，全部通过五道自动质检（**0 寄存器溢出**）并完成防篡改封签；多卡场景默认仅采集主卡（GPU 0）满频硬件曲线，避免多卡同时采样互相干扰：
 
-### 4. 查看产物与核验封签
+**示例 1：SGLang DeepSeek Top-K（并发槽折叠 + Panel D 展开单 CTA 全部 16 条 Warp + 零 Tensor 标量核特征）**
 
-命令最后一行输出紧凑 JSON（含 `code`、`out` 与 `files`）：
-- `code == 0` 时，打开 `<out>/overview.png` 查看出版级 4 面板时间线，阅读 `<out>/summary.json` 获取各阶段统计；
-- 将 `<out>/trace.perfetto-trace.gz` 拖入 [ui.perfetto.dev](https://ui.perfetto.dev)（浏览器本地解析，不上传）细看每条 warp 轨；
-- 随时校验产物完整性：
+![SGLang DeepSeek Top-K overview](docs/assets/example_sglang_topk.png)
 
-```bash
-weaveprof verify <out> examples/quickstart-gemm/src
-```
+> `NVIDIA Blackwell SM100 (152 SMs)` · `deepseek_v4_topk_transform_kernel — 496.8 µs` · 255,648 条事件 · 核开销 **`+3.64%`** · 0 溢出。**Panel C**（SM 88）将并发驻留的 `8 CTAs in 4 slots`（4×16 条并发 Warp）折叠为 4 条槽位，**Panel D**（`CTA 234`，`0.0–235.9 µs`）自动展开单 CTA 全部 16 条 Worker Warp 的直方图/筛选/回写细节；硬件汇总清晰印证标量核特征：**DRAM 带宽峰值 76.0% / 均值 40.2%**、**SM 活跃均值 97.7%**、**Tensor Active 0.0%（无矩阵计算）**。
 
-## 接入 AI Agent（MCP + Skill）
+**示例 2：FlashAttention-2 反向传播（完整 4 面板 A–D，直观捕获因果长尾与 32 轮内循环节拍）**
 
-支持 **Claude Code、Codex、Antigravity、Qwen Code**：
+![FlashAttention-2 Backward overview](docs/assets/example_fabwd.png)
 
-```bash
-weaveprof install --agent claude-code   # 可选: claude-code | codex | antigravity | qwen
-```
+> `NVIDIA Blackwell SM100 (152 SMs)` · `flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel — 639.1 µs` · 327,168 条事件 · 核开销 **`+6.50%`** · 0 溢出。**Panel A/B** 直观呈现因果注意力在 `300 µs` 后的长尾拖尾及同步跌落的 SM Active 台阶；**Panel C** 展示 SM 2 · CTA 16 全程，**Panel D**（`72.7–221.7 µs` 局部放大）清晰露出 Tile 边界的 prologue/epilogue 与两阶段交替计算节拍；硬件汇总：**Tensor Active 峰值 61.0% / 均值 35.3%**、**DRAM 带宽峰值 41.0% / 均值 18.3%**、**SM 活跃均值 62.9%**。
 
-`install` 仅在用户级安装 Skill、注册 MCP 服务（仅本机有 GPU 时，使用绝对路径，不修改 shell 启动文件或 `PATH`）并初始化封签密钥。暴露 4 个 MCP 工具：`profile`、`doctor`、`verify`、`export_trace`。
+**示例 3：4× Hopper H20 DeepGEMM MegaMoE（多卡默认主卡 200 kHz 五曲线 + NVLink 通信峰值精准对齐）**
 
-当 GPU 位于远端机器（SSH / Docker / Slurm / Kubernetes）时，在 GPU 机器安装 `weaveprof` 并让 Agent 直接调用非交互 CLI 即可；设备锁与作业提交命令写入 `run.json` 的 `wrap` 字段。
+![4x H20 DeepGEMM MegaMoE overview](docs/assets/example_megamoe_h20.png)
 
-## 命令行参考
+> `4× NVIDIA Hopper H20 (78 SMs/GPU)` · `sm90_fp8_mega_moe_l1_impl — 358.0 µs` · 196,526 条事件 · 核开销 **`+7.11%`** · 0 溢出。默认主卡满频采样（`GPU 0 of 4, 200 kHz, 72 samples`）同步绘制 5 条硬件曲线：**NVLink TX/RX 双向峰值 21.0%** 在 `t ≈ 31 µs` 精准对应 `dispatch_sync` 阶段，**DRAM 带宽峰值 93.0% / 均值 76.3%**、**Tensor Active ×4 峰值 24.0% / 均值 16.7%**、**SM 活跃均值 96.6%**；**Panel C**（SM 50 · CTA 36）清晰呈现 12 条 Warp 的 5 角色分工（`dispatch` / `loader_a` / `loader_b` / `math_wg0` / `math_wg1`）与绿色异步发射针。
 
-| 命令 | 说明 |
-|---|---|
-| `weaveprof profile <source_dir> <input_dir> --hardware off\|direct\|sudo [--out <dir>]` | 剖析 kernel，最后一行 stdout 为 JSON 结果 |
-| `weaveprof plan <source_dir> <input_dir> [--diff]` | 1 秒离线校验 `probe.json`/`run.json` 与 AST 位点（可选 diff，不占 GPU） |
-| `weaveprof doctor` | 报告客观环境事实（单行 JSON，零 `sudo`） |
-| `weaveprof verify <out_dir> <source_dir>` | 校验产物目录与源码是否匹配 `seal.json` |
-| `weaveprof trace <out_dir> (--sm 3,17 \| --cta 0,4) [--gpu 0] [--out <file>]` | 从 `records.bin` 按 SM/CTA 重导出 Perfetto 轨迹 |
-| `weaveprof clean` | 清理默认运行目录 `~/.weaveprof/runs` |
-| `weaveprof install --agent claude-code\|codex\|antigravity\|qwen` | 登记用户级 Skill 与 MCP 服务 |
-| `weaveprof mcp` | 启动 stdio MCP 服务（需安装 `weaveprof[mcp]`） |
+**示例 4：CUTLASS 4.x Blackwell FP16 2-SM UMMA GEMM（8-Warp 专业化流水 + 露出 8 个空闲 SM 空带）**
 
-## 开发与文档
+![CUTLASS 4.x Blackwell FP16 GEMM overview](docs/assets/example_cutlass.png)
 
-```bash
-uv sync            # 同步开发与测试环境
-uv run ruff check  # 代码风格检查
-uv run pytest      # 运行全部单元测试（无需 GPU）
-```
+> `NVIDIA Blackwell SM100 (152 SMs)` · `device_kernel — 195.2 µs` · 106,092 条事件 · 核开销 **`+7.62%`** · 0 溢出。**Panel B** 显示 144/152 个 SM 活跃（清晰露出 8 个空闲 SM 的白色空带）与 14 轮规则主循环波次；**Panel C**（SM 8 · CTA 8）完整呈现 8 条 Warp 的专业化分工（`mma`、`sched`、`main_load`、`idle`、`epilogue` 8-subtile 存储及绿色异步发射针与在途深度）；硬件汇总：**Tensor Active 峰值 85.0% / 均值 71.4%**、**DRAM 带宽峰值 60.0% / 均值 24.8%**、**SM 活跃均值 91.5%**。
 
-- [docs/ui.md](docs/ui.md)：输入/输出 Schema、CLI/MCP 与依赖完整参考
-- [docs/architecture.md](docs/architecture.md)：五层架构、核内记录器与通用 GPU 平台设计
-- [examples/quickstart-gemm/README.md](examples/quickstart-gemm/README.md)：单卡 CUDA GEMM 快速上手说明
+**30 秒读懂 4 个面板：**
+- **Panel A（顶部硬件曲线 + 底部汇总卡片）**：同一时间窗口内，显卡到底忙不忙（Tensor 计算、HBM/DRAM 显存带宽、活跃 SM 占比，多卡含 NVLink TX/RX；多卡默认仅采主卡 GPU 0 满频曲线），底部硬件汇总卡片直接给出峰值与均值。
+- **Panel B（全卡瀑布图）**：把整张显卡所有物理 SM 的任务排布叠在一屏，采用柔和低饱和阶段色块加并发深浅编码（顶部附并发 CTA 数曲线），一眼揪出空闲 SM 空带、负载不均或尾部拖尾。
+- **Panel C（代表性 SM/CTA 的 Warp 分工）**：展示典型 SM/CTA 上每条 Warp 的角色名、各阶段色块与异步发射针/在途深度；当单 SM 并发驻留多个 CTA（如 4×16 条并发 Warp）时，自动按并发槽折叠，把单 CTA 全部 Warp 细节交给 Panel D 展开。
+- **Panel D（按需自动局部放大窗）**：当单 SM 并发 CTA 较多或核内循环过密时，自动展开单个代表性 CTA 或放大最拥挤的局部切片，并用洋红虚线与 Panel A–C 联动定位；结构已清晰可见的核则自动省略，保持版面干净。
 
-## 许可证
+---
 
-[Apache License 2.0](LICENSE)
+## 🧠 工作原理与架构设计
+
+### 3 个问题讲透核心原理
+
+1. **为什么常见剖析器看不到核内流水线？**
+   系统级工具（如 `nsys`）只把一次 Kernel 启动记作一条完整的黑盒长条，看不到里面不同 Warp 的协作；指令级工具（如 `ncu`）依赖多次重放收集计数器，容易打乱真实异步重叠与多卡同步节奏。
+2. **怎么做到零改原仓库、零改函数签名，却拿到核内时间线？**
+   WeaveProfiler 会自动把你的源码复制到隔离临时目录，通过语法树分析在指定代码段首尾插入极轻量的计时语句；运行前在显存固定虚拟地址预留一块隐形记录区，因此**完全不需要修改 Kernel 的参数列表或函数签名**，你的原仓库连一个字节都不会被改动。
+3. **为什么敢相信这些数字没有被“测量行为本身”毁掉？**
+   每次剖析都会自动编译“原版”和“插桩版”并交替多趟实测对照，强制闯过 **5 道自动质检门禁**：① 数学输出逐位一致（或满足用户显式批准的容差）、② 记录零丢失零未配对、③ 原版自身耗时稳定且插桩耗时开销受控、④ 核心计算指令未被编译器改变形、⑤ SM 并发占用率未下降。全部通过后才写入防篡改数字封签 `seal.json`（寄存器溢出等非阻断变化也会如实标星提示）。
+
+### 五层单向架构与可扩展性
+
+![WeaveProfiler 五层单向架构图](docs/assets/architecture_zh.png)
+
+| 层级 | 通俗角色 | 目录 / 模块 | 一句话职责 |
+|---|---|---|---|
+| **L1 入口层** | 对外窗口（Access） | `cli.py`, `mcp_server.py`, `install/` | 提供 CLI、MCP 工具与内置 Skill，只管收发参数与结果，不含剖析逻辑 |
+| **L2 编排层** | 总控调度（Orchestration） | `pipeline.py`, `doctor.py` | 串联隔离构建、对照实测、质检出图与封签；只读体检机器环境（永不提权） |
+| **L3 能力层** | 7 个独立工位（Capabilities） | `inject`, `runner`, `capture`, `decode`, `checks/`, `export/`, `seal` | 插桩、构建运行、硬件采集、解码、质检、出图/Perfetto 与封签，**彼此严禁互调** |
+| **L4 适配层** | 硬件/语言/宿主协议（Descriptions） | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | 统一数据协议，把显卡差异、算子语言与 AI 助手配置全部隔离在此层 |
+| **L5 核内层** | 极简计时器（In-Kernel） | `recorders/`, `runonce/` | 零外部依赖的 GPU 核内计时宏与隐形缓冲映射，不改动被测 Kernel 签名 |
+
+**清晰边界与高可扩展性**：所有会随用户或集群变化的流程（远端登录、装包、选卡、作业队列加锁、是否授权 `sudo`）交还给用户与 AI 助手；只有不变的剖析与校验核心留在引擎。代码采用自顶向下分层（禁止向上依赖，且 L3 七大能力模块严禁互相导入，由 `tests/unit/test_layering.py` 自动守护）。新增显卡架构只需扩展 `platforms/`，新增算子语言（如 Triton / HIP）只需扩展 `frontends/` + `recorders/`，新增 AI 助手只需扩展 `hosts/` —— 核心 3 层零改动。
+
+---
+
+## 📊 跨 Agent 4 × 6 开源算子基准实测
+
+我们在 `NVIDIA Blackwell SM100 (152 SMs)` 上，使用**完全相同的 6 关 Prompt**，让四大主流 AI Coding Agent 在**零修改目标源码仓库**的前提下独立使用 WeaveProfiler 挑战 6 大主流开源算子库（CUTLASS 4.x、SGLang Top-K、Marlin INT4、FlashMLA、FlashAttention Backward、DeepGEMM MegaMoE EP4）：
+
+![WeaveProfiler 4x6 Cross-Agent Open-Source Kernel Benchmark](docs/assets/benchmark_4x6.png)
+
+> 公平去噪计时口径：`Net Active Time = (回合结束 − 发送 Prompt) − HTTP 429 rate-limit retries − 人工输入间隔`。**R1–R5 共 20/20（100%）** 与 **R6 2/2 attempted** 全部通过五道质检门禁（逐位输出一致、全 SM 导出 Perfetto、HMAC-SHA256 封签通过），目标算子源码仓污染次数为 **0**。
+
+| 模型与思考配置 | R1 CUTLASS 4.x | R2 SGLang Top-K | R3 Marlin INT4 | R4 FlashMLA | R5 FlashAttn Bwd | R6 DeepGEMM MegaMoE (4 GPUs) | R1–R5 合计 |
+|---|---|---|---|---|---|---|---|
+| **#1 `gpt-6.3-astra`** `(effort: ultra)` | 23.6m (`+1.23%`, 8.3k) | 8.7m (`+9.96%`, 525k) | 9.3m (`+2.96%`, 15.6k) | 21.6m (`+4.17%`, 80.3k) | 13.5m (`+5.63%`, 606k) | `Not run (5/5 R1–R5)` | **76.6m** · 40 区段 · 1.24M slices |
+| **#2 `deepseek-v4.1-flash-1017`** `(thinking: adaptive, effort: max)` | 19.5m (`+0.26%`, 4.5k) | 11.2m (`+9.47%`, 786k) | 23.2m (`+7.91%`, 81.6k) | 26.9m (`-0.79%`, 5.0k) | 20.8m (`+1.16%`, 81.9k) | `code=0, +3.46%, 6 reg, 9.7k slices` (4×152 SM) | **101.6m** · 27 区段 · 0.96M slices |
+| **#3 `qwen4-max`** `(thinking: adaptive, effort: max)`\* | 31.8m (`+0.99%`, 9.1k) | 18.6m (`+6.39%`, 328k) | 17.8m (`+1.52%`, 19.3k) | 30.7m (`-1.26%`, 2.7k) | 14.7m (`+1.06%`, 32.8k) | `code=0, +3.78%, 2 reg*, 1.2k slices` (4×152 SM) | **113.6m** · 21 区段 · 0.39M slices |
+| **#4 `gemini-4-neon-xhigh`** `(extra high)` | 23.7m (`+1.87%`, 18.3k) | 15.8m (`+7.30%`, 360k) | 34.6m (`+7.33%`, 166k) | 26.3m (`+6.37%`, 164k) | 17.8m (`+8.55%`, 639k) | `Not run (5/5 R1–R5)` | **118.1m** · 56 区段 · 1.35M slices |
+
+\* 注：`qwen4-max` 的 R1–R5 净耗时已剔除 `63.2m` 的 `HTTP 429 rate-limit retries`；其 R6 的 `2 reg*` 仅包裹外层主循环（304 条事件，外层包壳粒度），已透明加星标明。括号内分别为核级实测开销与 Perfetto 导出切片数；各单轮耗时保留一位小数，因四舍五入，单轮之和与未舍入精确总净耗时（如 `76.6m` / `118.1m`）可能相差 `0.1m`。
+
+---
+
+## 🛠️ 手动 / CLI 高级用法与开发文档
+
+- [高级手动安装、CLI 命令与环境变量手册](docs/cli-advanced.md)（`docs/cli-advanced.md`）
+- [输入输出 Schema 与接口完整参考](docs/ui.md)（`docs/ui.md`）
+- [系统架构说明](docs/architecture.md)（`docs/architecture.md`）
+- [贡献者与 Coding Agent 工程指南](AGENTS.md)（`AGENTS.md`）
+- [单卡 CUDA GEMM 快速示例](examples/quickstart-gemm/README.md)（`examples/quickstart-gemm/`）
+- 许可证：[Apache License 2.0](LICENSE)

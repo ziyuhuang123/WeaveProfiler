@@ -574,13 +574,62 @@ def _observed_probe_counts(evidence: Evidence) -> dict[int, int]:
     return counts
 
 
+_SCALAR_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("memory", ("LDG", "STG", "LDS", "STS", "LD", "ST")),
+    ("atomic", ("ATOM", "RED")),
+    ("shuffle", ("SHFL", "VOTE", "MATCH")),
+)
+
+
+def _scalar_families(
+    original: Instance, instrumented: Instance, platform: Platform
+) -> dict[str, dict[str, Any]]:
+    """Summarize common non-matrix instruction families for scalar kernels."""
+    main_set = set(platform.main_instructions)
+    sync_set = set(platform.sync_instructions)
+    stack_set = set(platform.stack_instructions)
+    sync_by = {
+        n: {"orig": original.instructions.get(n, 0), "inst": instrumented.instructions.get(n, 0)}
+        for n in platform.sync_instructions
+        if original.instructions.get(n, 0) or instrumented.instructions.get(n, 0)
+    }
+    families: dict[str, dict[str, Any]] = {
+        "sync": {
+            "orig": sum(v["orig"] for v in sync_by.values()),
+            "inst": sum(v["inst"] for v in sync_by.values()),
+            "by_instruction": sync_by,
+        }
+    }
+    grouped: dict[str, dict[str, dict[str, int]]] = {name: {} for name, _ in _SCALAR_FAMILIES}
+    all_mnemonics = sorted(set(original.instructions) | set(instrumented.instructions))
+    for mnemonic in all_mnemonics:
+        if mnemonic in main_set or mnemonic in sync_set or mnemonic in stack_set:
+            continue
+        orig_c = original.instructions.get(mnemonic, 0)
+        inst_c = instrumented.instructions.get(mnemonic, 0)
+        if not (orig_c or inst_c):
+            continue
+        for fam, prefixes in _SCALAR_FAMILIES:
+            if mnemonic.startswith(prefixes):
+                grouped[fam][mnemonic] = {"orig": orig_c, "inst": inst_c}
+                break
+    for fam, by_inst in grouped.items():
+        families[fam] = {
+            "orig": sum(v["orig"] for v in by_inst.values()),
+            "inst": sum(v["inst"] for v in by_inst.values()),
+            "by_instruction": by_inst,
+        }
+    return families
+
+
 @_blocking
 def structure(evidence: Evidence) -> _Found:
     """The main instructions are equal in number before and after. Also shown,
-    never checked: the synchronization instructions before and after, and the
-    plan's probes the instrumented kernel does not hold statically (cross-checked
-    against runtime records so probes actually observed at runtime are separated
-    from genuinely missing ones).
+    never blocking: synchronization instruction counts (with an explicit warning
+    when counts shift), scalar-family summaries when a kernel has zero main
+    instructions (`coverage="none"`), and the plan's probes the instrumented
+    kernel does not hold statically (cross-checked against runtime records so
+    probes actually observed at runtime are separated from genuinely missing ones).
 
     What it cannot say, written down because a limit nobody wrote down gets read as
     coverage: it compares COUNTS of each mnemonic over the whole kernel, so a problem
@@ -614,23 +663,52 @@ def structure(evidence: Evidence) -> _Found:
             static_unmatched_but_observed.append({**entry, "observed_count": obs_count})
         else:
             missing_probes.append(entry)
-    summary = {
+    orig_main = sum(o for o, _ in counts.values())
+    inst_main = sum(i for _, i in counts.values())
+    coverage = "none" if (orig_main == 0 and inst_main == 0) else "main_instructions"
+    sync_instructions = {
+        n: {
+            "orig": original.instructions.get(n, 0),
+            "inst": instrumented.instructions.get(n, 0),
+        }
+        for n in evidence.platform.sync_instructions
+    }
+    sync_changes = {
+        n: {
+            "orig": row["orig"],
+            "inst": row["inst"],
+            "delta": row["inst"] - row["orig"],
+        }
+        for n, row in sync_instructions.items()
+        if row["orig"] != row["inst"]
+    }
+    warnings: list[str] = []
+    if coverage == "none":
+        warnings.append(
+            "no platform main instructions found in either build (coverage=none); "
+            "structural parity did not constrain scalar computation"
+        )
+    if sync_changes:
+        changed = ", ".join(
+            f"{n} ({d['orig']} -> {d['inst']})" for n, d in sync_changes.items()
+        )
+        warnings.append(f"synchronization instruction counts changed between builds: {changed}")
+    summary: dict[str, Any] = {
+        "coverage": coverage,
         "main_instructions": {
-            "orig": sum(o for o, _ in counts.values()),
-            "inst": sum(i for _, i in counts.values()),
+            "orig": orig_main,
+            "inst": inst_main,
         },
         "by_instruction": {n: {"orig": o, "inst": i} for n, (o, i) in counts.items() if o or i},
-        "sync_instructions": {
-            n: {
-                "orig": original.instructions.get(n, 0),
-                "inst": instrumented.instructions.get(n, 0),
-            }
-            for n in evidence.platform.sync_instructions
-        },
+        "sync_instructions": sync_instructions,
+        "sync_changes": sync_changes,
+        "warnings": warnings,
         "missing_probes": missing_probes,
         "static_unmatched_but_observed": static_unmatched_but_observed,
         "kernel": instrumented.name,
     }
+    if coverage == "none":
+        summary["scalar_families"] = _scalar_families(original, instrumented, evidence.platform)
     problems = [
         _problem(
             Check.STRUCTURE,

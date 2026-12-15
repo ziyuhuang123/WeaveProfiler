@@ -172,6 +172,8 @@ def _name(node: Node | None) -> str | None:
             node = node.child_by_field_name("name")
         elif node.type == "field_expression":
             node = node.child_by_field_name("field")
+        elif node.type == "dependent_name":
+            node = next((c for c in node.named_children if c.type != "comment"), None)
         else:
             node = node.child_by_field_name("declarator")
     return None

@@ -276,3 +276,215 @@ def test_the_probed_kernels_instructions_come_back_in_order_with_its_probes(
     assert not any(op.in_loop for op in probed.code)
     windows = [op.probe for op in probed.code if op.probe == 0x3]
     assert len(windows) == 7  # the clock read, the store, and what the compiler put between
+
+
+def test_nvidia_hardware_isolates_metric_ids_by_type_id_and_uses_nan_mask(tmp_path):
+    """Per-(typeId, metricName) isolation prevents cross-table metricId collisions, and
+    missing or partial component samples remain NaN instead of fabricating 0.0%."""
+    import sqlite3
+
+    import numpy as np
+
+    from weaveprof import decode, platforms
+
+    db_path = tmp_path / "metrics.sqlite"
+    gpu4, gpu6, other_type = 0x104, 0x106, 0x204
+    h20 = platforms.load("h20")
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "CREATE TABLE TARGET_INFO_GPU_METRICS"
+            " (typeId INTEGER, metricId INTEGER, metricName TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE GPU_METRICS"
+            " (timestamp INTEGER, typeId INTEGER, metricId INTEGER, value REAL)"
+        )
+        # Same metric names map to DIFFERENT metricIds across GPU4, GPU6, and unrelated other_type!
+        db.executemany(
+            "INSERT INTO TARGET_INFO_GPU_METRICS VALUES (?, ?, ?)",
+            [
+                (gpu4, 1, "SMs Active [Throughput %]"),
+                (gpu4, 2, "DRAM Read Bandwidth [Throughput %]"),
+                (gpu4, 3, "DRAM Write Bandwidth [Throughput %]"),
+                (gpu4, 4, "Tensor Active [Throughput %]"),  # declared, 0 samples recorded
+                (gpu6, 41, "SMs Active [Throughput %]"),
+                (gpu6, 42, "DRAM Read Bandwidth [Throughput %]"),
+                (gpu6, 43, "DRAM Write Bandwidth [Throughput %]"),
+                (other_type, 99, "DRAM Read Bandwidth [Throughput %]"),
+                (other_type, 98, "One Other Metric"),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO GPU_METRICS VALUES (?, ?, ?, ?)",
+            [
+                # GPU4: t=1000 complete; t=1005 missing DRAM Write; t=1010 complete; Tensor absent.
+                (1000, gpu4, 1, 50.0),
+                (1000, gpu4, 2, 10.0),
+                (1000, gpu4, 3, 15.0),
+                (1005, gpu4, 1, 60.0),
+                (1005, gpu4, 2, 12.0),  # DRAM Write intentionally missing at t=1005
+                (1010, gpu4, 1, 70.0),
+                (1010, gpu4, 2, 20.0),
+                (1010, gpu4, 3, 25.0),
+                # GPU6: distinct metricIds (41/42/43)
+                (1000, gpu6, 41, 80.0),
+                (1000, gpu6, 42, 30.0),
+                (1000, gpu6, 43, 10.0),
+                # Unrelated non-source typeId with colliding metricName -> different metricId
+                (1000, other_type, 99, 1.0),
+            ],
+        )
+    hw = nvidia._hardware(db_path, h20, [(4, "GPU-aaaa"), (6, "GPU-bbbb")])
+    assert hw is not None
+    s4 = hw.samples[4]
+    assert s4["time"].tolist() == [1000, 1005, 1010]
+    assert s4["sm_active_pct"].tolist() == [50.0, 60.0, 70.0]
+    # t=1005 lacked DRAM Write -> must stay NaN (not 12.0 or 0.0)!
+    assert s4["memory_bw_pct"][0] == 25.0
+    assert np.isnan(s4["memory_bw_pct"][1])
+    assert s4["memory_bw_pct"][2] == 45.0
+    # Declared Tensor Active with 0 rows stays all-NaN and aggregates to None.
+    assert np.isnan(s4["tensor_active_pct"]).all()
+    assert decode._curve_stats(s4["tensor_active_pct"]) is None
+    assert decode._curve_stats(s4["memory_bw_pct"]) == {"mean": 35.0, "peak": 45.0}
+    assert "tensor_active_pct" in hw.missing
+    # GPU6 used its own isolated metricIds (41/42/43) without colliding with GPU4/other_type.
+    s6 = hw.samples[6]
+    assert s6["sm_active_pct"].tolist() == [80.0]
+    assert s6["memory_bw_pct"].tolist() == [40.0]
+
+
+def test_cuobjdump_family_arch_sm100f_keeps_header_and_matches_res_usage(tmp_path, monkeypatch):
+    """`arch = sm_100f` / `arch = sm_90a` headers are preserved over trailing `code for sm_100` /
+    `code for sm_90`, and unique base-arch fallback resolves standalone `code for sm_100`."""
+    multi_sass = """
+Fatbin elf code:
+================
+arch = sm_90a
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+\tcode for sm_90
+\t\tFunction : _Z1kPf
+        /*0000*/  FFMA R2, R2, R3, R4 ;
+        /*0010*/  EXIT ;
+
+Fatbin elf code:
+================
+arch = sm_100f
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+\tcode for sm_100
+\t\tFunction : _Z1kPf
+        /*0000*/  FFMA R2, R2, R3, R4 ;
+        /*0010*/  EXIT ;
+"""
+    multi_usage = """
+Fatbin elf code:
+================
+arch = sm_90a
+Resource usage:
+ Function _Z1kPf:
+  REG:128 STACK:0 SHARED:0 LOCAL:0
+
+Fatbin elf code:
+================
+arch = sm_100f
+Resource usage:
+ Function _Z1kPf:
+  REG:96 STACK:0 SHARED:512 LOCAL:0
+"""
+    monkeypatch.setattr(
+        nvidia,
+        "_cuobjdump",
+        lambda opt, _file: multi_sass if opt == "-sass" else multi_usage,
+    )
+    insts = Nvidia().read_binaries([tmp_path / "prog"])
+    assert [(i.arch, i.name, i.registers, i.shared) for i in insts] == [
+        ("sm_90a", "_Z1kPf", 128, 0),
+        ("sm_100f", "_Z1kPf", 96, 512),
+    ]
+
+    # Standalone `code for sm_100` (no `arch =` header) resolves uniquely to `arch = sm_100f`.
+    code_only_sass = """
+\tcode for sm_100
+\t\tFunction : _Z1kPf
+        /*0000*/  EXIT ;
+"""
+    sm100f_only_usage = """
+arch = sm_100f
+Resource usage:
+ Function _Z1kPf:
+  REG:64 STACK:0 SHARED:256 LOCAL:0
+"""
+    monkeypatch.setattr(
+        nvidia,
+        "_cuobjdump",
+        lambda opt, _file: code_only_sass if opt == "-sass" else sm100f_only_usage,
+    )
+    (fb_inst,) = Nvidia().read_binaries([tmp_path / "prog"])
+    assert (fb_inst.arch, fb_inst.registers, fb_inst.shared) == ("sm_100", 64, 256)
+
+    # Ambiguous base-arch candidates (`sm_100a` and `sm_100f`) still raise ValueError.
+    ambig_usage = sm100f_only_usage + """
+arch = sm_100a
+Resource usage:
+ Function _Z1kPf:
+  REG:80 STACK:0 SHARED:0 LOCAL:0
+"""
+    monkeypatch.setattr(
+        nvidia,
+        "_cuobjdump",
+        lambda opt, _file: code_only_sass if opt == "-sass" else ambig_usage,
+    )
+    with pytest.raises(ValueError, match="ambiguous.*_Z1kPf"):
+        Nvidia().read_binaries([tmp_path / "prog"])
+
+    # Mixed tables with (None, k): named same-base candidates take precedence over (None, k).
+    mixed1 = {(None, "_Z1kPf"): (9, 9), ("sm_100", "_Z1kPf"): (40, 40)}
+    assert nvidia._lookup_resources(mixed1, "sm_100f", "_Z1kPf") == (40, 40)
+
+    mixed2 = {
+        (None, "_Z1kPf"): (9, 9),
+        ("sm_100", "_Z1kPf"): (40, 40),
+        ("sm_100a", "_Z1kPf"): (60, 60),
+    }
+    with pytest.raises(ValueError, match="ambiguous"):
+        nvidia._lookup_resources(mixed2, "sm_100f", "_Z1kPf")
+
+    # (None, k) fallback still applies when no named same-base candidate exists.
+    other_base = {(None, "_Z1kPf"): (9, 9), ("sm_90a", "_Z1kPf"): (128, 0)}
+    assert nvidia._lookup_resources(other_base, "sm_100f", "_Z1kPf") == (9, 9)
+
+
+def test_reordered_anchor_clock_before_open_or_close_is_recognized():
+    """When the compiler schedules TAG_CLOCK's ST.E.128 ahead of TAG_OPEN/TAG_CLOSE within
+    `_PAIR_GAP`, `_tags()` still detects both anchor tags while ignoring distant pairs."""
+    body = [
+        "IMAD.MOV.U32 R22, RZ, RZ, 0x10000000",  # TAG_CLOCK
+        "IMAD.MOV.U32 R18, RZ, RZ, 0x40000000",  # TAG_OPEN
+        "ST.E.128 desc[UR18][R2.64+0x20], R20",  # TAG_CLOCK stored first
+        "ST.E.128 desc[UR18][R10.64+0x10], R16",  # TAG_OPEN stored second
+        "FFMA R2, R2, R3, R4",
+        "IMAD.MOV.U32 R14, RZ, RZ, 0x10000000",  # TAG_CLOCK
+        "ST.E.128 desc[UR18][R4.64+0x20], R12",  # TAG_CLOCK stored first
+        "IMAD.MOV.U32 R18, RZ, RZ, 0x8000000",  # TAG_CLOSE
+        "ST.E.128 desc[UR18][R4.64+0x10], R16",  # TAG_CLOSE stored second
+    ]
+    assert nvidia._tags(body) == frozenset({records.TAG_OPEN, records.TAG_CLOSE})
+
+    # Separated beyond _PAIR_GAP (more than 4 instructions between stores) -> not an anchor.
+    too_far = [
+        "IMAD.MOV.U32 R22, RZ, RZ, 0x10000000",
+        "ST.E.128 desc[UR18][R2.64+0x20], R20",
+        "FFMA R2, R2, R3, R4",
+        "FFMA R2, R2, R3, R4",
+        "FFMA R2, R2, R3, R4",
+        "FFMA R2, R2, R3, R4",
+        "IMAD.MOV.U32 R18, RZ, RZ, 0x40000000",
+        "ST.E.128 desc[UR18][R10.64+0x10], R16",
+    ]
+    assert nvidia._tags(too_far) == frozenset()

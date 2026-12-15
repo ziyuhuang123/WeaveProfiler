@@ -306,7 +306,7 @@ def test_resolve_warp_roles_three_tier_priority_and_fallbacks():
             3: [5, 6],  # Tier 3 differentiated: all waiting -> max duration waiting
             4: [],  # no region, has active_issue_warps -> async op name
             5: [],  # explicit warp_roles wins over idle
-            6: [],  # no region, no issue -> "idle"
+            6: [],  # no region, no issue -> "unobserved" (never auto-"idle")
         },
         region_durations={
             (2, 2): 999.0,  # waiting region has larger duration but must lose to non-waiting
@@ -324,7 +324,7 @@ def test_resolve_warp_roles_three_tier_priority_and_fallbacks():
         3: "wait_only_long",
         4: "tile_dma",
         5: "explicit_idle",
-        6: "idle",
+        6: "unobserved",
     }
 
 
@@ -371,3 +371,98 @@ def test_warp_roles_leading_zero_normalization_and_out_of_range_diagnostics():
         probe.resolve_warp_roles(spec_oob, 2, {})
     # Valid when warps_per_cta > 32
     assert probe.expand_warp_roles(spec_oob.warp_roles, warps_per_cta=64) == {32: "epilogue"}
+
+
+def test_region_category_optional_valid_and_invalid_values(write_input):
+    """Region.category defaults to None, accepts concise lowercase categories, and rejects bad."""
+    for cat in (
+        "compute",
+        "memory",
+        "sync",
+        "wait",
+        "epilogue",
+        "schedule",
+        "control",
+        "comm",
+        "load_store",
+        "reduce-sum",
+    ):
+        spec = _spec_with([{"name": "r", "file": "k.cu", "lines": [1, 2], "category": cat}])
+        assert spec.regions[0].category == cat
+
+    # Default None is backward-compatible and omitted when exclude_unset=True.
+    plain = _spec_with([{"name": "r", "file": "k.cu", "lines": [1, 2]}])
+    assert plain.regions[0].category is None
+    dumped = json.loads(plain.model_dump_json(by_alias=True, exclude_unset=True))
+    assert "category" not in dumped["regions"][0]
+
+    for bad in ("", "Compute", "a b", "load/store", "1compute", "a" * 33):
+        doc = copy.deepcopy(V6)
+        doc["regions"][0]["category"] = bad
+        found = rejected(write_input, doc)
+        assert any(p.where == "probe.json:/regions/0/category" for p in found.problems)
+
+
+def test_resolve_warp_roles_uniform_kernel_never_concatenates_multiple_roles():
+    """Uniform kernels never concatenate multiple Region.role values with '/' across every row.
+
+    - Multiple distinct roles on uniform warps -> "" (no "load/fma/store").
+    - Single shared non-empty role on uniform warps -> that single role.
+    - Differentiated warps may still join multiple roles on a specialized warp.
+    """
+    multi_role_uniform = _spec_with(
+        [
+            {"name": "load_step", "file": "k.cu", "lines": [1, 2], "role": "load"},
+            {"name": "fma_step", "file": "k.cu", "lines": [3, 4], "role": "fma"},
+            {"name": "store_step", "file": "k.cu", "lines": [5, 6], "role": "store"},
+        ]
+    )
+    resolved = probe.resolve_warp_roles(
+        multi_role_uniform,
+        warps_per_cta=4,
+        executed_region_indices={w: [0, 1, 2] for w in range(4)},
+    )
+    assert resolved == {0: "", 1: "", 2: "", 3: ""}
+
+    shared_single_role = _spec_with(
+        [
+            {"name": "load_step", "file": "k.cu", "lines": [1, 2], "role": "worker"},
+            {"name": "fma_step", "file": "k.cu", "lines": [3, 4], "role": "worker"},
+        ]
+    )
+    assert probe.resolve_warp_roles(
+        shared_single_role,
+        warps_per_cta=4,
+        executed_region_indices={w: [0, 1] for w in range(4)},
+    ) == {0: "worker", 1: "worker", 2: "worker", 3: "worker"}
+
+
+def test_resolve_warp_roles_distinguishes_all_five_states():
+    """Five-state classification separates active, explicit idle, unobserved, inactive_path,
+    and missing/unreliable warps, and never auto-labels unprobed warps as 'idle'."""
+    spec = _spec_with(
+        [
+            {"name": "load", "file": "k.cu", "lines": [1, 2], "role": "loader"},
+            {"name": "mma", "file": "k.cu", "lines": [3, 4], "role": "math"},
+        ],
+        warp_roles={"2": "idle"},
+    )
+    resolved = probe.resolve_warp_roles(
+        spec,
+        warps_per_cta=8,
+        executed_region_indices={0: [0], 1: [1]},
+        active_wait_warps={3: "tma_load"},
+        observed_warps={0, 1, 2, 3, 4, 5, 6},  # warp 7 has no warp anchor at all
+        unreliable_warps={6},  # warp 6 has unreliable clock rate and no probes
+        inactive_path_warps={4},  # warp 4 took only an inactive conditional path
+    )
+    assert resolved == {
+        0: "loader",
+        1: "math",
+        2: probe.WarpRoleState.IDLE,  # explicit warp_roles only
+        3: "tma_load",  # observed via async wait
+        4: probe.WarpRoleState.INACTIVE_PATH,
+        5: probe.WarpRoleState.UNOBSERVED,  # anchored but unprobed
+        6: probe.WarpRoleState.MISSING,  # unreliable record
+        7: probe.WarpRoleState.MISSING,  # missing anchor
+    }

@@ -19,8 +19,8 @@
       "name": "tensor_active_pct",
       "metrics": ["Tensor Active [Throughput %]"],
       "scale": 1.0,
-      "label": "Compute — Tensor Active %",
-      "short": "Compute"
+      "label": "Tensor Active %",
+      "short": "Tensor Active"
     },
     {
       "name": "sm_active_pct",

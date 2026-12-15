@@ -2,106 +2,126 @@
 
 [中文](README.md)
 
-**An in-kernel GPU timeline profiler built for AI coding agents and CUDA engineers** — zero kernel signature edits, low-overhead (~2–5%) single-register AST instrumentation, five scientific validation gates, high-frequency hardware curves, publication-grade 4-panel `overview.png`, `summary.json`, full-SM Perfetto traces, and tamper-evident `seal.json`.
+**A nanosecond-resolution in-kernel GPU timeline profiler built for AI coding agents and GPU engineers** — **without editing a single byte of your target repository**, WeaveProfiler places when each warp computes, when it waits, who it waits on, and the GPU's simultaneous hardware utilization curves onto one unified timeline, guarded by five automatic quality checks so you know the numbers are accurate, low-overhead, and trustworthy.
 
-## Highlights
+| Dimension | Nsight Systems (`nsys`) | Nsight Compute (`ncu`) | **WeaveProfiler** |
+|---|---|---|---|
+| **What you see** | Each kernel launch as one opaque bar with no internal pipeline view | Aggregate instruction & memory counters without a live execution timeline | **Per-warp roles, compute/wait phases, and async pipeline depth aligned with high-frequency hardware curves** |
+| **Effect on async timing** | Minimal overhead, but lacks in-kernel visibility | Replays kernels many times, which can distort real async overlap and multi-GPU rhythm | **Captures real execution directly (no replay) and validates overhead against the uninstrumented build** |
+| **Source edits required** | None | None | **None** (instruments an isolated copy; target repository stays untouched) |
 
-- **Non-invasive AST instrumentation**: Copies the kernel source tree and instruments the copy via `tree-sitter-cpp` (no preprocessor or build-flag capture needed). Uses a fixed-address virtual buffer and a single-register cursor without changing kernel signatures or adding warp-wide synchronizations.
-- **Five scientific validation gates + register spill flagging**: A 3-build, 6-run pipeline verifies **output equivalence**, **record completeness**, **instrumentation overhead**, **main instruction structure**, and **SM occupancy**, while surfacing register spill flags.
-- **Publication-grade 4-panel `overview.png` (200 DPI) & multi-resolution artifacts**:
-  - **Panel A (Hardware Curves)**: High-frequency hardware utilization curves (compute, memory bandwidth, SM active, multi-GPU links) with an external top legend, `y=100` reference line, kernel-end marker, magenta zoom link band, and a 2-row **Hardware Summary Card** (`peak` / `mean`) below;
-  - **Panel B (All-SM Phase Waterfall)**: Vectorized RGB raster showing color-coded phases across all SMs, sub-pixel short-wait suppression so brief waits never drown out compute, idle SMs left blank, and a magenta zoom link band;
-  - **Panel C (Representative SM/CTA Full-Duration Warp View)**: `W00 · role` warp labels (driven by `probe.json`'s `warp_roles` / `regions[].role`), async in-flight depth bars, adaptive-LOD green `▼` issue needles, per-warp summary column, and a magenta dashed zoom selection box;
-  - **Panel D (Deterministic 32-iter Local Zoom Window)**: Zoomed steady-state/peak 32-iteration window (or high-wait/p50 CTA view) with integer depth numbers, dense `▼` issue markers, and in-window stats linked to Panels A–C; automatically omitted when sparse kernels are already clearly resolved;
-  - **`summary.json`, `trace.perfetto-trace.gz`, & `seal.json`**: Structured per-phase latency and async `in_flight` metrics; native protobuf Perfetto trace covering all SMs within a 5M-slice budget (tracks named `CTA <n> · W00 (role)`, open locally at `ui.perfetto.dev`, re-exportable by SM/CTA via `weaveprof trace` or MCP `export_trace`); read-only verifiable HMAC-SHA256 `seal.json`.
-- **Broad NVIDIA GPU support & PMU sampling controls**:
-  - Generic architecture profiles for SM80 (Ampere), SM89 (Ada), SM90 (Hopper), and SM100–103 (Blackwell) with runtime SM-count detection, plus calibrated presets (`H20`, `B200`, `B300`);
-  - High-frequency single-GPU defaults (e.g., 200 kHz on H20, 100 kHz on B200/B300), automatic multi-GPU frequency budgeting across devices, and a single automatic 20 kHz fallback if any GPU records zero samples;
-  - Environment overrides: `WEAVEPROF_HW_FREQ_HZ` (explicit PMU sampling frequency in Hz), `WEAVEPROF_HW_DEVICES=first|all` (default `first` samples the primary GPU at full rate; set `all` to sample every GPU with budgeted frequency), `WEAVEPROF_HOME` (relocate `~/.weaveprof` locks, runs, and caches), `WEAVEPROF_PLATFORM_FILE` (custom SKU JSON), and `WEAVEPROF_NSYS` (custom collector binary path).
-- **Clean responsibility boundary**: Supports Python 3.10–3.14; `doctor` makes zero `sudo` calls, imposes no `.dist-info` startup refusal, and installs no host interceptor hooks. Remote access, package installs, GPU selection, queueing, and privilege policy stay with the user and their agent.
+---
 
-## 5-Minute Single-GPU Quickstart (No `sudo` Required)
+## ⚡ Quick Start: One Prompt with Your AI Agent
 
-The repository includes a self-contained single-GPU CUDA GEMM example in [`examples/quickstart-gemm/`](examples/quickstart-gemm/) requiring only `nvcc` and Python (no PyTorch dependency; compiles with `nvcc -arch=native` to match the host GPU; if installed via `pip`, clone the repository first to access `examples/`):
+You do not need to memorize CLI flags or hand-craft configuration files first. Simply point your AI coding agent (**Claude Code, Codex, Antigravity, Cursor, Qwen Code**, etc.) at this repository (`https://github.com/ziyuhuang123/WeaveProfiler`) and your target kernel repository, and paste any prompt below:
 
-### 1. Install
+### Prompt 1: Single-GPU CUDA Kernel Profiling
 
-```bash
-# Option A: uv (recommended; include [mcp] for local MCP server support)
-uv tool install "weaveprof[mcp] @ ."
+> Read the docs and bundled skill in `https://github.com/ziyuhuang123/WeaveProfiler`, install WeaveProfiler in my GPU environment, run a read-only environment check and an offline probe preflight, then profile `<kernel_name>` in `<target_repo_path>` **without modifying any file in the target repository**. Deliver `overview.png`, a summary of the main bottlenecks, and the `seal.json` verification verdict.
 
-# Option B: standard pip (CLI / profiling engine only on GPU nodes)
-pip install .
-```
+### Prompt 2: Multi-GPU / Async Warp-Specialized Kernel
 
-### 2. Inspect machine facts (zero `sudo`)
+> Use WeaveProfiler to profile `<kernel_name>` in `<target_repo_path>` without editing the source repo. Name the distinct warp roles (e.g., load / compute / epilogue), mark key async issue and wait points, sample hardware curves on the primary GPU at full rate by default, and pinpoint what waiting stalls the pipeline most.
 
-```bash
-weaveprof doctor
-```
+### Prompt 3: Read-Only Seal Verification & On-Demand Perfetto Export
 
-Prints one compact JSON line reporting detected GPUs, `hardware.is_root`, `off`/`direct`/`sudo` readiness, build tools, and installed core packages.
+> Use WeaveProfiler to run a read-only integrity check on `<artifact_dir>` against `<source_dir>`. Once verified, export SMs `<e.g. 3,17>` from the saved records into a `.perfetto-trace.gz` file outside `<artifact_dir>` so I can zoom into it locally at `ui.perfetto.dev`.
 
-### 3. Profile the bundled CUDA GEMM example (no `sudo`)
+**What the agent handles automatically vs. what you review:**
+- **Read-only inspection & 1-second offline preflight**: The agent checks detected GPUs, hardware-counter readiness, and build tools (never silently elevating privileges), then validates probe line ranges offline before reserving any GPU time.
+- **Isolated profiling & self-iteration**: The agent prepares an external input directory and runs isolated A/B builds and quality gates; if probes are placed too tightly inside a hot loop, structured feedback lets the agent refine them and rerun.
+- **You review only verified results**: Check the final pass verdict, inspect `overview.png` for the bottleneck, and verify `seal.json`. For manual installation, CLI flags, and environment variables, see [docs/cli-advanced.md](docs/cli-advanced.md).
 
-```bash
-# Software warp timeline only (works out of the box on any GPU with nvcc)
-weaveprof profile examples/quickstart-gemm/src examples/quickstart-gemm/input --hardware off
+---
 
-# If doctor reports hardware.direct.available == true (or inside a root container):
-weaveprof profile examples/quickstart-gemm/src examples/quickstart-gemm/input --hardware direct
-```
+## 🔍 Real Open-Source Kernel Results (Read All 4 Panels in 30 Seconds)
 
-> To collect hardware counters with `sudo` as a non-root user, explicitly pass `--hardware sudo`. WeaveProfiler elevates only the collector (`sudo -n nsys profile --run-as=<user> ...`) while keeping the profiled process unprivileged.
+All four figures below were produced directly by WeaveProfiler on real GPUs (single-GPU `NVIDIA Blackwell SM100 (152 SMs)` and 4-GPU `NVIDIA Hopper H20 (78 SMs/GPU)`) with zero modifications to the target repositories, passing all five automatic quality gates (**0 register spills**) and cryptographic sealing. On multi-GPU workloads, hardware curves default to full-rate sampling on the primary GPU (GPU 0) to avoid cross-GPU sampling contention:
 
-### 4. Inspect artifacts and verify the seal
+**Example 1: SGLang DeepSeek Top-K (4-slot concurrent folding + Panel D unfolding all 16 warps + scalar zero-Tensor signature)**
 
-The final stdout line is compact JSON (`code`, `out`, `files`):
-- When `code == 0`, open `<out>/overview.png` for the publication-grade 4-panel timeline and inspect `<out>/summary.json` for per-phase metrics.
-- Open `<out>/trace.perfetto-trace.gz` in [ui.perfetto.dev](https://ui.perfetto.dev) (parsed locally in your browser; nothing is uploaded).
-- Verify artifact integrity anytime:
+![SGLang DeepSeek Top-K overview](docs/assets/example_sglang_topk.png)
 
-```bash
-weaveprof verify <out> examples/quickstart-gemm/src
-```
+> `NVIDIA Blackwell SM100 (152 SMs)` · `deepseek_v4_topk_transform_kernel — 496.8 µs` · 255,648 events · kernel overhead **`+3.64%`** · 0 spills. **Panel C** (SM 88) folds `8 CTAs in 4 slots` (`4×16 concurrent warps folded`), while **Panel D** (`CTA 234`, `0.0–235.9 µs`) unfolds all 16 worker warps cleanly; the hardware summary confirms a pure scalar kernel: **DRAM BW peak 76.0% / mean 40.2%**, **SM Active mean 97.7%**, and **Tensor Active 0.0% (no activity)**.
 
-## AI Agent Integration (MCP + Skill)
+**Example 2: FlashAttention-2 Backward (Full 4-panel A–D view revealing causal long tail and 32-iteration inner cadence)**
 
-Supports **Claude Code, Codex, Antigravity, and Qwen Code**:
+![FlashAttention-2 Backward overview](docs/assets/example_fabwd.png)
 
-```bash
-weaveprof install --agent claude-code   # claude-code | codex | antigravity | qwen
-```
+> `NVIDIA Blackwell SM100 (152 SMs)` · `flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel — 639.1 µs` · 327,168 events · kernel overhead **`+6.50%`** · 0 spills. **Panels A/B** visually expose the causal-attention long tail after `300 µs` and matching staircase drop in SM Active; **Panel C** covers SM 2 · CTA 16 while **Panel D** (`72.7–221.7 µs` micro-zoom) resolves tile-boundary prologue/epilogue transitions and alternating two-phase cadence (`qk_softmax_dp_ds` / `dv_dq_dk_atomic`). Hardware summary: **Tensor Active peak 61.0% / mean 35.3%**, **DRAM BW peak 41.0% / mean 18.3%**, **SM Active mean 62.9%**.
 
-`install` registers the user-level skill, registers the MCP server by absolute path when a GPU is present locally (never touching shell rc files or `PATH`), and initializes the sealing key. The MCP server exposes `profile`, `doctor`, `verify`, and `export_trace`.
+**Example 3: 4× Hopper H20 DeepGEMM MegaMoE (Primary-GPU 200 kHz 5-curve capture + NVLink burst aligned to `dispatch_sync`)**
 
-For remote GPUs (SSH, Docker, Slurm, Kubernetes), install `weaveprof` on the GPU machine and drive the non-interactive CLI; place any device lock or job wrapper in `run.json`'s `wrap` field.
+![4x H20 DeepGEMM MegaMoE overview](docs/assets/example_megamoe_h20.png)
 
-## CLI Reference
+> `4× NVIDIA Hopper H20 (78 SMs/GPU)` · `sm90_fp8_mega_moe_l1_impl — 358.0 µs` · 196,526 events · kernel overhead **`+7.11%`** · 0 spills. Primary-GPU full-rate capture (`GPU 0 of 4, 200 kHz, 72 samples`) aligns all 5 hardware curves: **NVLink TX/RX bidirectional peak 21.0%** at `t ≈ 31 µs` lines up precisely with `dispatch_sync`, alongside **DRAM BW peak 93.0% / mean 76.3%**, **Tensor Active ×4 peak 24.0% / mean 16.7%**, and **SM Active mean 96.6%**. **Panel C** (SM 50 · CTA 36) unpacks 12 warps across 5 roles (`dispatch`, `loader_a`, `loader_b`, `math_wg0`, `math_wg1`) with green async issue pins.
 
-| Command | Purpose |
-|---|---|
-| `weaveprof profile <source_dir> <input_dir> --hardware off\|direct\|sudo [--out <dir>]` | Profile a kernel; last stdout line is compact JSON |
-| `weaveprof plan <source_dir> <input_dir> [--diff]` | 1 s offline check of `probe.json`/`run.json` and AST probe sites (no GPU) |
-| `weaveprof doctor` | Report objective machine facts (single JSON line, zero `sudo`) |
-| `weaveprof verify <out_dir> <source_dir>` | Verify artifact directory and source files against `seal.json` |
-| `weaveprof trace <out_dir> (--sm 3,17 \| --cta 0,4) [--gpu 0] [--out <file>]` | Re-export a Perfetto trace from `records.bin` for specific SMs or CTAs |
-| `weaveprof clean` | Empty the default `~/.weaveprof/runs` directory |
-| `weaveprof install --agent claude-code\|codex\|antigravity\|qwen` | Register user-level skill and MCP server |
-| `weaveprof mcp` | Start the stdio MCP server (requires `weaveprof[mcp]`) |
+**Example 4: CUTLASS 4.x Blackwell FP16 2-SM UMMA GEMM (8-warp specialization + exposed 8-SM idle band)**
 
-## Development & Documentation
+![CUTLASS 4.x Blackwell FP16 GEMM overview](docs/assets/example_cutlass.png)
 
-```bash
-uv sync            # install runtime and dev dependencies
-uv run ruff check  # lint
-uv run pytest      # run unit tests (no GPU required)
-```
+> `NVIDIA Blackwell SM100 (152 SMs)` · `device_kernel — 195.2 µs` · 106,092 events · kernel overhead **`+7.62%`** · 0 spills. **Panel B** shows 144 of 152 active SMs (clearly exposing the 8-SM idle white band) across 14 regular mainloop waves; **Panel C** (SM 8 · CTA 8) displays 8 specialized warps (`mma`, `sched`, `main_load`, `idle`, and `epilogue` 8-subtile stores with green async issue pins and in-flight depth). Hardware summary: **Tensor Active peak 85.0% / mean 71.4%**, **DRAM BW peak 60.0% / mean 24.8%**, **SM Active mean 91.5%**.
 
-- [docs/ui.md](docs/ui.md): Input/output schemas, CLI/MCP contract, and dependencies (Chinese)
-- [docs/architecture.md](docs/architecture.md): Five-layer architecture, in-kernel recorder, and GPU platform model
-- [examples/quickstart-gemm/README.md](examples/quickstart-gemm/README.md): Single-GPU CUDA GEMM quickstart walkthrough
+**How to read the 4 panels in 30 seconds:**
+- **Panel A (Top hardware curves + bottom summary card)**: Shows how busy the GPU hardware actually is over the exact same window (Tensor compute, HBM/DRAM memory bandwidth, active SMs, plus NVLink TX/RX on multi-GPU — sampled on primary GPU 0 at full rate by default), summarized in the peak/mean Hardware Summary card at the bottom.
+- **Panel B (All-SM waterfall)**: Stacks every physical SM on one timeline using soft low-saturation stage hues and concurrency depth shading (plus a top CTA concurrency strip) so idle SM bands, load imbalance, or tail stragglers jump out immediately.
+- **Panel C (Representative SM/CTA warp timeline)**: Shows each warp's role label, stage blocks, and async issue pins / in-flight depth; when multiple CTAs share one SM concurrently (e.g., 4×16 warps in SGLang Top-K), concurrent warps fold cleanly into CTA slots while Panel D unfolds one full CTA.
+- **Panel D (On-demand automatic micro-zoom)**: Automatically unfolds a folded single CTA or zooms a dense inner-loop slice, linked across Panels A–C with magenta dashed markers; omitted cleanly when Panel C is already legible.
 
-## License
+---
 
-[Apache License 2.0](LICENSE)
+## 🧠 How It Works & Architecture
+
+### Core Ideas in 3 Plain Answers
+
+1. **Why can't traditional profilers show the in-kernel warp pipeline?**
+   System tracers (`nsys`) draw each kernel launch as one solid bar without revealing warp-to-warp interaction inside it, while hardware counter profilers (`ncu`) rely on multi-pass kernel replay that can alter real asynchronous overlap and multi-GPU timing.
+2. **How does WeaveProfiler capture an in-kernel timeline with zero repo edits and zero signature changes?**
+   It copies your source into a temporary workspace, parses the syntax tree automatically to inject lightweight timer calls around declared regions, and maps a hidden record buffer at a fixed GPU virtual address before launch — so the kernel's parameter list never changes and your original repository stays untouched byte-for-byte.
+3. **Why can you trust that measurement itself didn't distort the kernel?**
+   Every profile builds both the uninstrumented original and the instrumented copy, runs alternating A/B comparisons, and enforces **5 automatic quality checks**: (1) bitwise identical math output (or user-approved tolerance), (2) zero dropped or unpaired records, (3) stable baseline timing with bounded instrumentation overhead, (4) preserved main compute instructions, and (5) preserved SM concurrency. Only runs that pass all five receive a tamper-evident `seal.json` (and non-blocking effects like extra register spills are explicitly flagged).
+
+### Five-Layer Unidirectional Architecture & Extensibility
+
+![WeaveProfiler Five-Layer Unidirectional Architecture](docs/assets/architecture_en.png)
+
+| Layer | Role | Modules / Directories | Responsibility |
+|---|---|---|---|
+| **L1 Access** | User & agent interface | `cli.py`, `mcp_server.py`, `install/` | CLI commands, MCP tools, and bundled skill — argument parsing and delivery only, zero profiling logic |
+| **L2 Orchestration** | End-to-end controller | `pipeline.py`, `doctor.py` | Sequences isolated builds, A/B runs, validation, plotting, and sealing; read-only machine inspection (zero `sudo`) |
+| **L3 Capabilities** | 7 isolated stations | `inject`, `runner`, `capture`, `decode`, `checks/`, `export/`, `seal` | AST injection, isolated build/run, hardware capture, decoding, 5 checks, figure/Perfetto export, sealing — **no cross-imports** |
+| **L4 Descriptions** | Schemas & adapters | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | Shared data schemas isolating GPU models, kernel languages, and AI coding host specifics from the core engine |
+| **L5 In-Kernel** | Minimal GPU runtime | `recorders/`, `runonce/` | Zero-dependency GPU timer macros and fixed-address buffer mapping that keep kernel signatures untouched |
+
+**Clean boundary & easy extension**: Everything that varies across users or clusters (remote access, package installs, GPU selection, device locking, `sudo` policy) stays with the user and their agent; only the invariant scientific profiling core lives in WeaveProfiler. Code follows top-down layering (no upward dependencies, and L3's 7 capability modules never import each other, enforced mechanically by `tests/unit/test_layering.py`). Supporting a new GPU architecture touches only `platforms/`, a new kernel language (e.g., Triton or HIP) touches `frontends/` + `recorders/`, and a new AI coding host touches only `hosts/` — with zero edits to L1–L3.
+
+---
+
+## 📊 Cross-Agent 4 × 6 Open-Source Kernel Benchmark
+
+On `NVIDIA Blackwell SM100 (152 SMs)`, four major AI coding agents received the **exact same 6-round prompt** and independently used WeaveProfiler with **zero source-repository modifications** across six production open-source kernel libraries (CUTLASS 4.x, SGLang Top-K, Marlin INT4, FlashMLA, FlashAttention Backward, and DeepGEMM MegaMoE EP4):
+
+![WeaveProfiler 4x6 Cross-Agent Open-Source Kernel Benchmark](docs/assets/benchmark_4x6.png)
+
+> Fair timing formula: `Net Active Time = (Round End − Prompt Start) − HTTP 429 rate-limit retries − Human prompt intervals`. Both **R1–R5 20/20 (100%)** and **R6 2/2 attempted** passed all five quality checks (bitwise output equivalence, full-SM Perfetto export, valid HMAC-SHA256 seal) with **0** target-repo edits.
+
+| Model & Reasoning Setting | R1 CUTLASS 4.x | R2 SGLang Top-K | R3 Marlin INT4 | R4 FlashMLA | R5 FlashAttn Bwd | R6 DeepGEMM MegaMoE (4 GPUs) | R1–R5 Total |
+|---|---|---|---|---|---|---|---|
+| **#1 `gpt-6.3-astra`** `(effort: ultra)` | 23.6m (`+1.23%`, 8.3k) | 8.7m (`+9.96%`, 525k) | 9.3m (`+2.96%`, 15.6k) | 21.6m (`+4.17%`, 80.3k) | 13.5m (`+5.63%`, 606k) | `Not run (5/5 R1–R5)` | **76.6m** · 40 regions · 1.24M slices |
+| **#2 `deepseek-v4.1-flash-1017`** `(thinking: adaptive, effort: max)` | 19.5m (`+0.26%`, 4.5k) | 11.2m (`+9.47%`, 786k) | 23.2m (`+7.91%`, 81.6k) | 26.9m (`-0.79%`, 5.0k) | 20.8m (`+1.16%`, 81.9k) | `code=0, +3.46%, 6 reg, 9.7k slices` (4×152 SM) | **101.6m** · 27 regions · 0.96M slices |
+| **#3 `qwen4-max`** `(thinking: adaptive, effort: max)`\* | 31.8m (`+0.99%`, 9.1k) | 18.6m (`+6.39%`, 328k) | 17.8m (`+1.52%`, 19.3k) | 30.7m (`-1.26%`, 2.7k) | 14.7m (`+1.06%`, 32.8k) | `code=0, +3.78%, 2 reg*, 1.2k slices` (4×152 SM) | **113.6m** · 21 regions · 0.39M slices |
+| **#4 `gemini-4-neon-xhigh`** `(extra high)` | 23.7m (`+1.87%`, 18.3k) | 15.8m (`+7.30%`, 360k) | 34.6m (`+7.33%`, 166k) | 26.3m (`+6.37%`, 164k) | 17.8m (`+8.55%`, 639k) | `Not run (5/5 R1–R5)` | **118.1m** · 56 regions · 1.35M slices |
+
+\* Note: `qwen4-max` R1–R5 net active time excludes `63.2m` of `HTTP 429 rate-limit retries`; its R6 `2 reg*` result wrapped only outer-shell loops (304 events), transparently asterisked for granularity clarity. Parentheses show kernel-level overhead and exported Perfetto slices; per-round times are rounded to one decimal place, so their displayed sum may differ by `0.1m` from the exact unrounded total (e.g., `76.6m` / `118.1m`).
+
+---
+
+## 🛠️ Manual / CLI Reference & Developer Documentation
+
+- [Manual Installation, CLI Reference & Environment Variables](docs/cli-advanced.md) (`docs/cli-advanced.md`)
+- [Input/Output Schemas & Interface Reference](docs/ui.md) (`docs/ui.md`)
+- [System Architecture Overview](docs/architecture.md) (`docs/architecture.md`)
+- [Contributor & Coding Agent Guide](AGENTS.md) (`AGENTS.md`)
+- [Single-GPU CUDA GEMM Quickstart Example](examples/quickstart-gemm/README.md) (`examples/quickstart-gemm/`)
+- License: [Apache License 2.0](LICENSE)

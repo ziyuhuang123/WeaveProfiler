@@ -14,7 +14,7 @@ Three builds and six runs, each wrapped in `run.json`'s `wrap`:
     run 3  final, timed, outputs saved after calls 4, 5
     run 4  final, timed
     run 5  original, timed, outputs saved after calls 4, 5
-    run 6  final, records kept after call 4 (with hardware counters if requested)
+    run 6  final, records and outputs kept after call 4 (with hardware counters if requested)
 
 When the collector trace is available, runs 1, 3, 4, and 5 are traced over their
 timed calls for kernel-basis overhead, and run 6 over call 4 for per-GPU kernel
@@ -42,6 +42,8 @@ from pathlib import Path
 from typing import Any
 
 from weaveprof import capture, checks, decode, inject, runner, seal
+from weaveprof.checks._output import output_with_recorded
+from weaveprof.checks._stack import spill_summary
 from weaveprof.export import Selection, figure, select, trace
 from weaveprof.formats import paths, records
 from weaveprof.formats import probe as probe_format
@@ -631,6 +633,7 @@ class _Call:
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
             calls=RECORD_CALL,
+            save_outputs=(RECORD_CALL,),
             record_call=RECORD_CALL,
             mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
             buffer_bytes=size,
@@ -752,7 +755,7 @@ class _Call:
                 marked_calls=marked_calls,
                 recorded_offset=recorded_offset,
             )
-        missing = _hardware_env_failures(hardware_rows, first_only=first_only)
+        missing = _hardware_env_failures(hardware_rows)
         if self.hardware != HardwareMode.OFF and missing:
             extra.append(
                 Problem(
@@ -774,7 +777,22 @@ class _Call:
             platform=platform,
             kernel=kernel,
         )
-        results = [check(evidence) for check in checks.CHECKS]
+        results = [
+            output_with_recorded(evidence, run6[0], recorded_call=RECORD_CALL)
+            if check is checks.output
+            else check(evidence)
+            for check in checks.CHECKS
+        ]
+        for res in results:
+            if res.check == Check.OUTPUT:
+                for deg in res.summary.get("degenerate_outputs") or ():
+                    self.notices.append(
+                        f"output {deg['output']!r} on GPU {deg['gpu']} matched bitwise as "
+                        f"{deg['reason']} ({deg['elements']} elements, dtype={deg['dtype']}); "
+                        "verify the kernel wrote non-trivial output"
+                    )
+            elif res.check == Check.OVERHEAD and res.summary.get("near_limit_warning"):
+                self.notices.append(str(res.summary["near_limit_warning"]))
         problems = [p for r in results if not r.passed for p in r.problems] + extra
         self.failed = tuple(
             dict.fromkeys([r.check for r in results if not r.passed] + [p.check for p in extra])
@@ -783,19 +801,36 @@ class _Call:
         # Register-spill flags mark instrumentation effects without blocking exit status.
         flags = checks.stack_flags(evidence)
         self.flagged = len(flags)
+        spill = spill_summary(
+            evidence,
+            flags,
+            orig_build_log=_read_log(self.work / "build-orig.log"),
+            inst_build_log=_read_log(self.work / "build-inst-final.log"),
+        )
+        if spill.get("severity") == "high" and spill.get("recommendation"):
+            self.notices.append(str(spill["recommendation"]))
         gpu_order = sorted(timelines, key=int)
         if self.hardware != HardwareMode.OFF:
             for gpu in gpu_order:
                 aligned, block = hardware_rows[gpu]
                 if (
-                    aligned is None
-                    and block.get("alignment_error_pct") is not None
-                    and not block.get("not_collected")
-                    and not _is_skipped_first(block)
-                    and not block.get("_launch_missing")
+                    block.get("not_collected")
+                    or _is_skipped_first(block)
+                    or block.get("_launch_missing")
                 ):
+                    continue
+                mismatch = block.get("alignment_error_pct")
+                if aligned is None and mismatch is not None:
+                    self.notices.append(_alignment_omission_notice(gpu, mismatch))
+                elif aligned is not None and block.get("alignment_confidence") == "low":
+                    detail = (
+                        f" ({float(mismatch):.3f}% duration mismatch)"
+                        if mismatch is not None and math.isfinite(float(mismatch))
+                        else ""
+                    )
                     self.notices.append(
-                        _alignment_omission_notice(gpu, block["alignment_error_pct"])
+                        f"hardware alignment confidence is low on GPU {gpu}{detail}: "
+                        "software timeline is valid, interpret hardware correlation with caution"
                     )
         valid_spans = {
             g: span
@@ -810,6 +845,15 @@ class _Call:
         )
         if display_notice is not None:
             self.notices.append(display_notice)
+        gpu_summaries = {
+            gpu: decode.summarize(
+                timelines[gpu], plan, probe, run6[1], hardware_rows[gpu][0], flags=flags
+            )
+            for gpu in gpu_order
+        }
+        primary_diag = gpu_summaries[primary_gpu].get("diagnostic_quality")
+        raw_grade = primary_diag.get("grade") if isinstance(primary_diag, Mapping) else None
+        diagnostic_grade = raw_grade if isinstance(raw_grade, str) else None
         draw_order = [primary_gpu, *(g for g in gpu_order if g != primary_gpu)]
         draw_timelines = [timelines[g] for g in draw_order]
         trace_timelines = [timelines[g] for g in gpu_order]
@@ -825,6 +869,7 @@ class _Call:
             flags,
             arch=arch,
             chosen_gpu=primary_gpu,
+            diagnostic_grade=diagnostic_grade,
         )
         if no_picture is not None:
             problems = [*problems, no_picture]
@@ -857,6 +902,8 @@ class _Call:
             hardware_rows,
             primary_gpu=primary_gpu,
             figure_meta=self.figure_meta,
+            spill=spill,
+            gpu_summaries=gpu_summaries,
         )
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
@@ -881,6 +928,7 @@ class _Call:
         flags: Sequence[dict[str, Any]] = (),
         arch: str | None = None,
         chosen_gpu: str | None = None,
+        diagnostic_grade: str | None = None,
     ) -> Problem | None:
         """Render overview.png, or log the full traceback and return a user-facing Problem."""
         keys = sorted(hardware_rows, key=int)
@@ -889,6 +937,14 @@ class _Call:
             if chosen_gpu is not None and chosen_gpu in hardware_rows
             else _choose_display_gpu(keys, hardware_rows)
         )
+        hw_aligned, hw_block = hardware_rows[chosen]
+        hardware_alignment_note: str | None = None
+        if hw_aligned is not None and hw_block.get("alignment_confidence") == "low":
+            err = hw_block.get("alignment_error_pct")
+            if isinstance(err, (int, float)) and not isinstance(err, bool) and math.isfinite(err):
+                hardware_alignment_note = f"low alignment (±{float(err):.1f}%)"
+            else:
+                hardware_alignment_note = "low alignment"
         hw_obj = capture_data.hardware if capture_data is not None else None
         hw_freq_hz = hw_obj.frequency_hz if hw_obj is not None else None
         resolved_arch = (
@@ -903,14 +959,17 @@ class _Call:
                 shown,
                 self.artifacts / FIGURE,
                 sm_count=platform.compute_units,
-                hardware=hardware_rows[chosen][0],
-                hardware_why=hardware_rows[chosen][1].get("why"),
+                hardware=hw_aligned,
+                hardware_why=hw_block.get("why"),
                 flags=flags,
                 curves=platform.curves,
                 device_name=platform.name,
                 arch=resolved_arch,
                 hw_freq_hz=hw_freq_hz,
                 n_gpus=len(timelines),
+                gpu_index=int(chosen) if str(chosen).isdigit() else 0,
+                diagnostic_grade=diagnostic_grade,
+                hardware_alignment_note=hardware_alignment_note,
             )
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
@@ -1141,6 +1200,17 @@ class _Call:
             aligned, block = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
+            elif _all_curves_empty(block):
+                aligned = None
+                block = {
+                    **block,
+                    "available": False,
+                    "why": block.get("why")
+                    or "not collected: all hardware metric curves in the kernel window are NaN",
+                    "not_collected": True,
+                }
+            elif aligned is None and block.get("samples_in_window") == 0:
+                block = block | {"not_collected": True}
             matched[gpu] = (aligned, block)
 
         for gpu in timelines:
@@ -1215,6 +1285,8 @@ class _Call:
         hardware_rows,
         primary_gpu: str | None = None,
         figure_meta: Mapping[str, Any] | None = None,
+        spill: Mapping[str, Any] | None = None,
+        gpu_summaries: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
@@ -1244,9 +1316,14 @@ class _Call:
         per_gpu = []
         for gpu in sorted(timelines, key=int):
             aligned, block = hardware_rows[gpu]
+            decoded = (
+                gpu_summaries[gpu]
+                if gpu_summaries is not None and gpu in gpu_summaries
+                else decode.summarize(timelines[gpu], plan, probe, trace_data, aligned, flags=flags)
+            )
             row = {
                 "gpu": int(gpu),
-                **decode.summarize(timelines[gpu], plan, probe, trace_data, aligned, flags=flags),
+                **decoded,
             }
             process = run6_processes.get(gpu)
             row["device"] = process.result.get("device") if process else None
@@ -1287,6 +1364,39 @@ class _Call:
                     zoom_reason = figure_meta.get("zoom_reason")
                     if zoom_reason:
                         shown_in_figure["zoom_reason"] = str(zoom_reason)
+            panel_c = figure_meta.get("panel_c")
+            if isinstance(panel_c, Mapping):
+                shown_in_figure["panel_c"] = dict(panel_c)
+            if "panel_d" in figure_meta:
+                panel_d = figure_meta.get("panel_d")
+                if isinstance(panel_d, Mapping):
+                    panel_d_dict = dict(panel_d)
+                    shown_in_figure["panel_d"] = panel_d_dict
+                    if "zoom_cta" not in shown_in_figure:
+                        pd_cta = panel_d_dict.get("cta")
+                        if pd_cta is not None and not isinstance(pd_cta, bool):
+                            try:
+                                shown_in_figure["zoom_cta"] = int(pd_cta)
+                            except (TypeError, ValueError):
+                                pass
+                    if "zoom_cta" in shown_in_figure and "zoom_reason" not in shown_in_figure:
+                        pd_reason = (
+                            figure_meta.get("zoom_reason")
+                            or panel_d_dict.get("reason")
+                            or panel_d_dict.get("selection")
+                        )
+                        if pd_reason:
+                            shown_in_figure["zoom_reason"] = str(pd_reason)
+                elif panel_d is None:
+                    shown_in_figure["panel_d"] = None
+        primary_row = next(
+            (r for r in per_gpu if r["gpu"] == shown_gpu), per_gpu[0] if per_gpu else None
+        )
+        diag_quality = (
+            primary_row["diagnostic_quality"]
+            if primary_row is not None and "diagnostic_quality" in primary_row
+            else next((r["diagnostic_quality"] for r in per_gpu if "diagnostic_quality" in r), None)
+        )
         return {
             "schema": 1,
             "code": int(code),
@@ -1327,6 +1437,8 @@ class _Call:
             "per_gpu": per_gpu,
             "checks": check_part,
             "flags": list(flags),
+            **({"spill": dict(spill)} if spill is not None else {}),
+            **({"diagnostic_quality": diag_quality} if diag_quality is not None else {}),
             "not_done": list(NOT_DONE),
             "notices": self.notices,
             "inputs": {
@@ -1855,6 +1967,12 @@ def _files(artifacts: Path) -> dict[str, int]:
     }
 
 
+def _read_log(log: Path) -> str | None:
+    if not log.is_file():
+        return None
+    return log.read_text(encoding="utf-8", errors="replace")
+
+
 def _tail(log: Path, lines: int) -> list[str]:
     if not log.exists():
         return []
@@ -1933,7 +2051,7 @@ def _alignment_omission_notice(gpu: str, alignment_error_pct: Any) -> str:
         err_text = ">1.000%"
     return (
         f"hardware curves omitted on GPU {gpu}: records window and kernel duration differ by "
-        f"{err_text} (exceeds 1% alignment limit)"
+        f"{err_text} (exceeds alignment tolerance)"
     )
 
 
@@ -1960,35 +2078,52 @@ def _observed_mangled(data: CaptureData | None) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def _all_curves_empty(block: Mapping[str, Any]) -> bool:
+    """True when `block['curves']` is present and every curve aggregated to None (all-NaN)."""
+    curves = block.get("curves")
+    return isinstance(curves, Mapping) and bool(curves) and all(v is None for v in curves.values())
+
+
 def _retryable_hardware_missing(
     hardware_rows: dict[str, tuple[Any, dict[str, Any]]],
 ) -> list[str]:
-    """Reasons that warrant one lower-frequency retry (zero samples or uncollected metrics)."""
-    return [b["why"] for _, b in hardware_rows.values() if b.get("not_collected")]
+    """Reasons that warrant one lower-frequency retry (zero samples, all-NaN, or uncollected)."""
+    return [
+        b.get("why") or "hardware curves were not collected"
+        for aligned, b in hardware_rows.values()
+        if b.get("not_collected")
+        or (aligned is None and b.get("samples_in_window") == 0)
+        or _all_curves_empty(b)
+    ]
 
 
 def _hardware_env_failures(
     hardware_rows: dict[str, tuple[Any, dict[str, Any]]],
-    *,
-    first_only: bool,
 ) -> list[str]:
-    """Reasons hardware collection failed `Check.ENVIRONMENT` (excludes deliberate skips)."""
+    """Reasons hardware collection failed `Check.ENVIRONMENT` (excludes deliberate skips
+    and alignment-only omissions)."""
+    if not hardware_rows:
+        return []
     reasons = [
         b.get("why") or "hardware curves were not collected"
-        for _, b in hardware_rows.values()
-        if b.get("not_collected") or b.get("_launch_missing")
+        for aligned, b in hardware_rows.values()
+        if b.get("not_collected")
+        or b.get("_launch_missing")
+        or (aligned is None and b.get("samples_in_window") == 0)
+        or _all_curves_empty(b)
     ]
-    if (
-        not reasons
-        and first_only
-        and not any(aligned is not None for aligned, _ in hardware_rows.values())
-    ):
-        reasons = [
-            b.get("why") or "hardware curves are not available"
-            for aligned, b in hardware_rows.values()
-            if aligned is None and not _is_skipped_first(b)
-        ]
-    return reasons
+    if reasons:
+        return reasons
+    non_skipped = [
+        (aligned, b) for aligned, b in hardware_rows.values() if not _is_skipped_first(b)
+    ]
+    if not non_skipped:
+        return ["not collected: no target GPU collected hardware metrics"]
+    return [
+        b.get("why") or "hardware curves are not available"
+        for aligned, b in non_skipped
+        if aligned is None and b.get("alignment_error_pct") is None
+    ]
 
 
 def _expected_launches_per_call(timeline: Any) -> int | None:

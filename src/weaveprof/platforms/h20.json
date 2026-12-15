@@ -18,8 +18,8 @@
       "name": "tensor_active_pct",
       "metrics": ["Tensor Active [Throughput %]"],
       "scale": 4.0,
-      "label": "Compute — Tensor Active x4 (H20 die-normalized)",
-      "short": "Compute"
+      "label": "Tensor Active (normalized ×4 for H20)",
+      "short": "Tensor Active ×4"
     },
     {
       "name": "sm_active_pct",

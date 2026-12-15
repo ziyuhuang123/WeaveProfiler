@@ -332,6 +332,39 @@ _CLOSERS = frozenset({"}", "#endif"})
 _CONDITIONAL_DIRECTIVES = frozenset({b"#if", b"#ifdef", b"#ifndef", b"#elif", b"#else", b"#endif"})
 
 
+def _is_dependent_typename_error(node: Node) -> bool:
+    """tree-sitter-cpp emits an isolated `ERROR` for dependent-type constructors
+    like `typename T::Op{}` or `typename T::Op(x)` while keeping the call and
+    braces intact (either `ERROR('typename')` immediately before the qualified
+    constructor, or `ERROR(ns)` inside a `qualified_identifier` whose `scope`
+    is `typename`)."""
+    if node.type != "ERROR" or node.parent is None:
+        return False
+    if node.text == b"typename" and node.parent.type in ("argument_list", "init_declarator"):
+        nxt = node.next_named_sibling
+        if nxt is None or node.next_sibling != nxt:
+            return False
+        if nxt.type == "compound_literal_expression":
+            head = nxt.child_by_field_name("type")
+            return head is not None and head.type == "qualified_identifier"
+        if nxt.type == "call_expression":
+            head = nxt.child_by_field_name("function")
+            return head is not None and head.type == "qualified_identifier"
+        return False
+    parent = node.parent
+    return (
+        parent.type == "qualified_identifier"
+        and parent.parent is not None
+        and parent.parent.type in ("compound_literal_expression", "call_expression")
+        and (scope := parent.child_by_field_name("scope")) is not None
+        and scope.text == b"typename"
+        and (name := parent.child_by_field_name("name")) is not None
+        and name.type in ("type_identifier", "qualified_identifier")
+        and node.child_count == 1
+        and node.children[0].type == "identifier"
+    )
+
+
 def first_error(node: Node) -> Node | None:
     """The first place under `node` that the parser could not read, if any.
 
@@ -342,6 +375,8 @@ def first_error(node: Node) -> Node | None:
     stack = [node]
     while stack:
         current = stack.pop()
+        if _is_dependent_typename_error(current):
+            continue
         if current.type == "ERROR" or current.is_missing or is_stray_conditional(current):
             return current
         stack.extend(reversed(current.children))

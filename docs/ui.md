@@ -1,17 +1,17 @@
 # WeaveProfiler 接口与 Schema 参考手册
 
-本文档定义 WeaveProfiler v2 的输入契约、CLI/MCP 接口、产物目录 Schema 与引擎依赖边界，不涉及特定集群环境或传输通道假设。底层分层与核心设计理念见 [docs/architecture.md](architecture.md)。
+本文档定义 WeaveProfiler 的输入契约、CLI/MCP 接口、产物目录 Schema 与引擎依赖边界，不涉及特定集群环境或传输通道假设。底层分层与架构设计见 [docs/architecture.md](architecture.md)。
 
 ## 1. 运行入口与构建配置
 
 ### 1.1 `run_once.py`
 
-被测程序的入口脚本只需调用一次 `weaveprof.runonce.run(call, outputs)`：
+被测程序的默认入口脚本（可通过 `run.json` 的 `run` 字段替换）只需调用一次 `weaveprof.runonce.run(call, outputs)`：
 
 ```python
 import weaveprof.runonce as wp
 
-# 准备输入和输出缓冲区（torch.Tensor 或支持 __cuda_array_interface__ 的连续设备数组）
+# 准备输入和输出缓冲区（torch.Tensor，或支持 __cuda_array_interface__ 且 strides 缺失或为 None 的连续设备数组）
 wp.run(lambda: launch_kernel(A, B, C), outputs={"C": C})
 ```
 
@@ -23,7 +23,7 @@ wp.run(lambda: launch_kernel(A, B, C), outputs={"C": C})
 
 ### 1.4 `run.json` 的字段
 
-三个输入文件（`run_once.py`、`run.json`、`probe.json`）必须放在源码目录**之外**的独立输入目录中。
+默认三个输入文件（`run_once.py`、`run.json`、`probe.json`；其中 `run_once.py` 可通过 `run.json` 的 `run` 字段替换为自定义入口命令）必须放在源码目录**之外**的独立输入目录中。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -82,7 +82,7 @@ wp.run(lambda: launch_kernel(A, B, C), outputs={"C": C})
 ### 2.5 异步操作配对细节
 
 - 每个 `async` 操作记录发射点（`issue`）与一个或多个等待点（`wait`）。
-- 若提供 `slot` 表达式，按 `(CTA, slot)` 顺序配对发射与等待；否则按 CTA 内顺序配对，据此计算平均/最大在途深度（`in_flight`）与暴露等待时长（`exposed_wait`）。
+- 若提供 `slot` 表达式，按 `(CTA, slot)` 顺序配对发射与等待；否则按 CTA 内顺序配对，据此计算平均/最大在途深度（`in_flight`；当消费端不满足全量配对条件时可为 `null`）与暴露等待时长（`exposed_wait`）。
 - 同一行可同时承载多个等待或与阶段重合，引擎会合并为同一探针点。
 
 ## 3. 调用接口与权限边界
@@ -101,27 +101,27 @@ wp.run(lambda: launch_kernel(A, B, C), outputs={"C": C})
 
 | `code` | 含义 | 下一步 |
 |---|---|---|
-| `0` | 全部校验通过 | 读取 `summary.json`，交付 `overview.png` 及大文件路径 |
+| `0` | 全部校验通过 | 读取 `summary.json`，交付 `overview.png` 及大文件路径（若封签写入失败会提示 `not sealed`，可随后 `verify` 复核） |
 | `1` | 输入或探针声明可修正 | 读取 `feedback.json`，修改输入文件后重跑 |
 | `2` | 环境/硬件权限/原版行为阻断 | 读取 `feedback.json`，停止并汇报用户 |
-| `3` | 引擎内部异常 | 汇报 stderr 错误信息 |
+| `3` | 引擎内部异常 | 查看 stderr traceback（CLI 未捕获异常）或末行 JSON `error` 字段与已落盘的 `feedback.json`（`pipeline` 内部失败） |
 | `64` | 命令行参数解析错误 | 修正 CLI 参数 |
 
 ### 3.3 Agent 集成安装（`weaveprof install`）
 
 `weaveprof install --agent <claude-code|qwen|antigravity|codex>` 仅在用户级执行三件事：
 1. 复制内置 Skill 目录到宿主配置目录（对无独立 skill 目录的宿主则在指令文件中写入带标记的绝对路径指针块）；
-2. 若本机检测到 GPU，注册 MCP 服务（采用 `weaveprof` 的绝对路径，不修改 shell 启动文件或 `PATH`，已有不同配置时拒绝覆盖并保留备份）；
-3. 确保 `~/.weaveprof/seal.key`（`0600`）就绪。
+2. 若本机检测到 GPU，注册 MCP 服务（采用 `weaveprof` 的绝对路径，不修改 shell 启动文件或 `PATH`，已有不同配置时拒绝覆盖并保留备份；`--agent codex` 会输出手工 TOML 配置步骤）；
+3. 确保 `~/.weaveprof/seal.key`（`0600`）就绪（若密钥创建失败会输出明确诊断信息）。
 
-v2 不注册任何宿主机拦截 Hook，`--system` 明确拒绝（退出码 2）。
+不注册任何宿主机拦截器，`--system` 明确拒绝（退出码 2）。
 
 ### 3.4 `doctor` 客观事实与 `--hardware` 三档
 
-`doctor` 全程**不调用 `sudo`**、不创建任何文件，只以单行 JSON 报告机器事实：
+`doctor` 全程**不调用 `sudo`**、不修改仓库或产物目录中的任何文件（查询 `nsys profile --gpu-metrics-set=help` 仅为子进程设置隔离的临时 `TMPDIR`，继承当前工作目录），只以单行 JSON 报告机器事实：
 - `engine`：`weaveprof`（未安装时为 `null`）、`python`、`executable`、核心库实装版本及 `warnings`（仅当 `Python >= 3.14` 且 `numpy < 2.3.5` 或 `matplotlib < 3.10.9` 时提示）；不因缺少 `.dist-info` 拒绝运行。
-- `device`：GPU 列表（`index`/`name`/`uuid`/`pci`/`processes_seen`）、`compute_units`（驱动实测 SM 数优先于静态默认）及匹配平台（支持 SM80/SM89/SM90/SM100–103 通用架构与运行时 SM 数读取，可通过 `WEAVEPROF_PLATFORM_FILE` 挂载自定义卡型 JSON）。
-- `hardware`：`collector`、`is_root`、`off`、`trace`、`direct`、`sudo`，以及 `metric_set`（包含指标集名称及 `nsys --gpu-metrics-set=help` 校验结果 `supported`/`why`）。
+- `device`：GPU 列表（`index`/`name`/`uuid`/`pci`/`processes_seen`）、`compute_units`（通过 CUDA 驱动属性动态读取 SM 数并优先于内置静态默认；不覆盖显式指定的 `WEAVEPROF_PLATFORM_FILE`）及匹配平台（支持 SM80/SM89/SM90/SM100–103 通用架构，可通过 `WEAVEPROF_PLATFORM_FILE` 挂载自定义卡型 JSON）。
+- `hardware`：`collector`、`is_root`、`off`、`trace`、`direct`、`sudo`，以及 `metric_set`（包含指标集名称及 `nsys profile --gpu-metrics-set=help` 校验结果 `supported`/`why`）。
 
 `--hardware` 三档：
 - `off`：仅软件时间线，不采硬件计数器。
@@ -129,9 +129,9 @@ v2 不注册任何宿主机拦截 Hook，`--system` 明确拒绝（退出码 2�
 - `sudo`：仅在用户显式授权时使用；非 root 下执行 `sudo -n <nsys> profile --run-as=<user> ...` 并通过 `0600` 临时环境文件恢复被测程序环境，被测程序仍以普通用户身份运行。可通过 `WEAVEPROF_NSYS` 覆盖 `nsys` 路径。
 
 硬件 PMU 采样与目录控制环境变量：
-- `WEAVEPROF_HW_FREQ_HZ`：显式覆写硬件 PMU 采样频率（Hz）。未覆写时单卡默认高频（如 H20 200 kHz、B200/B300/通用模板 100 kHz），多卡按卡数自动预算采样频率；若采集遇任一卡 0 采样则自动降频至 20 kHz 重试一次。
-- `WEAVEPROF_HW_DEVICES`：取值 `first`（默认）或 `all`。多卡默认仅采主卡以保持单卡满速高频，其余卡在 `summary.json` 的 `hardware` 中标记 `skipped_first: true`；显式设为 `all` 才采集全部可见卡并按卡数折算采样频率。
-- `WEAVEPROF_HOME`：重定向默认 `~/.weaveprof` 根目录（锁文件、运行目录 `runs/`、封签密钥 `seal.key` 与绘图字体缓存 `drawing-cache/`），用于在 `$HOME` 分区 inode 紧张或同机多单卡并发时解耦路径。
+- `WEAVEPROF_HW_FREQ_HZ`：显式覆写硬件 PMU 采样频率（Hz）。未覆写时单卡默认高频（如 H20 200 kHz、B200/B300/通用模板 100 kHz），多卡按卡数自动预算采样频率；仅当硬件采集启用、无前置硬件错误、存在可重试未采集原因且原频率已知并严格高于正数次级频率（内置预设 20 kHz）时，自动降频至次级频率重试一次。
+- `WEAVEPROF_HW_DEVICES`：取值 `first`（默认）或 `all`。多卡默认仅采主卡以保持单卡满速高频，仅在主卡匹配到指标时将其余卡在 `summary.json` 的 `hardware` 中标记 `skipped_first: true`；显式设为 `all` 才采集全部可见卡并按卡数折算采样频率。
+- `WEAVEPROF_HOME`：重定向默认 `~/.weaveprof` 根目录（锁文件、运行目录 `runs/`、封签密钥 `seal.key` 与绘图字体缓存 `drawing-cache/`，尊重已设置的 `MPLCONFIGDIR`），用于在 `$HOME` 分区 inode 紧张或同机多单卡并发时解耦路径。
 
 ### 3.5 远端 GPU 场景契约
 
@@ -145,7 +145,7 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 | 命令 | 说明 |
 |---|---|
 | `weaveprof profile <source_dir> <input_dir> --hardware off\|direct\|sudo [--out <dir>]` | 执行完整剖析流水线 |
-| `weaveprof plan <source_dir> <input_dir> [--diff]` | 只读离线预检：约 1 秒校验 `probe.json`/`run.json` 与 AST 插桩位点，可选输出 unified diff，不占 GPU 不写产物目录 |
+| `weaveprof plan <source_dir> <input_dir> [--diff]` | 只读离线预检：约 1 秒校验 `probe.json`（及存在的 `run.json`）与 AST 插桩位点；`--diff` 仅在源/输入目录之外的隔离临时目录生成差异，不占 GPU 不改动源码与输入 |
 | `weaveprof doctor` | 输出单行 JSON 环境事实 |
 | `weaveprof verify <out_dir> <source_dir>` | 校验产物与源码是否匹配封签 |
 | `weaveprof trace <out_dir> (--sm <list> \| --cta <list>) [--gpu 0] [--out <file>]` | 从 `records.bin` 重导出 Perfetto 轨迹（禁止写入 `<out_dir>` 内） |
@@ -153,7 +153,7 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 | `weaveprof install --agent claude-code\|qwen\|antigravity\|codex` | 登记用户级 Skill、MCP 服务与封签密钥 |
 | `weaveprof mcp` | 启动 stdio MCP 服务（需安装 `[mcp]` extra） |
 
-默认 `~/.weaveprof/`（可通过 `WEAVEPROF_HOME` 重定向）下存放 `runs/`、`seal.key` 与 `drawing-cache/`（如用户已设置 `MPLCONFIGDIR` 则尊重用户设置）。在进入受限 GPU 锁环境前，可在锁外预编译 `wp_runonce` 辅助库以提前验证 C 编译器与 CUDA 头文件就绪：`python -c "from pathlib import Path; from weaveprof import runonce; print(runonce.build(Path('/tmp/wp-lib')))"`。
+默认 `~/.weaveprof/`（可通过 `WEAVEPROF_HOME` 重定向）下存放 `runs/`、`seal.key` 与 `drawing-cache/`（如用户已设置 `MPLCONFIGDIR` 则尊重用户设置）。在进入受限 GPU 锁环境前，可在能导入 `weaveprof` 的 Python 环境中传入全新空目录预编译 `wp_runonce` 辅助库（已有产物会短路跳过编译；该命令仅用于提前验证 C 编译器与 CUDA 头文件，不会被 `profile` 复用，每次 `profile` 会在独立工作目录 `lib` 中构建）：`python -c "from pathlib import Path; from weaveprof import runonce; print(runonce.build(Path('/tmp/wp-lib')))"`。
 
 ## 4. 产物目录
 
@@ -169,13 +169,13 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
   input/                   本次使用的输入副本
   logs/                    编译与运行日志末尾 200 行
   trace.perfetto-trace.gz  仅通过时保留的 Perfetto 轨迹（大文件，留原地）
-  records.bin              仅通过时保留的完整记录（大文件，留原地）
+  records.bin              全部科学门禁通过且无附加失败（如硬件采集不可用或启动次数异常）时保留的完整记录（单卡；多卡为 records-<gpu>.bin；即便后续绘图失败返回 code=2 仍可能保留，大文件，留原地）
 ```
 
 ### 4.2 `summary.json`
 
 核心顶层字段：`schema`、`code`、`kernel`、`env`、`time`、`per_gpu`、`shown_in_figure`、`notices`、`checks`、`flags`、`not_done`、`probes`、`inputs`、`files`。
-- `per_gpu[]` 每卡一项，含 `kernel_window_us`、`groups`（未覆盖的空闲 warp 标记为 `unmarked`）、`phases`（含 `first_line`/`last_line` 原文回显、`total_pct`/`self_pct`、延迟分布及每阶段 `flags` 寄存器溢出标记）、`async`、`sm`、`hardware`（多卡默认仅采主卡时其余卡标 `skipped_first: true`）。
+- `per_gpu[]` 每卡一项，含 `kernel_window_us`、`groups`（未覆盖任何阶段的空闲 warp 组显示为 `(no phase)`）、`phases`（含 `first_line`/`last_line` 原文回显、`total_pct`/`self_pct`、延迟分布及每阶段 `flags` 寄存器溢出标记）、`async`（消费端不满足全量配对时 `in_flight` 可为 `null`）、`sm`、`hardware`（多卡默认仅采主卡且主卡匹配指标时，其余卡标 `skipped_first: true`）。
 - `shown_in_figure`（顶层字段）记录 `overview.png` 实际展示的 `gpu`、`sm`、`cta`，以及 Panel D 重选放大 CTA 时的 `zoom_cta` 与 `zoom_reason`。
 - `notices`（顶层字段，并同步在 CLI 摘要输出）记录非阻断运行提示；例如硬件曲线采集成功但因与核窗对齐偏差 >1% 而从图表与 Perfetto 省略时，会在 `notices` 与 CLI 摘要显式说明原因与实际偏差。
 - `checks` 包含 5 项科学门禁：`output`、`records`、`overhead`、`structure`、`occupancy`。
@@ -185,15 +185,15 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
   - **Panel A**：外置上方图例的高频硬件利用率曲线（含 `y=100` 参考线、核尾竖线与洋红联动带）及底部 2 行 **Hardware Summary Card**（`peak` / `mean`）；
   - **Panel B**：全 SM 向量化 RGB 彩色阶段瀑布图（含极短 wait 抑制、空闲 SM 留白与洋红联动带）；
   - **Panel C**：代表性 SM/CTA 的全时长 Warp 视图，带 `W00 · role` 角色标签、异步在途深度条、自适应 LOD 绿 `▼` 发射针、右侧统计列与洋红虚线选框；
-  - **Panel D**：确定性 32-iter 局部放大窗（多 CTA 选高 wait/p50 CTA，持久核选 32-iter 稳态/峰值窗，带整数深度数字、高密度 `▼` 针与窗内统计），与 Panel A–C 洋红选框联动；稀疏核自动省略冗余 Panel D。
+  - **Panel D**：确定性局部放大窗（最多 32 轮稳态/峰值窗，或多 CTA 核的高 wait/活跃 CTA 窗，带整数深度数字、高密度 `▼` 针与窗内统计），与 Panel A–C 洋红选框联动；稀疏核自动省略冗余 Panel D。
 
 ### 4.3 `feedback.json`
 
-结构化问题数组 `problems[]`，每项含 `check`、`what`、`measured`、`where`、`why`、`action`、`to`、`who`，以及汇总指引 `next`。`who: "agent"` 表示调整输入文件可解决，`who: "user"` 表示需要人工决策或处理环境问题。
+结构化问题数组 `problems[]`，每项必含 `check`、`what`、`measured`、`action`、`who`，可选含 `where`、`why`、`to`，以及汇总指引 `next`。`who: "agent"` 表示调整输入文件可解决，`who: "user"` 表示需要人工决策或处理环境问题。
 
 ### 4.4 `seal.json`
 
-对产物目录内全部文件哈希、引擎源码哈希（含 `.py`/`.cuh`/`.c`/`.json`）、Python 版本、依赖列表、硬件模式与容差做对称 HMAC-SHA256 签名。`verify()` 严格只读：本机无密钥时绝不新建密钥，明确返回 `signature: "not_checked"`（`code: 2`）。
+对产物目录内除 `seal.json` 自身外的全部文件哈希、引擎源码哈希（含 `.py`/`.cuh`/`.c`/`.json`）、Python 版本、依赖列表、硬件模式与容差做对称 HMAC-SHA256 签名。若五项门禁全部通过但封签写入失败，`profile` 仍返回 `code: 0` 并在结果提示 `not sealed`（可随后运行 `weaveprof verify` 复核）。`verify()` 严格只读：本机无密钥时绝不新建密钥，明确返回 `signature: "not_checked"`（`code: 2`）。
 
 ### 4.5 Perfetto 轨迹文件
 
@@ -235,7 +235,7 @@ pip install "git+https://github.com/ziyuhuang123/WeaveProfiler.git"
 
 ## 8. 平台扩展与自定义卡型
 
-引擎内置 NVIDIA 通用架构模板（SM80 Ampere / SM89 Ada / SM90 Hopper / SM100–103 Blackwell），运行时通过 `nvidia-smi` 动态读取 SM 数量；已知型号预设（如 H20、B200、B300）覆盖特定硬件校准倍率与采样频率。用户可通过 `WEAVEPROF_PLATFORM_FILE=/path/to/platform.json` 挂载自定义卡型描述，无需修改源码。
+引擎内置 NVIDIA 通用架构模板（SM80 Ampere / SM89 Ada / SM90 Hopper / SM100–103 Blackwell），运行时通过 CUDA 驱动属性动态读取 SM 数量（不覆盖显式指定的 `WEAVEPROF_PLATFORM_FILE`）；已知型号预设（如 H20、B200、B300）覆盖特定硬件校准倍率与采样频率。用户可通过 `WEAVEPROF_PLATFORM_FILE=/path/to/platform.json` 挂载自定义卡型描述，无需修改源码。
 
 ## 9. 标准库零依赖能力
 

@@ -9,9 +9,12 @@ plan (frontends, because a frontend produces it).
 Each record gets its fields from the change that first produces one.
 """
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -186,3 +189,67 @@ class Instance:
     # reader did not look: a flag is never reported from an empty one, which is also
     # what makes `flags: []` the ordinary answer rather than a missing check.
     code: tuple[Op, ...] = ()
+
+
+# Bimodal empty-path separation thresholds (shared across decode and export):
+# short cluster median < 5% of long cluster median, adjacent log-gap >= 4x,
+# bulk p90/p10 < 10%, and short median <= 2 us (or < 1% of a >= 100 us cluster).
+_EMPTY_MEDIAN_RATIO = 0.05
+_EMPTY_GAP_RATIO = 4.0
+_EMPTY_P90_P10_RATIO = 0.10
+_EMPTY_ABS_MAX_NS = 2_000.0
+_EMPTY_LONG_REF_NS = 100_000.0
+_EMPTY_LONG_RATIO = 0.01
+
+
+def bimodal_empty_stats(values: Any) -> dict[str, float | int] | None:
+    """Detect a bimodal empty-path short cluster separated from substantive active work.
+
+    Returns summary statistics for the short cluster when all separation criteria hold,
+    or None for unimodal phases, continuous ramps, and multi-mode real work.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    if len(arr) < 2:
+        return None
+    ordered = np.sort(arr)
+    if ordered[-1] <= 0.0:
+        return None
+    gaps = np.diff(np.log(np.maximum(ordered, 1.0)))
+    cand = np.nonzero(gaps >= math.log(_EMPTY_GAP_RATIO))[0]
+    for split_i in cand[np.argsort(gaps[cand])[::-1]]:
+        idx = int(split_i) + 1
+        low, high = ordered[:idx], ordered[idx:]
+        low_med, high_med = float(np.median(low)), float(np.median(high))
+        if high_med <= 0.0 or low_med >= _EMPTY_MEDIAN_RATIO * high_med:
+            continue
+        if float(np.percentile(low, 90)) >= _EMPTY_P90_P10_RATIO * max(
+            float(np.percentile(high, 10)), 1.0
+        ):
+            continue
+        if low_med <= _EMPTY_ABS_MAX_NS or (
+            high_med >= _EMPTY_LONG_REF_NS and low_med < _EMPTY_LONG_RATIO * high_med
+        ):
+            return {
+                "threshold_ns": float(ordered[idx - 1]),
+                "empty_count": idx,
+                "total_count": len(ordered),
+                "empty_fraction": idx / len(ordered),
+                "short_median_ns": round(low_med, 1),
+                "long_median_ns": round(high_med, 1),
+            }
+    return None
+
+
+def warp_anchor_sets(warps: Any) -> tuple[set[int], set[int]]:
+    """Return `(observed_warps, unreliable_warps)` from a `Timeline.warps` array.
+
+    A warp lane is observed if at least one segment opened an anchor on it, and
+    unreliable if none of its opened segments obtained a measured clock rate
+    (`rate_from < RATE_OTHERS`).
+    """
+    if not len(warps):
+        return set(), set()
+    lanes = warps["warp"].astype(np.int64)
+    observed = {int(w) for w in np.unique(lanes).tolist()}
+    reliable = {int(w) for w in np.unique(lanes[warps["rate_from"] < RATE_OTHERS]).tolist()}
+    return observed, observed - reliable

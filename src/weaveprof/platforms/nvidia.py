@@ -57,8 +57,8 @@ _DEFAULT_CURVES = (
         name="tensor_active_pct",
         metrics=("Tensor Active [Throughput %]",),
         scale=1.0,
-        label="Compute — Tensor Active %",
-        short="Compute",
+        label="Tensor Active %",
+        short="Tensor Active",
     ),
     HardwareCurve(
         name="sm_active_pct",
@@ -538,10 +538,10 @@ class Nvidia:
                 continue
             resources = _resources(_cuobjdump("-res-usage", file) or "")
             for arch, name, body, addresses in _functions(sass):
-                key = (arch, name) if (arch, name) in resources else (None, name)
-                if key not in resources:
+                usage = _lookup_resources(resources, arch, name)
+                if usage is None:
                     raise ValueError(f"{file}: cuobjdump -res-usage does not list {name}")
-                registers, shared = resources[key]
+                registers, shared = usage
                 mnemonics = _mnemonics(body)
                 found.append(
                     Instance(
@@ -569,7 +569,9 @@ _PREDICATE = re.compile(r"^@!?U?P\w+\s+")
 _CLOCK = re.compile(r"^CS2R(?:\.\S+)?\s+R\d+,\s*SR_CLOCKLO$")
 _BRANCH = re.compile(r"^(?:BRA|JMP)(?:\.\S+)?\s+(?:!?U?P\d+,\s*)?(0x[0-9a-f]+)$")
 _FUNCTION = re.compile(r"^\s*Function\s*:\s*(\S+)\s*$")
-_ARCH = re.compile(r"(?:\barch = |\bcode for )(sm_\w+)")
+_ARCH_HEADER = re.compile(r"\barch\s*=\s*(sm_\w+)")
+_CODE_FOR = re.compile(r"\bcode\s+for\s+(sm_\w+)")
+_ARCH_BASE = re.compile(r"^(sm_\d+)")
 _USAGE = re.compile(r"\bREG:(\d+)\b.*\bSHARED:(\d+)\b")
 
 
@@ -800,14 +802,63 @@ def _cuobjdump(option: str, file: Path) -> str | None:
     return done.stdout
 
 
+def _arch_base(arch: str | None) -> str | None:
+    m = _ARCH_BASE.match(arch) if arch else None
+    return m.group(1) if m else None
+
+
+def _update_arch(line: str, arch: str | None, from_header: bool) -> tuple[str | None, bool, bool]:
+    """Update active arch from a cuobjdump line; keep suffixed `arch = sm_100f` over `code for`."""
+    if m := _ARCH_HEADER.search(line):
+        return m.group(1), True, True
+    if m := _CODE_FOR.search(line):
+        code_arch = m.group(1)
+        keep = bool(
+            from_header
+            and arch
+            and _arch_base(code_arch) == _arch_base(arch)
+            and len(arch) > len(code_arch)
+        )
+        return (arch if keep else code_arch), False, True
+    return arch, from_header, False
+
+
+def _lookup_resources(
+    resources: Mapping[tuple[str | None, str], tuple[int, int]],
+    arch: str | None,
+    name: str,
+) -> tuple[int, int] | None:
+    """Resolve (registers, shared): exact (arch, name), unique same-base arch, else (None, name)."""
+    if (arch, name) in resources:
+        return resources[(arch, name)]
+    if arch is not None:
+        base = _arch_base(arch)
+        if base is not None:
+            matches = [
+                (res_arch, val)
+                for (res_arch, res_name), val in resources.items()
+                if res_name == name and res_arch is not None and _arch_base(res_arch) == base
+            ]
+            if len(matches) == 1:
+                return matches[0][1]
+            if len(matches) > 1:
+                archs = ", ".join(sorted(a for a, _ in matches if a is not None))
+                raise ValueError(
+                    f"ambiguous cuobjdump -res-usage for {name} ({arch}): matches {archs}"
+                )
+    return resources.get((None, name))
+
+
 def _functions(sass: str) -> list[tuple[str | None, str, list[str], list[int]]]:
     """Return `(arch, name, instructions, addresses)` per function in SASS output."""
     found: list[tuple[str | None, str, list[str], list[int]]] = []
-    arch = None
+    arch: str | None = None
+    from_header = False
     for line in sass.splitlines():
-        if m := _ARCH.search(line):
-            arch = m.group(1)
-        elif m := _FUNCTION.match(line):
+        arch, from_header, matched_arch = _update_arch(line, arch, from_header)
+        if matched_arch:
+            continue
+        if m := _FUNCTION.match(line):
             found.append((arch, m.group(1), [], []))
         elif found and (m := _INSTRUCTION.match(line)):
             found[-1][2].append(_PREDICATE.sub("", m.group(2)))
@@ -817,11 +868,15 @@ def _functions(sass: str) -> list[tuple[str | None, str, list[str], list[int]]]:
 
 def _resources(text: str) -> dict[tuple[str | None, str], tuple[int, int]]:
     """Return `(registers, static_shared_bytes)` per `(arch, function)`."""
-    found, arch, name = {}, None, None
+    found: dict[tuple[str | None, str], tuple[int, int]] = {}
+    arch: str | None = None
+    from_header = False
+    name: str | None = None
     for line in text.splitlines():
-        if m := _ARCH.search(line):
-            arch = m.group(1)
-        elif line.strip().startswith("Function "):
+        arch, from_header, matched_arch = _update_arch(line, arch, from_header)
+        if matched_arch:
+            continue
+        if line.strip().startswith("Function "):
             name = line.strip().removeprefix("Function ").rstrip(":").strip()
         elif name and (m := _USAGE.search(line)):
             found[(arch, name)] = (int(m.group(1)), int(m.group(2)))
@@ -841,8 +896,11 @@ def _tags(body: list[str]) -> frozenset[int]:
         elif store := _ANCHOR_STORE.match(text):
             plain.append((i, _literal(body, i, f"R{int(store.group(1)) + 2}")))
     for (i, tag), (j, then) in zip(plain, plain[1:], strict=False):
-        if tag in _ANCHOR_TAGS and then == TAG_CLOCK and j - i <= _PAIR_GAP:
-            tags.add(tag)
+        if j - i <= _PAIR_GAP:
+            if tag in _ANCHOR_TAGS and then == TAG_CLOCK:
+                tags.add(tag)
+            elif tag == TAG_CLOCK and then in _ANCHOR_TAGS:
+                tags.add(then)
     return frozenset(tags)
 
 
@@ -960,27 +1018,48 @@ def _hardware(
                 f"the GPU metrics' sources {[hex(t) for t in sources]} are not one per device "
                 f"asked for, {[i for i, _ in devices]}"
             )
-    ids = {name: int(metric) for _, metric, name in listed}
-    have = {c.name for c in platform.curves if all(m in ids for m in c.metrics)}
-    missing = tuple(c.name for c in platform.curves if c.name not in have)
+    ids_by_type: dict[tuple[int, str], int] = {
+        (int(type_id), name): int(metric) for type_id, metric, name in listed
+    }
     dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
-    samples = {}
+    samples: dict[int, np.ndarray] = {}
     for index, _ in devices:
-        mine = data[data["type_id"] == by_device[index]]
+        type_id = by_device[index]
+        mine = data[data["type_id"] == type_id]
         times = np.unique(mine["timestamp"])
-        table = np.zeros(len(times), dtype)
+        table = np.empty(len(times), dtype)
         table["time"] = times
         at = np.searchsorted(times, mine["timestamp"])
+        device_have = {
+            c.name for c in platform.curves if all((type_id, m) in ids_by_type for m in c.metrics)
+        }
         for curve in platform.curves:
-            if curve.name not in have:
-                table[curve.name] = np.nan
+            table[curve.name] = np.nan
+            if curve.name not in device_have or not len(times):
                 continue
-            total = np.zeros(len(times))
+            total = np.zeros(len(times), dtype=np.float64)
+            valid = np.ones(len(times), dtype=bool)
             for metric in curve.metrics:
-                pick = mine["metric_id"] == ids[metric]
-                np.add.at(total, at[pick], mine["value"][pick])
-            table[curve.name] = total * curve.scale
+                metric_id = ids_by_type[(type_id, metric)]
+                pick = mine["metric_id"] == metric_id
+                seen = np.zeros(len(times), dtype=bool)
+                if np.any(pick):
+                    idx_at = at[pick]
+                    seen[idx_at] = True
+                    np.add.at(total, idx_at, mine["value"][pick])
+                valid &= seen
+            if np.any(valid):
+                table[curve.name][valid] = total[valid] * curve.scale
         samples[index] = table
+    missing = tuple(
+        c.name
+        for c in platform.curves
+        if any(
+            not all((by_device[idx], m) in ids_by_type for m in c.metrics)
+            or (len(samples[idx]) > 0 and bool(np.isnan(samples[idx][c.name]).all()))
+            for idx, _ in devices
+        )
+    )
     actual_hz = (
         frequency_hz
         if isinstance(frequency_hz, int) and not isinstance(frequency_hz, bool) and frequency_hz > 0

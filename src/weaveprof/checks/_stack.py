@@ -22,6 +22,7 @@ that alignment is a heuristic - see `_added`.
 """
 
 import difflib
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -35,6 +36,307 @@ from weaveprof.model import Op, Timeline
 # The rule is the one measured while this was designed (design note 1, part A).
 _OPENS = (SiteKind.REGION_BEGIN, SiteKind.WAIT_BEGIN)
 _ENDS = {SiteKind.REGION_BEGIN: SiteKind.REGION_END, SiteKind.WAIT_BEGIN: SiteKind.WAIT_END}
+
+
+_COMPILING_RE = re.compile(
+    r"Compiling\s+(?:entry\s+)?function\s+"
+    r"(?:['\"`]([^'\"`]+)['\"`]|(.+?))"
+    r"(?:\s+for\s+['\"`]?([A-Za-z0-9_.-]+)['\"`]?)?\s*$",
+    re.IGNORECASE,
+)
+_FUNC_PROPS_RE = re.compile(
+    r"Function\s+properties\s+for\s+"
+    r"(?:['\"`]([^'\"`]+)['\"`]|(.+?)(?:\s*:\s*(?=\d+\s+bytes?\b|$)|\s*$))",
+    re.IGNORECASE,
+)
+_SPILL_BYTES_RE = re.compile(
+    r"(\d+)\s+bytes?\s+stack\s+frame\s*,\s*"
+    r"(\d+)\s+bytes?\s+spill\s+stores\s*,\s*"
+    r"(\d+)\s+bytes?\s+spill\s+loads\b",
+    re.IGNORECASE,
+)
+
+
+def parse_build_log_spills(
+    log_text: str | None,
+    kernel_name: str,
+    *,
+    arch: str | None = None,
+    short_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Parse compiler stack-frame and spill-byte statistics for `kernel_name` from a build log.
+
+    Returns `{stack_frame_bytes, spill_stores_bytes, spill_loads_bytes, total_bytes, arch,
+    function}` when a unique entry matches, or `None` when the log carries no matching stats.
+    """
+    if not log_text or not kernel_name:
+        return None
+    records_found: list[dict[str, Any]] = []
+    current_arch: str | None = None
+    current_func: str | None = None
+    for line in log_text.splitlines():
+        if m := _COMPILING_RE.search(line):
+            current_func = (m.group(1) or m.group(2)).strip()
+            current_arch = m.group(3)
+        elif m := _FUNC_PROPS_RE.search(line):
+            current_func = (m.group(1) or m.group(2)).strip()
+        if m := _SPILL_BYTES_RE.search(line):
+            if current_func is None:
+                continue
+            frame_b, stores_b, loads_b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            records_found.append(
+                {
+                    "function": current_func,
+                    "arch": current_arch,
+                    "stack_frame_bytes": frame_b,
+                    "spill_stores_bytes": stores_b,
+                    "spill_loads_bytes": loads_b,
+                    "total_bytes": stores_b + loads_b,
+                }
+            )
+            current_func = None
+    if not records_found:
+        return None
+
+    def _pick(cands: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+        if not cands:
+            return None
+        if arch:
+            arch_hits = [c for c in cands if c["arch"] == arch]
+            return dict(arch_hits[-1]) if arch_hits else None
+        return dict(cands[-1])
+
+    exact = [r for r in records_found if r["function"] == kernel_name]
+    if exact:
+        return _pick(exact)
+
+    if short_name:
+        short_hits = [
+            r
+            for r in records_found
+            if _has_short_name(r["function"], short_name) and (not arch or r["arch"] == arch)
+        ]
+        distinct_funcs = {r["function"] for r in short_hits}
+        if len(distinct_funcs) == 1:
+            return _pick(short_hits)
+    return None
+
+
+_SPILL_KEYS = ("stack_frame_bytes", "spill_stores_bytes", "spill_loads_bytes", "total_bytes")
+
+
+def _read_itanium_ident(name: str, pos: int) -> tuple[str | None, int]:
+    """Read `<len><ident>` starting at `pos`; return `(ident, next_pos)` or `(None, pos)`."""
+    n = len(name)
+    if pos >= n or not name[pos].isdigit() or name[pos] == "0":
+        return None, pos
+    j = pos
+    while j < n and name[j].isdigit():
+        j += 1
+    seg_len = int(name[pos:j])
+    if j + seg_len > n:
+        return None, j
+    return name[j : j + seg_len], j + seg_len
+
+
+def _skip_itanium_group(name: str, pos: int) -> int:
+    """Skip balanced Itanium group (`I...E`, `N...E`, `L...E`, etc.) starting right after opener."""
+    n = len(name)
+    depth = 1
+    while pos < n and depth > 0:
+        ch = name[pos]
+        if ch.isdigit() and ch != "0":
+            j = pos
+            while j < n and name[j].isdigit():
+                j += 1
+            prev = name[pos - 1] if pos > 0 else ""
+            is_non_ident = prev in "AST" or (
+                pos >= 2 and name[pos - 2] == "L" and prev.islower()
+            )
+            seg_len = int(name[pos:j])
+            pos = j + seg_len if (not is_non_ident and j + seg_len <= n) else j
+        elif ch == "L" and pos + 1 < n and name[pos + 1].islower():
+            # Primitive literal (`L<builtin>[n]<value>E`, e.g. `Li2E`, `Lin2E`, `Lf3f800000E`).
+            end_lit = name.find("E", pos + 2)
+            pos = end_lit + 1 if end_lit != -1 else n
+        elif name.startswith(("Ul", "Dt", "DT"), pos):
+            depth += 1
+            pos += 2
+        elif ch in "NILXJF":
+            depth += 1
+            pos += 1
+        elif ch == "E":
+            depth -= 1
+            pos += 1
+        elif ch == "S":
+            if pos + 1 < n and name[pos + 1] in "tabsiod":
+                pos += 2
+            else:
+                pos += 1
+                while pos < n and name[pos] != "_":
+                    pos += 1
+                pos += pos < n
+        elif ch == "T":
+            pos += 1
+            while pos < n and name[pos] != "_":
+                pos += 1
+            pos += pos < n
+        else:
+            pos += 1
+    return pos
+
+
+def _itanium_base_name(func_name: str) -> str | None:
+    """Extract the function base name (last scope identifier before templates/params)."""
+    pos = 3 if func_name.startswith("__Z") else 2
+    n = len(func_name)
+    if pos < n and func_name[pos] == "L":
+        pos += 1
+    if pos >= n:
+        return None
+    if func_name[pos] != "N":
+        ident, _ = _read_itanium_ident(func_name, pos)
+        return ident
+    pos += 1
+    while pos < n and func_name[pos] in "rVKRO":
+        pos += 1
+    last_ident: str | None = None
+    while pos < n and func_name[pos] != "E":
+        ch = func_name[pos]
+        if ch.isdigit() and ch != "0":
+            ident, pos = _read_itanium_ident(func_name, pos)
+            if ident is None:
+                return None
+            last_ident = ident
+        elif ch == "I":
+            pos = _skip_itanium_group(func_name, pos + 1)
+        elif ch == "B":
+            _, pos = _read_itanium_ident(func_name, pos + 1)
+        elif ch == "L":
+            pos += 1
+        elif ch == "S":
+            if pos + 1 < n and func_name[pos + 1] in "tabsiod":
+                pos += 2
+            else:
+                pos += 1
+                while pos < n and func_name[pos] != "_":
+                    pos += 1
+                pos += pos < n
+        elif ch == "T":
+            pos += 1
+            while pos < n and func_name[pos] != "_":
+                pos += 1
+            pos += pos < n
+        elif ch in "CD" and pos + 1 < n and func_name[pos + 1] in "01235":
+            pos += 2
+        elif func_name.startswith("Ul", pos):
+            pos = _skip_itanium_group(func_name, pos + 2)
+            while pos < n and func_name[pos] != "_":
+                pos += 1
+            pos += pos < n
+            last_ident = None
+        else:
+            pos += 1
+    return last_ident
+
+
+def _plain_base_name(func_name: str) -> str | None:
+    """Extract the function base name from a plain or demangled C++ signature."""
+    head = func_name.split("(", 1)[0].strip()
+    if not head:
+        return None
+    # Strip balanced `<...>` template argument lists outside identifiers.
+    out: list[str] = []
+    depth = 0
+    for ch in head:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    cleaned = "".join(out).strip()
+    if not cleaned:
+        return None
+    tail = cleaned.split()[-1].rsplit("::", 1)[-1].lstrip("*&")
+    return tail if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tail) else None
+
+
+def _has_short_name(func_name: str, short_name: str) -> bool:
+    """True iff `short_name` equals the function's own base name (excluding namespaces/params)."""
+    base = (
+        _itanium_base_name(func_name)
+        if func_name.startswith(("_Z", "__Z"))
+        else _plain_base_name(func_name)
+    )
+    return base == short_name
+
+
+def spill_summary(
+    evidence: Evidence,
+    flags: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    orig_build_log: str | None = None,
+    inst_build_log: str | None = None,
+) -> dict[str, Any]:
+    """Correlate compiler build-log spill bytes with heuristic stack-instruction flags."""
+    original, instrumented = evidence.kernel
+    resolved_flags = stack_flags(evidence) if flags is None else tuple(flags)
+    code_analyzed = bool(
+        evidence.platform.stack_instructions and original.code and instrumented.code
+    )
+
+    orig_parsed = parse_build_log_spills(
+        orig_build_log, original.name, arch=original.arch, short_name=evidence.probe.kernel
+    )
+    inst_parsed = parse_build_log_spills(
+        inst_build_log, instrumented.name, arch=instrumented.arch, short_name=evidence.probe.kernel
+    )
+    orig_bytes = {k: orig_parsed[k] for k in _SPILL_KEYS} if orig_parsed else None
+    inst_bytes = {k: inst_parsed[k] for k in _SPILL_KEYS} if inst_parsed else None
+    build_log_available = bool(orig_bytes and inst_bytes)
+    delta_bytes = (
+        {k: inst_bytes[k] - orig_bytes[k] for k in _SPILL_KEYS}
+        if orig_bytes and inst_bytes
+        else None
+    )
+
+    loop_flags = sum(1 for f in resolved_flags if f.get("in_loop"))
+    total_flags = len(resolved_flags)
+    severity = "none"
+    recommendation: str | None = None
+    if orig_bytes and inst_bytes and delta_bytes:
+        delta_total = delta_bytes["total_bytes"]
+        if delta_total > 0 and (
+            loop_flags > 0 or (orig_bytes["total_bytes"] == 0 and not code_analyzed)
+        ):
+            severity = "high"
+            where = " inside a hot loop" if loop_flags > 0 else ""
+            recommendation = (
+                f"Instrumentation introduced stack spills{where} "
+                f"(original {orig_bytes['total_bytes']} B -> instrumented "
+                f"{inst_bytes['total_bytes']} B, +{delta_total} B); "
+                "consider trimming secondary probes or splitting into multi-pass profiling."
+            )
+        elif delta_total > 0 or total_flags > 0:
+            severity = "low"
+    elif total_flags > 0:
+        severity = "low"
+
+    out: dict[str, Any] = {
+        "analysis_available": build_log_available or code_analyzed,
+        "build_log_available": build_log_available,
+        "original_spill_bytes": orig_bytes,
+        "instrumented_spill_bytes": inst_bytes,
+        "delta_spill_bytes": delta_bytes,
+        "loop_flags": loop_flags,
+        "total_flags": total_flags,
+        "attribution": "heuristic",
+        "severity": severity,
+    }
+    if recommendation is not None:
+        out["recommendation"] = recommendation
+    return out
 
 
 def stack_flags(evidence: Evidence) -> tuple[dict[str, Any], ...]:
@@ -163,6 +465,7 @@ def _on_probes(
                     "per_execution": each,
                     "executions": executions,
                     "total": round(each * executions),
+                    "attribution": "heuristic",
                 }
             )
     return sorted(flags, key=lambda flag: (-flag["total"], flag["declaration"], flag["probe"]))
@@ -194,6 +497,7 @@ def _elsewhere(
                 "in_loop": in_loop,
                 "between": [_named(after, marks), _named(before, marks)],
                 "declaration": _bounded(after, before, marks),
+                "attribution": "heuristic",
             }
         )
     return sorted(flags, key=lambda flag: (-flag["count"], str(flag["between"])))

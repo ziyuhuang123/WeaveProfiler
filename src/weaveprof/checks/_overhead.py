@@ -1,6 +1,7 @@
 """The overhead check (UI 1.7)."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,7 @@ LIMIT_PCT = 10.0  # how far the kernel's time may move either way (Spec 4.4)
 # How far the original's two runs may differ before nothing is judged: half the limit,
 # so that its drift can move the verdict by at most that much.
 DRIFT_LIMIT_PCT = LIMIT_PCT / 2
+NEAR_LIMIT_PCT = 8.5  # passing overhead at or above this triggers a near-limit warning
 
 
 @_blocking
@@ -45,22 +47,28 @@ def overhead(evidence: Evidence) -> _Found:
     runs = (*evidence.original, *evidence.instrumented)
     kernel = all(p.kernel_ns is not None and len(p.kernel_ns) for r in runs for p in r.values())
     basis = "kernel" if kernel else "call"
-    by_gpu = _compare(evidence, basis)
-    calls = by_gpu if basis == "call" else _compare(evidence, "call")
-    worst = max(by_gpu.values(), key=lambda row: abs(row["overhead_pct"]))
-    drift = max(by_gpu.values(), key=lambda row: abs(row["orig_drift_pct"]))
-    summary = {
+    by_gpu, raw_by_gpu = _compare(evidence, basis)
+    calls, raw_calls = (by_gpu, raw_by_gpu) if basis == "call" else _compare(evidence, "call")
+    worst_gpu = max(raw_by_gpu, key=lambda g: abs(raw_by_gpu[g]["overhead_pct"]))
+    drift_gpu = max(raw_by_gpu, key=lambda g: abs(raw_by_gpu[g]["orig_drift_pct"]))
+    inst_drift_gpu = max(raw_by_gpu, key=lambda g: abs(raw_by_gpu[g]["inst_drift_pct"]))
+    call_worst_gpu = max(raw_calls, key=lambda g: abs(raw_calls[g]["overhead_pct"]))
+    worst = by_gpu[worst_gpu]
+    drift = by_gpu[drift_gpu]
+    inst_drift = by_gpu[inst_drift_gpu]
+    summary: dict[str, Any] = {
         "limit_pct": LIMIT_PCT,
         "drift_limit_pct": DRIFT_LIMIT_PCT,
         "basis": basis,
         "overhead_pct": worst["overhead_pct"],
         "orig_drift_pct": drift["orig_drift_pct"],
-        "call_overhead_pct": max((r["overhead_pct"] for r in calls.values()), key=abs),
+        "inst_drift_pct": inst_drift["inst_drift_pct"],
+        "call_overhead_pct": calls[call_worst_gpu]["overhead_pct"],
         "by_gpu": by_gpu,
     }
     if basis == "kernel":
         summary["call_by_gpu"] = calls
-    zero_orig = _zero_original_gpus(evidence, basis)
+    zero_orig = [gpu for gpu in sorted(raw_by_gpu) if raw_by_gpu[gpu]["zero_orig"]]
     if zero_orig:
         problem = _problem(
             Check.OVERHEAD,
@@ -75,14 +83,16 @@ def overhead(evidence: Evidence) -> _Found:
             [problem],
             "Stop and check why the original build recorded a 0 us duration.",
         )
-    if abs(drift["orig_drift_pct"]) > DRIFT_LIMIT_PCT:
+    raw_drift_val = raw_by_gpu[drift_gpu]["orig_drift_pct"]
+    if raw_by_gpu[drift_gpu]["orig_drift_exceeds"]:
         varies = "the kernel varies" if basis == "kernel" else "the calls vary"
         how_much = (
             "the kernel itself varies" if basis == "kernel" else "the timed calls themselves vary"
         )
+        drift_text = _format_over_limit(raw_drift_val, DRIFT_LIMIT_PCT, signed=True)
         problem = _problem(
             Check.OVERHEAD,
-            f"the original's two runs differ by {drift['orig_drift_pct']:+.1f}%, more than "
+            f"the original's two runs differ by {drift_text}, more than "
             f"±{DRIFT_LIMIT_PCT:g}% (half the limit): {varies} too much to measure "
             "the probes' cost",
             Action.NONE,
@@ -90,21 +100,31 @@ def overhead(evidence: Evidence) -> _Found:
             measured={"by_gpu": by_gpu, "basis": basis},
         )
         then = f"Stop and show the user how much {how_much}."
-        if _asymmetric_multi_gpu_drift(by_gpu, drift["orig_drift_pct"]):
+        if _asymmetric_multi_gpu_drift(raw_by_gpu, raw_drift_val):
             then += _MULTI_GPU_DRIFT_HINT
         return summary, [problem], then
     beyond = [
-        row for row in by_gpu.values() if min(map(abs, row["against_each_run_pct"])) > LIMIT_PCT
+        gpu
+        for gpu, raw_row in raw_by_gpu.items()
+        if all(raw_row["against_each_run_exceeds"])
     ]
     if not beyond:
+        if raw_by_gpu[worst_gpu]["near_limit"]:
+            summary["near_limit_warning"] = (
+                f"overhead ({worst['overhead_pct']:+.2f}%) is close to the ±{LIMIT_PCT:g}% limit "
+                f"(instrumented run drift {inst_drift['inst_drift_pct']:+.2f}%); "
+                "consider verifying stability or splitting into multi-pass profiling"
+            )
         return summary, [], ""
-    worst = max(beyond, key=lambda row: abs(row["overhead_pct"]))
-    longer = "longer" if worst["overhead_pct"] > 0 else "shorter"
+    worst_beyond_gpu = max(beyond, key=lambda g: abs(raw_by_gpu[g]["overhead_pct"]))
+    raw_worst_val = raw_by_gpu[worst_beyond_gpu]["overhead_pct"]
+    longer = "longer" if raw_worst_val > 0 else "shorter"
+    overhead_text = _format_over_limit(raw_worst_val, LIMIT_PCT, signed=False)
     ctas = _ctas(evidence.records)
     problem = _problem(
         Check.OVERHEAD,
         f"{'the kernel' if basis == 'kernel' else 'calls'} of the instrumented build took "
-        f"{abs(worst['overhead_pct']):.1f}% {longer} than the original's; the limit is "
+        f"{overhead_text} {longer} than the original's; the limit is "
         f"±{LIMIT_PCT:g}%",
         Action.REMOVE,
         "agent",
@@ -117,11 +137,13 @@ def overhead(evidence: Evidence) -> _Found:
     )
     then = (
         "Which probe costs the most cannot be read off the record counts: a probe's cost is not "
-        "proportional to how often it records. Remove one region or async operation from "
-        "probe.json at a time and call again to see which one the overhead goes with; then "
-        "widen it (around its loop instead of inside) or leave it out. Recording a `slot` costs "
-        "more than not. Part of the overhead is a fixed cost per CTA for opening and closing its "
-        "records, which no choice of probes removes: a kernel of many short CTAs pays more of it."
+        "proportional to how often it records. Do not collapse inner-loop probes into a coarse "
+        "outer-loop shell: keep the inner-loop probes on the core warps, trim secondary or "
+        "low-information probes (or omit `slot` where not needed), or split the instrumentation "
+        "into multiple focused passes (multi-pass profiling) on the same workload to keep each "
+        "pass within the overhead limit. Part of the overhead is a fixed cost per CTA for "
+        "opening and closing its records, which no choice of probes removes: a kernel of many "
+        "short CTAs pays more of it."
     )
     return summary, [problem], then
 
@@ -135,16 +157,21 @@ _MULTI_GPU_DRIFT_HINT = (
 
 
 def _asymmetric_multi_gpu_drift(
-    by_gpu: Mapping[str, Mapping[str, Any]], worst_drift: float
+    by_gpu: Mapping[str, Mapping[str, Any]], worst_drift: Fraction | float
 ) -> bool:
     """True when multi-GPU original drift shows at least one stable GPU, at least one
     out-of-limit GPU, and every non-stable GPU drifted in the same direction as the worst GPU."""
     if len(by_gpu) <= 1:
         return False
-    stable_limit = DRIFT_LIMIT_PCT / 2
-    drifts = [float(row["orig_drift_pct"]) for row in by_gpu.values()]
+    stable_limit = Fraction(str(DRIFT_LIMIT_PCT)) / 2
+    drifts = [row["orig_drift_pct"] for row in by_gpu.values()]
     has_stable = any(abs(d) <= stable_limit for d in drifts)
-    has_out_of_limit = any(abs(d) > DRIFT_LIMIT_PCT for d in drifts)
+    has_out_of_limit = any(
+        bool(row["orig_drift_exceeds"])
+        if "orig_drift_exceeds" in row
+        else abs(row["orig_drift_pct"]) > DRIFT_LIMIT_PCT
+        for row in by_gpu.values()
+    )
     non_stable = [d for d in drifts if abs(d) > stable_limit]
     return bool(
         has_stable
@@ -174,53 +201,108 @@ def _declarations(evidence: Evidence, ctas: int | None) -> list[dict[str, Any]]:
     return rows
 
 
-def _compare(evidence: Evidence, basis: str) -> dict[str, dict[str, Any]]:
-    """Per GPU: each build's combined median and per-run medians (us), the overhead,
-    the original's drift, and the instrumented median against each original run."""
-    by_gpu = {}
+def _compare(
+    evidence: Evidence, basis: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Per GPU: rounded display stats and exact rational values for strict threshold gating.
+
+    Kernel-basis medians are computed directly on raw integer `ns` as exact integers or
+    half-integers (`Fraction`) without float division; call-basis values use decimal `Fraction`.
+    """
+    by_gpu: dict[str, dict[str, Any]] = {}
+    raw_by_gpu: dict[str, dict[str, Any]] = {}
+    us_scale = Fraction(1000) if basis == "kernel" else Fraction(1)
     for gpu in sorted(evidence.original[0]):
-        orig = [_timed(run[gpu], evidence.warmup, basis) for run in evidence.original]
-        inst = [_timed(run[gpu], evidence.warmup, basis) for run in evidence.instrumented]
-        orig_medians = [float(np.median(o)) for o in orig]
-        inst_medians = [float(np.median(i)) for i in inst]
-        orig_us = float(np.median(np.concatenate(orig)))
-        inst_us = float(np.median(np.concatenate(inst)))
-        by_gpu[gpu] = {
-            "orig_median_us": round(orig_us, 1),
-            "inst_median_us": round(inst_us, 1),
-            "orig_medians_us": orig_medians,
-            "inst_medians_us": inst_medians,
-            "overhead_pct": _pct(inst_us, orig_us),
-            "orig_drift_pct": _pct(orig_medians[1], orig_medians[0]),
-            "against_each_run_pct": [_pct(inst_us, m) for m in orig_medians],
+        orig = [_exact_values(run[gpu], evidence.warmup, basis) for run in evidence.original]
+        inst = [_exact_values(run[gpu], evidence.warmup, basis) for run in evidence.instrumented]
+        orig_meds = [_exact_median(o) for o in orig]
+        inst_meds = [_exact_median(i) for i in inst]
+        orig_med = _exact_median([v for o in orig for v in o])
+        inst_med = _exact_median([v for i in inst for v in i])
+        raw_overhead = _exact_pct(inst_med, orig_med)
+        raw_orig_drift = _exact_pct(orig_meds[1], orig_meds[0])
+        raw_inst_drift = _exact_pct(inst_meds[1], inst_meds[0])
+        raw_against = [_exact_pct(inst_med, m) for m in orig_meds]
+        raw_by_gpu[gpu] = {
+            "overhead_pct": raw_overhead,
+            "orig_drift_pct": raw_orig_drift,
+            "inst_drift_pct": raw_inst_drift,
+            "against_each_run_pct": raw_against,
+            "zero_orig": orig_med <= 0 or any(m <= 0 for m in orig_meds),
+            "orig_drift_exceeds": _exceeds_pct_limit(orig_meds[1], orig_meds[0], DRIFT_LIMIT_PCT),
+            "against_each_run_exceeds": [
+                _exceeds_pct_limit(inst_med, m, LIMIT_PCT) for m in orig_meds
+            ],
+            "near_limit": _at_least_pct_limit(inst_med, orig_med, NEAR_LIMIT_PCT),
         }
-    return by_gpu
+        by_gpu[gpu] = {
+            "orig_median_us": round(float(orig_med / us_scale), 1),
+            "inst_median_us": round(float(inst_med / us_scale), 1),
+            "orig_medians_us": [float(m / us_scale) for m in orig_meds],
+            "inst_medians_us": [float(m / us_scale) for m in inst_meds],
+            "overhead_pct": round(float(raw_overhead), 2),
+            "orig_drift_pct": round(float(raw_orig_drift), 2),
+            "inst_drift_pct": round(float(raw_inst_drift), 2),
+            "against_each_run_pct": [round(float(val), 2) for val in raw_against],
+        }
+    return by_gpu, raw_by_gpu
 
 
-def _zero_original_gpus(evidence: Evidence, basis: str) -> list[str]:
-    """GPUs whose original build had a zero (or non-positive) median duration on `basis`."""
-    found = []
-    for gpu in sorted(evidence.original[0]):
-        orig = [_timed(run[gpu], evidence.warmup, basis) for run in evidence.original]
-        if float(np.median(np.concatenate(orig))) <= 0.0 or any(
-            float(np.median(o)) <= 0.0 for o in orig
-        ):
-            found.append(gpu)
-    return found
-
-
-def _pct(after: float, before: float) -> float:
-    if before <= 0.0:
-        return 0.0
-    return round((after / before - 1) * 100, 2)
-
-
-def _timed(process: Process, warmup: int, basis: str = "call") -> np.ndarray:
-    """The timed calls' times (us), or the profiled kernel's in them: the trace
-    covers the timed calls only, so nothing of it is warm-up."""
+def _exact_values(process: Process, warmup: int, basis: str) -> list[Fraction]:
+    """Timed durations as exact rationals (integer ns on kernel basis, decimal us on call basis)."""
     if basis == "kernel":
-        return np.asarray(process.kernel_ns, float) / 1e3
-    return np.asarray(process.result["call_us"][warmup:], float)
+        raw = process.kernel_ns
+        vals = raw.tolist() if hasattr(raw, "tolist") else raw
+        return [
+            Fraction(int(v))
+            if isinstance(v, (int, np.integer)) and not isinstance(v, bool)
+            else Fraction(str(float(v)))
+            for v in vals
+        ]
+    return [Fraction(str(float(v))) for v in process.result["call_us"][warmup:]]
+
+
+def _exact_median(values: Sequence[Fraction]) -> Fraction:
+    """Exact median as a Fraction (exact integer or half-integer for integer inputs)."""
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _exact_pct(after: Fraction, before: Fraction) -> Fraction:
+    if before <= 0:
+        return Fraction(0)
+    return (after - before) * 100 / before
+
+
+def _exceeds_pct_limit(after: Fraction, before: Fraction, limit_pct: float) -> bool:
+    """Exact rational cross-multiply check for `|after - before| / before * 100 > limit_pct`."""
+    if before <= 0:
+        return False
+    return abs(after - before) * 100 > Fraction(str(limit_pct)) * before
+
+
+def _at_least_pct_limit(after: Fraction, before: Fraction, limit_pct: float) -> bool:
+    """Exact rational cross-multiply check for `|after - before| / before * 100 >= limit_pct`."""
+    if before <= 0:
+        return False
+    return abs(after - before) * 100 >= Fraction(str(limit_pct)) * before
+
+
+def _format_over_limit(raw_val: Fraction | float, limit: float, *, signed: bool) -> str:
+    """Format an over-limit percentage without rounding back down to `limit`."""
+    fval = float(raw_val)
+    mag = abs(fval)
+    val = fval if signed else mag
+    sign = "+" if signed else ""
+    for digits in (1, 3, 4, 6):
+        if round(mag, digits) > limit:
+            return f"{val:{sign}.{digits}f}%"
+    if signed:
+        return f"> +{limit:g}%" if raw_val >= 0 else f"< -{limit:g}%"
+    return f">{limit:g}%"
 
 
 def _ctas(gpus: Mapping[str, Timeline]) -> dict[str, Any]:

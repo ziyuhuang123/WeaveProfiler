@@ -1,10 +1,13 @@
 """Consistency gates for docs/, pyproject.toml, skill bundle, and quickstart example."""
 
 import re
+import stat
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 from packaging.requirements import Requirement
+from PIL import Image
 
 import weaveprof
 from weaveprof import inject
@@ -19,24 +22,42 @@ else:
 ROOT = Path(__file__).parents[2]
 CODE = Path(weaveprof.__file__).parent
 DOCS = {"UI": "ui.md"}
-REFERENCE = re.compile(r"\b(UI) (\d+(?:\.\d+)?)")
+REFERENCE = re.compile(r"\b(UI)[ \t]+(\d+(?:\.\d+)*)\b")
 HEADING = re.compile(r"^#{2,3} (\d+(?:\.\d+)?)[. ]", re.MULTILINE)
 TABLE = "### 引擎的依赖"
 NAMED = re.compile(r"`([A-Za-z0-9][A-Za-z0-9._-]*)`")
+
+_SPEC_DOC = "spec" + ".md"
+_INLINE_CODE = re.compile(r"(`+)([^`\n]+?)\1")
+_INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(([^)\n]*)\)")
+_REF_LINK = re.compile(r"^[ \t]{0,3}\[([^\]]+)\]:[ \t]*(.*)$", re.MULTILINE)
+_MD_HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
+_MD_INLINE_LABEL = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 
 # Constructed from fragments so this test module does not embed banned literals.
 _FORBIDDEN_TOKENS = (
     "heng" + "feng",
     "NEB" + "ULA",
     "h20-" + "mail",
+    "b200-" + "mail",
     "b300-" + "mail",
     "gpu" + "lock",
+    "L20" + "A",
     "L20" + "D",
+    "01a2" + "748e",
+    "2f0c" + "cb8a",
+    "阿里" + "百炼",
+    "oss/" + "v" + "2",
+    "hooks" + ".py",
     "nsight-systems/" + "2026.1.3",
     "监" + "工",
     "主" + "设计",
     "/Us" + "ers/",
     "/Volumes/" + "Kioxia",
+)
+_PUBLIC_DOC_EXTRA_TOKENS = (
+    "Spec " + "§",
+    "Final " + "Polish",
 )
 _REPO_FORBIDDEN_PATTERN = re.compile(
     "|".join(
@@ -51,7 +72,18 @@ _REPO_FORBIDDEN_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _FORBIDDEN_PATTERN = re.compile(
-    _REPO_FORBIDDEN_PATTERN.pattern + r"|\bconvention\s+\d+",
+    "|".join(
+        [
+            _REPO_FORBIDDEN_PATTERN.pattern,
+            *(re.escape(tok) for tok in _PUBLIC_DOC_EXTRA_TOKENS),
+            r"(?<!<)\b" + "v" + r"[012]\b",
+            r"\bre" + r"write\b",
+            r"\b" + re.escape(_SPEC_DOC) + r"\b",
+            r"\bSp" + r"ec[ \t]+\d+(?:\.\d+)?\b",
+            r"\bW" + r"ave[ \t]+\d+\b",
+            r"\bconvention\s+\d+",
+        ]
+    ),
     re.IGNORECASE,
 )
 
@@ -67,6 +99,85 @@ def _named_in_the_table(ui: str) -> set[str]:
             continue
         found.update(NAMED.findall(line.split("|")[1]))
     return found
+
+
+def _strip_fences(text: str) -> str:
+    """Drop lines inside fenced code blocks (``` or ~~~), including empty fences."""
+    kept: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        indent = len(line) - len(stripped)
+        if not fence_char:
+            if indent <= 3 and stripped and stripped[0] in ("`", "~"):
+                run = len(stripped) - len(stripped.lstrip(stripped[0]))
+                if run >= 3 and (stripped[0] != "`" or "`" not in stripped[run:]):
+                    fence_char, fence_len = stripped[0], run
+                    continue
+            kept.append(line)
+        elif indent <= 3 and stripped.startswith(fence_char * fence_len):
+            if not stripped.lstrip(fence_char).strip():
+                fence_char, fence_len = "", 0
+    return "\n".join(kept)
+
+
+def _strip_code(text: str) -> str:
+    """Remove fenced code blocks and inline code spans before scanning Markdown links."""
+    return _INLINE_CODE.sub("", _strip_fences(text))
+
+
+def _extract_link_targets(text: str) -> list[str]:
+    """Extract raw targets from inline `[...](target)` and reference `[id]: target` links."""
+    cleaned = _strip_code(text)
+    targets: list[str] = []
+    for raw in _INLINE_LINK.findall(cleaned):
+        stripped = raw.strip()
+        if not stripped:
+            targets.append("")
+        elif stripped.startswith("<") and ">" in stripped:
+            targets.append(stripped[1 : stripped.index(">")].strip())
+        else:
+            targets.append(stripped.split()[0])
+    for _label, rest in _REF_LINK.findall(cleaned):
+        stripped = rest.strip()
+        if not stripped:
+            targets.append("")
+        elif stripped.startswith("<") and ">" in stripped:
+            targets.append(stripped[1 : stripped.index(">")].strip())
+        else:
+            targets.append(stripped.split()[0])
+    return targets
+
+
+def _heading_slugs(path: Path) -> set[str]:
+    """Compute GitHub-style heading anchor slugs for a Markdown file."""
+    cleaned = _strip_fences(path.read_text(encoding="utf-8"))
+    seen: dict[str, int] = {}
+    slugs: set[str] = set()
+    for raw_title in _MD_HEADING.findall(cleaned):
+        title = _MD_INLINE_LABEL.sub(r"\1", raw_title)
+        title = re.sub(r"[`*~]", "", title).strip().lower()
+        base = re.sub(r"[^\w\s-]", "", title)
+        base = re.sub(r"[ \t]+", "-", base)
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        slugs.add(base if count == 0 else f"{base}-{count}")
+    return slugs
+
+
+def _validate_png_asset(asset: Path) -> None:
+    """Verify a PNG asset is a regular 0644 file that Pillow both verifies and decodes."""
+    assert not asset.is_symlink(), f"{asset.name} must not be a symlink"
+    assert asset.is_file(), f"missing asset: {asset}"
+    mode = stat.S_IMODE(asset.stat().st_mode)
+    assert mode == 0o644, f"{asset.name} permissions must be 0644, got {mode:04o}"
+    with Image.open(asset) as img:
+        assert img.format == "PNG", f"{asset.name} format is {img.format!r}, expected 'PNG'"
+        img.verify()
+    with Image.open(asset) as img:
+        img.load()
+        assert img.size[0] > 0 and img.size[1] > 0, f"{asset.name} has empty dimensions {img.size}"
 
 
 def test_every_cited_section_exists():
@@ -123,9 +234,14 @@ def test_quickstart_gemm_example_validates_and_plans():
 
 
 def test_open_source_docs_and_skill_contain_no_private_or_internal_jargon():
-    """Public docs, READMEs, skill bundle, and examples contain zero internal/private terms."""
+    """Public docs, READMEs, AGENTS.md, skill bundle, and examples contain zero internal terms."""
     targets: list[Path] = [ROOT / "README.md", ROOT / "README_EN.md"]
-    targets += sorted((ROOT / "docs").rglob("*.md"))
+    targets += [p for p in sorted((ROOT / "docs").rglob("*.md")) if p.name != _SPEC_DOC]
+    targets += [
+        p
+        for p in sorted(ROOT.rglob("AGENTS.md"))
+        if ".git" not in p.parts and ".venv" not in p.parts
+    ]
     targets += sorted((CODE / "install" / "skill").rglob("*.md"))
     targets += [p for p in sorted((ROOT / "examples").rglob("*")) if p.is_file()]
     hits: list[str] = []
@@ -138,8 +254,89 @@ def test_open_source_docs_and_skill_contain_no_private_or_internal_jargon():
     assert hits == [], "forbidden internal terms found:\n" + "\n".join(hits)
 
 
+def test_readme_and_docs_assets_and_local_links_exist():
+    """All local links, anchors, and PNG assets in public docs and AGENTS.md are valid."""
+    repo_root = ROOT.resolve()
+    checked_docs = [
+        ROOT / "README.md",
+        ROOT / "README_EN.md",
+        ROOT / "AGENTS.md",
+        ROOT / "docs" / "cli-advanced.md",
+    ]
+    assets_seen: set[Path] = set()
+    problems: list[str] = []
+    slug_cache: dict[Path, set[str]] = {}
+
+    for doc in checked_docs:
+        assert doc.is_file(), f"missing doc: {doc}"
+        doc_rel = doc.relative_to(ROOT).as_posix()
+        for raw in _extract_link_targets(doc.read_text(encoding="utf-8")):
+            if not raw:
+                problems.append(f"{doc_rel}: empty link target")
+                continue
+            if raw.startswith(("http://", "https://", "mailto:")):
+                continue
+            path_part, _, fragment = raw.partition("#")
+            target_path = doc if not path_part else (doc.parent / path_part)
+            resolved = target_path.resolve()
+            if not resolved.is_relative_to(repo_root):
+                problems.append(f"{doc_rel} -> {raw}: escapes repository root")
+                continue
+            if not resolved.exists():
+                problems.append(f"{doc_rel} -> {raw}: target does not exist")
+                continue
+            if fragment:
+                if resolved.suffix.lower() != ".md":
+                    problems.append(f"{doc_rel} -> {raw}: anchor on non-markdown target")
+                    continue
+                slugs = slug_cache.setdefault(resolved, _heading_slugs(resolved))
+                want = unquote(fragment).strip().lower()
+                if want not in slugs:
+                    problems.append(f"{doc_rel} -> {raw}: missing heading anchor #{want}")
+            if resolved.suffix.lower() == ".png":
+                assets_seen.add(resolved)
+
+    assert problems == [], "invalid local links in public docs:\n" + "\n".join(problems)
+
+    expected_assets = {
+        (repo_root / "docs" / "assets" / name)
+        for name in (
+            "architecture_zh.png",
+            "architecture_en.png",
+            "benchmark_4x6.png",
+            "example_sglang_topk.png",
+            "example_fabwd.png",
+            "example_megamoe_h20.png",
+            "example_cutlass.png",
+        )
+    }
+    assert expected_assets <= assets_seen
+    for asset in sorted(expected_assets | set((repo_root / "docs" / "assets").glob("*.png"))):
+        _validate_png_asset(asset)
+
+
+def test_doc_gate_helpers_enforce_reference_forbidden_and_link_rules():
+    """Sanity-check regex boundaries, code stripping, and forbidden-token matching."""
+    assert REFERENCE.findall("see UI 1.2.999 and UI  999") == [("UI", "1.2.999"), ("UI", "999")]
+    assert _FORBIDDEN_PATTERN.search("dtype='<V2'") is None
+    for sample in (
+        "v" + "0",
+        "v" + "1",
+        "v" + "2",
+        "re" + "write",
+        _SPEC_DOC,
+        "Sp" + "ec 5.3",
+        "W" + "ave 7",
+    ):
+        assert _FORBIDDEN_PATTERN.search(sample) is not None, f"failed to catch {sample!r}"
+    md = "```md\n[ignored](nope.md)\n```\n`[inline](nope.md)` [ok](a.md) [empty]( )\n[ref]: b.md\n"
+    assert _extract_link_targets(md) == ["a.md", "", "b.md"]
+    assert _extract_link_targets("```\n```\n[broken](missing.md)\n") == ["missing.md"]
+    assert "11-run_oncepy" in _heading_slugs(ROOT / "docs" / "ui.md")
+
+
 def test_repo_has_no_internal_review_or_appendix_references():
-    """Code, tests, and docs (excluding uv.lock) contain no internal numbering."""
+    """Code, tests, and docs (excluding internal design spec and uv.lock) stay clean."""
     text_suffixes = {".py", ".md", ".json", ".toml", ".yml", ".yaml", ".cu", ".cuh", ".c", ".h"}
     roots = [
         ROOT / "src",
@@ -156,7 +353,7 @@ def test_repo_has_no_internal_review_or_appendix_references():
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
             rel = path.relative_to(ROOT).as_posix()
-            if rel == "uv.lock" or path.suffix not in text_suffixes:
+            if rel in {f"docs/{_SPEC_DOC}", "uv.lock"} or path.suffix not in text_suffixes:
                 continue
             targets.append(path)
     hits: list[str] = []

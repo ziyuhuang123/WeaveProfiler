@@ -1,0 +1,45 @@
+# Export (`src/weaveprof/export/`)
+
+L3 Capability package converting decoded `Timeline` and aligned `CaptureData` into human-facing artifacts:
+
+- `__init__.py`: shared `Selection`, `CtaFeatures`, `cta_features()`, `select()`, `cta_spans()`, `warp_roles_of()`, and `warp_roles_by_cta()`.
+- `figure.py`: static multi-panel overview figure (`overview.png`).
+- `trace.py`: native Perfetto trace writer (`trace.perfetto-trace.gz`).
+
+## Layering & Isolation Rules
+
+- **Strict L3 boundary**: modules in `export/` may import ONLY from `weaveprof.export.*` and L4 Descriptions (`formats/`, `model.py`).
+- NEVER import sibling L3 capabilities (`inject`, `runner`, `capture`, `decode`, `checks`, `seal`), L1/L2, or L5.
+- **Zero vendor/tool leakage**: NEVER embed hardware vendor, GPU SKU, vendor-tool, or kernel-language strings in `export/*.py` (`test_layering.py`). Device names and hardware metadata arrive as opaque strings or `CaptureData`.
+
+## Three-Way Consistency (`overview.png` <-> `summary.json` <-> `trace.perfetto-trace.gz`)
+
+- **Shared detail selection (`select()`, `cta_features()`)**: when `asked.ctas` is given without `asked.sms`, resolve the requested CTA(s)' physical SM(s) directly from `timeline`. When neither is specified, extract per-CTA features, detect bimodal empty-path regions so near-zero empty-branch CTAs (e.g. cluster followers) do not count as effective coverage, filter to the reliable mainstream group maximizing `(len(effective_regions), active_warp_count)`, trim extreme duration outliers, and pick median SM busy time and median CTA duration.
+- Both `figure.py` and `trace.py` consume this `Selection`, ensuring the SM enlarged in `overview.png` is prioritized in `trace.perfetto-trace.gz` and recorded in `summary.json["shown_in_figure"]`.
+- **Shared five-state warp-role resolution**: `warp_roles_of()` and `warp_roles_by_cta()` delegate to `formats.probe.resolve_warp_roles()` with observed/unreliable warp sets and async wait participation (distinguishing active roles, explicit `idle`, `unobserved`, `inactive_path`, and `missing`, without `"/"`-joining multiple roles on uniform kernels). Presentation scopes still differ by view: Panel C aggregates roles per SM slot across CTAs sharing that slot (combining distinct roles such as `producer/consumer`) and may truncate long labels, whereas Panel D and Perfetto tracks label each `(cta, warp)` individually.
+
+## Overview Figure Contracts (`figure.py`)
+
+- **Pure layout vs rendering**: keep `layout()` pure-data (tested without drawing) and `write()` at 200 DPI across four panels plus a bottom hardware summary card:
+  - Panel A: aligned hardware utilization curves (never synthesize curves when hardware samples are absent or unaligned).
+  - Panel B: all-SM stage waterfall (`PANEL_B_IMG_W = 2400`).
+  - Panel C: representative SM all-warp timeline with role labels, async depth strips, and per-warp stats.
+  - Panel D: deterministic micro-zoom triggered either when dense (`ZOOM_TRIGGER_DELTA_PX = 28.0`) or via an explicit caller-supplied `zoom_window`.
+- **Panel D micro-zoom synchronization**: `Panel` stores `zoom_cta` and `zoom_reason`; `figure.write()` returns `{"zoom_cta": int, "zoom_reason": str | None}` when Panel D renders (or `{}` when omitted). `pipeline.py` writes `zoom_cta` into top-level `summary.json["shown_in_figure"]` and omits `zoom_reason` when empty/falsy (standard zoom paths produce a non-empty reason).
+- **Local per-(op, CTA) async depth strips**: while `decode.py` aggregates `in_flight` per consumer group, `figure.py`'s `_reconstruct_async_strips()` filters locally per `(op_ref, cta)` using the full-pairing criterion—omitting depth strips only for CTAs where waiting warps do not cover every issue of that operation while valid sibling CTAs continue rendering normally (suppressing the `d=0` rail/legend only when no valid strips remain).
+- **Hardware alignment omission**: when `decode.align_hardware()` rejects curves (relative duration mismatch exceeding `decode.ALIGN_RELAXED_LIMIT_PCT` (3%), or exceeding both `decode.ALIGN_LIMIT_PCT` (1%) and the short-kernel sampling-period slack), curves are omitted (never stretched); `pipeline.py` appends per-GPU omission entries to `summary.json["notices"]`, while `figure.write()` receives `hardware_why` specifically for the chosen display GPU.
+
+## Perfetto Trace Contracts (`trace.py`)
+
+- **Zero runtime protobuf/network dependency**: hand-encode `TracePacket`, `TrackDescriptor`, and `TrackEvent` protobuf wire bytes directly using stdlib (`gzip`, `struct`) alongside NumPy timeline arrays; stream and release one SM at a time into `.perfetto-trace.gz`.
+- **Track hierarchy**: emit one group track per GPU holding hardware counter tracks, one summary track per SM (`SM {sm}`), and detailed warp tracks (`CTA {cta} ...`) mounted directly as **siblings** under that GPU group (never nested inside SM tracks), linked by SM and CTA numbers.
+- **Slice budget & multi-GPU accounting**: default cap is `BUDGET = 5_000_000` warp-detail slices across all GPUs/SMs (counter and per-SM summary tracks stay complete).
+  - When total slices exceed `BUDGET`, full-call export (`only_selected=False`) splits budget evenly per GPU (`share = budget // n_gpus`), tries `shown.sms` first within each GPU's share (recording any priority SM exceeding its GPU share in `omitted_by_budget["figure_sms_omitted"]`), then iterates remaining SMs via evenly spaced `_spread()` order and stops early at the first ordinary SM exceeding the remaining share.
+  - Returned metadata populates `summary.json["files"]["trace_covers"]`; `sms_chosen_for_detail` and `omitted_by_budget["sms"]` MUST remain strictly disjoint, and any SM exported on one GPU yet omitted on another MUST be listed separately in `omitted_by_budget["partially_omitted_sms"]`.
+- **Post-hoc export & sealed-directory guard**: `trace.cost(timeline, shown)` returns `(asked, whole)`; post-hoc `pipeline.export_trace()` (`only_selected=True`) compares only `asked` against `BUDGET` (refusing over-budget selections rather than silently truncating). The sealed-directory guard (`paths.is_inside(effective, out_dir)`) rejecting writes inside `<out_dir>` lives in `cli.py` (default output is in the current working directory).
+
+## Verification
+
+```bash
+uv run pytest -q tests/unit/test_figure.py tests/unit/test_trace.py tests/unit/test_layering.py
+```

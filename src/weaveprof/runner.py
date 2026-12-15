@@ -266,7 +266,7 @@ def _helper(work_dir: Path) -> Path:
         package = Path(weaveprof.__file__).parent
         target.mkdir(parents=True)
         shutil.copy2(package / "__init__.py", target / "__init__.py")
-        ignore = shutil.ignore_patterns("__pycache__")
+        ignore = shutil.ignore_patterns("__pycache__", "*.md")
         shutil.copytree(package / "runonce", target / "runonce", ignore=ignore)
     return root
 

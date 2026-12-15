@@ -1,0 +1,107 @@
+# WeaveProfiler Engineering Guide
+
+WeaveProfiler (`weaveprof`) produces verified in-kernel timelines for GPU kernels. Given a kernel source directory and declarative `run.json` / `probe.json` inputs, the engine copies `source_dir` into an isolated working tree and executes a six-run protocol: original timed runs `1` and `5`, counting build run `2` (sizing warp segments), instrumented timed runs `3` and `4`, and recording/hardware-sampling run `6`. It then enforces five blocking scientific gates, decodes per-warp timelines, renders `overview.png`, writes a native Perfetto trace (`.perfetto-trace.gz`), and signs a tamper-evident `seal.json`.
+
+## Architecture: Strict 5-Layer Dependency Map
+
+Every top-level module and package under `src/weaveprof/` belongs to exactly one layer. Dependencies allow no upward imports (with same-layer / same-package exceptions per the table below) and MUST use absolute `weaveprof.*` paths (relative imports are forbidden).
+
+| Layer | Modules (`src/weaveprof/`) | Responsibility & Allowed Imports |
+| --- | --- | --- |
+| **L1 Access** | `cli.py`, `mcp_server.py`, `install/` | CLI, optional stdio MCP server, and AI-host registration. Allows same-layer L1 imports plus L2–L4. |
+| **L2 Orchestration** | `pipeline.py`, `doctor.py` | End-to-end profiling workflow (`profile`, `plan_inputs`, `export_trace`, `clean`) and read-only machine probe. Imports ONLY L3 and L4 (never L1 or L5). |
+| **L3 Capabilities** | `inject.py`, `runner.py`, `capture.py`, `decode.py`, `checks/`, `export/`, `seal.py` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
+| **L4 Descriptions** | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | Schemas, data models, language frontends, GPU/platform profiles, and host descriptors. Allows same-layer L4 imports plus L5. |
+| **L5 In-Kernel** | `recorders/`, `runonce/` | Device-side recorder templates and target-process runtime helper. Imports NOTHING from `weaveprof`. |
+
+### Repository Layout
+
+- `src/weaveprof/`: engine package organized strictly into the five layers above.
+- `tests/unit/`: offline unit tests runnable without GPUs (AST layering, frontends, checks, decoding, figures, Perfetto wire reader, sealing, CLI, MCP, docs, and skill integrity).
+- `examples/quickstart-gemm/`: self-contained runnable example validated offline by `tests/unit/test_docs.py`.
+- `pyproject.toml` / `uv.lock`: Python `>=3.10` dependency pins, optional `mcp` extra, `dev` group (`pytest`, `ruff`, `weaveprof[mcp]`), and `ruff` configuration (line-length 100; lint rules `E`, `F`, `I`, `B`, `UP`).
+
+## Non-Negotiable Engineering Invariants
+
+1. **AST-enforced layering & package hygiene** (`tests/unit/test_layering.py`):
+   - Never import upward across layers and never use relative imports inside `src/weaveprof/`.
+   - L3 capability modules MUST NEVER import sibling L3 capabilities (intra-package imports within one capability are allowed; only `pipeline.py` orchestrates across capabilities). L1 and L4 permit same-layer internal imports.
+   - Never place loose files or undocumented folders directly under `src/weaveprof/`; `test_every_module_belongs_to_a_layer` compares the `stem` set of every non-underscore immediate entry in `src/weaveprof/` against the five layer sets.
+
+2. **Hardware, vendor, and frontend isolation**:
+   - `test_no_device_or_frontend_names_above_the_descriptions` scans the Python (`*.py`) source text of `L1–L3` plus `model.py` (excluding L5 In-Kernel and other L4 packages), case-insensitively with word boundaries on short tokens, forbidding vendor, GPU SKU, tool, and kernel-language names (`cuda`, `cupti`, `cuobjdump`, `nvidia`, `nvcc`, `nvdisasm`, `nsys`, `h20`, `b300`, `sm_90`, `hgmma`, `qgmma`, `tree-sitter`, `triton`, `cutedsl`, `rocm`, `rocprof`, `mi308`, `amd`, `hip`, `ptx`, `sass`).
+   - Keep all target-specific knowledge encapsulated behind L4 protocols (`platforms/`, `frontends/`) and L5 (`recorders/`).
+
+3. **In-kernel purity**:
+   - `runonce/` MUST use only the Python standard library and import nothing from `weaveprof` (sharing only the `records.bin` filename contract checked by `test_layering.py`).
+   - In `recorders/`, the injected device-side header (`wp_recorder.cuh`) MUST stay pure C/CUDA with zero external dependencies and MUST NEVER alter target kernel signatures; `recorders/cuda_cpp/__init__.py` is a stdlib-only Python helper that assembles build constants and the header template while importing nothing from `weaveprof`.
+
+4. **Clean responsibility boundary (first principle)**:
+   - Anything varying by user or cluster—remote access/SSH, package installation, GPU allocation, job queueing/locking, and privilege policy—belongs outside the engine (configured via user-supplied `run.json` commands or `wrap`).
+   - `weaveprof doctor` (`doctor.py`) MUST stay strictly read-only: emit objective machine facts as one compact JSON line, and NEVER invoke `sudo`, modify files, or prepare environments.
+   - `weaveprof profile` MUST operate on an isolated copy of `source_dir` and NEVER edit user source files.
+
+5. **Scientific gate & seal integrity**:
+   - NEVER relax, bypass, or downgrade the five blocking checks (`output`, `records`, `overhead`, `structure`, `occupancy`) to force a passing result.
+   - NEVER weaken `seal.json` or `weaveprof verify`, and NEVER write post-hoc files (such as `weaveprof trace`) inside a sealed artifact directory.
+
+## Standard Development & Verification Workflow
+
+Run lint and tests before every commit; all unit tests run offline without GPU hardware.
+
+```bash
+uv sync --locked                                            # sync pinned dev environment (pytest, ruff, mcp)
+uv run ruff check src/ tests/ examples/                     # lint & import order (line-length 100)
+uv run pytest                                               # full offline unit test suite
+uv run pytest -q tests/unit/test_layering.py                # 5-layer AST & vendor-isolation gate
+uv run pytest -q tests/unit/test_docs.py                    # dependency table, quickstart plan & doc hygiene
+uv run pytest -q tests/unit/test_skill.py                   # bundled AI-host skill integrity
+```
+
+### Runtime Environment Variables
+
+- `WEAVEPROF_HOME`: overrides the default `~/.weaveprof` engine directory (working runs, locks, and machine sealing key).
+- `WEAVEPROF_PLATFORM_FILE`: loads a custom GPU platform JSON description directly instead of built-in detection.
+- `WEAVEPROF_NSYS`: overrides the default collector executable name or path (bare names are resolved via `PATH`).
+- `WEAVEPROF_HW_DEVICES`: `first` (default, samples the primary GPU) or `all` (samples every GPU of a multi-GPU call).
+- `WEAVEPROF_HW_FREQ_HZ`: overrides hardware metric sampling frequency (Hz).
+- `WEAVEPROF_MARK_TIMEOUT_S`: overrides the synchronization/mark handshake timeout during target runs (default `120`s, capped at `600`s).
+
+### CLI Subcommands & Exit Code Contract
+
+CLI subcommands (`weaveprof --version`):
+
+- `profile <source_dir> <input_dir> --hardware <mode> [--out <dir>]`: full six-run profiling workflow.
+- `plan <source_dir> <input_dir> [--diff]`: offline input validation and read-only AST probe planning.
+- `doctor`: read-only machine capability probe (single compact JSON line).
+- `verify <out_dir> <source_dir>`: verify `seal.json` against both produced artifacts and declared source hashes.
+- `trace <out_dir> (--sm <list> | --cta <list>) [--gpu <n>] [--out <path>]`: post-hoc Perfetto trace export.
+- `clean`, `mcp`, `install --agent <host>`: working-directory cleanup, optional stdio MCP server, and user-level host setup.
+
+| Exit Code | Constant (`formats/vocab.py`, `cli.py`) | Meaning |
+| --- | --- | --- |
+| `0` | `ExitCode.PASS` | Command succeeded (`verify` confirms both sealed artifacts and declared source hashes match). |
+| `1` | `ExitCode.AGENT_CAN_FIX` | Actionable input, probe-placement, or overhead failure where every reported problem has `who="agent"`. |
+| `2` | `ExitCode.STOP` | Environment, hardware, non-determinism, binary structure/occupancy, seal failure, or any `who="user"` problem. |
+| `3` | `ExitCode.INTERNAL` | Unexpected internal exception inside the engine. |
+| `64` | `USAGE_ERROR` | CLI argument parsing error (kept distinct from `ExitCode` 0–3). |
+
+### Coding Conventions
+
+- Keep pure data layout/validation separate from rendering and subprocess I/O so edge cases stay deterministically unit-testable.
+- Prefer explicit `Problem` objects with `who="agent"` or `who="user"` and concrete `measured` payloads over silent fallbacks or guessed defaults.
+- Run `uv run ruff check` and `tests/unit/test_layering.py` after every structural edit.
+
+## Extension Guide & Subdirectory `AGENTS.md` Index
+
+Read the matching subdirectory `AGENTS.md` before modifying any subsystem:
+
+| Goal | Where to Edit | Subdirectory Guide |
+| --- | --- | --- |
+| Add a GPU SKU or hardware collector/disassembler backend | `src/weaveprof/platforms/` | [`src/weaveprof/platforms/AGENTS.md`](src/weaveprof/platforms/AGENTS.md) |
+| Add a kernel language frontend or adjust AST probe legality | `src/weaveprof/frontends/` | [`src/weaveprof/frontends/AGENTS.md`](src/weaveprof/frontends/AGENTS.md) |
+| Modify in-kernel recorder macros or binary record wire format | `src/weaveprof/recorders/` | [`src/weaveprof/recorders/AGENTS.md`](src/weaveprof/recorders/AGENTS.md) |
+| Add or adjust a scientific gate, binary matcher, or spill flag | `src/weaveprof/checks/` | [`src/weaveprof/checks/AGENTS.md`](src/weaveprof/checks/AGENTS.md) |
+| Change `overview.png` panels, `summary.json` view metadata, or Perfetto export | `src/weaveprof/export/` | [`src/weaveprof/export/AGENTS.md`](src/weaveprof/export/AGENTS.md) |
+| Change the target-process runtime helper (`wp_runonce.c` / `runonce`) | `src/weaveprof/runonce/` | [`src/weaveprof/runonce/AGENTS.md`](src/weaveprof/runonce/AGENTS.md) |
+| Add an AI coding host or update the bundled skill | `src/weaveprof/hosts/`, `src/weaveprof/install/` | [`src/weaveprof/install/AGENTS.md`](src/weaveprof/install/AGENTS.md) |

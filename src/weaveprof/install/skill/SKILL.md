@@ -72,6 +72,19 @@ for a ~1 s offline check of `probe.json`/`run.json` and AST probe sites; on
 multi-GPU runs, hardware sampling defaults to the primary GPU at full rate
 (`WEAVEPROF_HW_DEVICES=first`, set `all` to sample every GPU).
 
+### Probe design requirements
+
+- Identify the hot loop, active warp roles, and producer-consumer dependencies
+  before choosing regions; declare `warp_roles` for warp-specialized kernels.
+- Probe repeated work inside the hot loop when feasible and separate issue,
+  waiting, computation, and completion when the kernel exposes them.
+- Never settle for shell probes that only wrap a warp-role branch or an entire
+  persistent loop (`pitfalls.md` item 13); check whether a region surrounds an
+  empty `if` branch or 0-trip loop for inactive warps.
+- Preserve the requested workload and output contract: do not silently alter
+  shape, input distribution, cache reuse, determinism, or omit validated
+  outputs (disclose any required change explicitly).
+
 ## 4. Run `profile`
 
 Call `profile` (MCP) or:
@@ -84,17 +97,35 @@ Never wrap the entire `profile` call in a GPU lock or scheduler command: put
 device locking or queueing inside `run.json`'s `wrap` so only timed runs hold
 the GPU while building and decoding stay outside.
 
-## 5. Read `code` and iterate
+## 5. Read `code` and review diagnostic quality
 
-`code` is the sole verdict (`pitfalls.md` item 5):
+`code` is the sole execution/validation verdict (`pitfalls.md` item 5);
+**`code == 0` confirms the checks passed, not that diagnostic coverage is
+sufficient**:
 
 | `code` | meaning | next step |
 |---|---|---|
-| `0` | passed all checks | read `summary.json`; share `overview.png` and paths |
+| `0` | passed all checks | complete diagnostic review below, then deliver artifacts |
 | `1` | input/probe issue | read `feedback.json`, update input files, rerun |
 | `2` | environment/kernel stop | read `feedback.json`, stop and report to the user |
 | `3` | internal engine error | report the error to the user |
 | `64` | invalid CLI arguments | fix command syntax |
+
+### Post-run diagnostic quality review
+
+Before stating a bottleneck conclusion after `code == 0`:
+1. Inspect `overview.png` and `injected.diff`.
+2. Check `summary.json`'s `diagnostic_quality` plus per-warp and per-CTA region
+   counts and durations.
+3. Identify `unobserved` roles and missing wait probes.
+4. Compare `self_pct` (exclusive) against `total_pct` (inclusive) for nested
+   phases.
+5. Check spill byte deltas and instrumentation overhead (when overhead > 10%,
+   split into focused passes rather than coarse shells; `pitfalls.md` item 12).
+6. Confirm the representative CTA executed the intended active path (not an
+   idle 2-CTA follower branch).
+7. Report unresolved measurement limits honestly — never present unmeasured
+   source-code speculation as an observed bottleneck.
 
 ## 6. Deliver artifacts and verify seals
 

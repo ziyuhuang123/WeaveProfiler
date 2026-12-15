@@ -147,6 +147,17 @@ def test_identical_outputs_pass_bit_for_bit(tmp_path):
             "elements_differing": 0,
             "of": 24,
         },
+        "recorded_call_verified": False,
+        "verified_tensors": [
+            {
+                "name": "C",
+                "dtype": "<f4",
+                "shape": [3, 4],
+                "elements": 12,
+                "comparisons": 6,
+            }
+        ],
+        "degenerate_outputs": [],
     }
 
 
@@ -498,6 +509,7 @@ def test_overhead_within_the_limit_passes_on_the_call_basis(tmp_path):
         "basis": "call",
         "overhead_pct": 2.5,  # the median of 16 x 105 and 16 x 100 is 102.5
         "orig_drift_pct": 0.0,
+        "inst_drift_pct": -4.76,
         "call_overhead_pct": 2.5,
         "by_gpu": {
             "0": {
@@ -507,6 +519,7 @@ def test_overhead_within_the_limit_passes_on_the_call_basis(tmp_path):
                 "inst_medians_us": [105.0, 100.0],
                 "overhead_pct": 2.5,
                 "orig_drift_pct": 0.0,
+                "inst_drift_pct": -4.76,
                 "against_each_run_pct": [2.5, 2.5],
             }
         },
@@ -519,9 +532,9 @@ def test_warm_up_calls_do_not_count(tmp_path):
 
 
 def test_overhead_over_the_limit_does_not_blame_the_probe_that_records_most(tmp_path):
-    """Broken on purpose: the instrumented build is 15% slower. PR 04 measured
-    that cost is not proportional to records: the feedback must not say the
-    busiest probe is the expensive one, and must mention the per-CTA cost."""
+    """Broken on purpose: the instrumented build is 15% slower. Because overhead
+    is not proportional to record counts, the feedback must not blame the busiest
+    probe and must mention the per-CTA cost."""
     slow = CALLS[:3] + [115.0] * 16
     result = checks.overhead(evidence(tmp_path, times={3: slow, 4: slow}))
     (problem,) = result.problems
@@ -811,7 +824,7 @@ def test_with_full_segments_declarations_without_records_are_named_in_that_probl
     assert result.summary["never_executed"] == ["/regions/2", "/async/0/wait/0"]
 
 
-# --- the compiled kernel: which instance, structure, occupancy (PR 11) ----------
+# --- the compiled kernel: which instance, structure, occupancy ----------------
 
 
 def kernel(**changes):
@@ -1041,6 +1054,7 @@ def test_both_levels_of_the_spill_flags_on_evidence_made_for_them(tmp_path):
         assert flag["copies"] == 1 and flag["per_execution"] == 1.0
         assert flag["executions"] > 0 and flag["total"] == flag["executions"]
         assert flag["in_loop"] is True
+        assert flag["attribution"] == "heuristic"
 
     (elsewhere,) = [flag for flag in flags if flag["level"] == "elsewhere"]
     assert elsewhere == {
@@ -1052,6 +1066,7 @@ def test_both_levels_of_the_spill_flags_on_evidence_made_for_them(tmp_path):
             "probe.json:/regions/0 (region_end)",
         ],
         "declaration": "probe.json:/regions/0",
+        "attribution": "heuristic",
     }
 
 
@@ -1177,7 +1192,7 @@ def test_records_launch_shape_uses_platform_warp_size(tmp_path):
     assert problem.measured["warps_per_cta"] == 3 and problem.measured["built_for"] == 2
 
 
-# --- Wave 3c diagnostic upgrades (P0-2 launches, P1-2 overhead, P2 binary) ----
+# --- Diagnostic checks: launches, overhead, and binary inspection -----------
 
 
 def test_launches_per_call_separates_zero_matches_and_classifies_diagnostics():
@@ -1569,7 +1584,7 @@ def test_structure_shared_site_event_dedup_handles_cross_segment_same_segment_an
     assert tl_rep == raw_rep == ([(1, True, 2), (2, False, 2)], [3])
 
 
-# --- Wave 4 H20 field-test diagnostic upgrades (P1-1, P1-3, P0-2) ------------
+# --- Diagnostic checks: output tolerance, multi-GPU drift, and launches -----
 
 
 def test_compiled_kernel_splits_zero_hit_from_multi_hit_with_scan_counts():
@@ -1973,7 +1988,7 @@ def test_overhead_multi_gpu_asymmetric_drift_emits_launch_skew_hint_without_fals
     assert "launch skew" not in opp_neg.next and "dist.barrier()" not in opp_neg.next
 
 
-# --- Wave 4 Supplement 1 regressions (int64, float overflow/inf, keys, mixed summaries) ---
+# --- Regressions: int64, float overflow/inf, output keys, and mixed summaries ---
 
 
 def test_output_int64_and_uint64_preserve_exact_64bit_differences(tmp_path):
@@ -2351,7 +2366,7 @@ def test_output_stateful_call_alignment_multi_saved_runs_and_mixed_summary_attri
     json.dumps(r_mix.summary, allow_nan=False)
 
 
-# --- Wave 4 Supplement 2 regressions (call sets, dual ref, int64 ratio tie, inf tolerance) ---
+# --- Regressions: call sets, dual ref, int64 ratio tie, and inf tolerance ---
 
 
 def test_output_empty_gpu_maps_and_complete_saved_call_set_validation(tmp_path):
@@ -2556,7 +2571,7 @@ def test_output_non_finite_tolerance_is_rejected_and_json_safe(tmp_path):
         assert isinstance(problem.model_dump_json(), str)
 
 
-# --- Wave 5 Final Polish Stage 1 regressions (P0-3 symbol normalization & P1-5 bytes-only) ---
+# --- Regressions: symbol normalization and bytes-only output checks ---------
 
 
 def test_compiled_kernel_normalizes_anonymous_namespace_symbols_without_collisions():
@@ -2740,7 +2755,7 @@ def test_output_bytes_only_v2_reports_none_for_numeric_diffs_not_zero(tmp_path):
     assert res_empty_num.summary["inst_vs_orig"]["max_rel_diff"] == 0.0
 
 
-# --- Wave 5 Supplement 1 regressions (anon hex stems, ns1, observed_orig, empty+bytes) ---
+# --- Regressions: anon hex stems, ns1, observed_orig, and empty+bytes -------
 
 
 def test_compiled_kernel_preserves_hex_stems_and_parses_digit_ending_namespaces_forward():
@@ -2918,3 +2933,627 @@ def test_output_empty_numeric_combined_with_bytes_reports_none_and_bytes_in_both
         assert block["compared"] == "bytes"
     assert r2.summary["inst_vs_orig"]["bytes_elements_differing"] == 1
     json.dumps(r2.summary, allow_nan=False)
+
+
+# --- Regressions: run 6 output verification, degenerate outputs, overhead, binary, stack ---
+
+
+def test_output_with_recorded_verifies_run6_and_blocks_mismatch_or_missing(tmp_path):
+    """Recording run 6 outputs are verified against original without entering timing runs:
+    matching run 6 sets recorded_call_verified=True and populates verified_tensors; run 6
+    mismatch, missing call, or missing key blocks with Check.OUTPUT."""
+    from weaveprof.checks._output import output_with_recorded
+
+    ev_ok = evidence(tmp_path / "ok")
+    rec_ok = {"0": process(tmp_path / "ok" / "run6", {4: {"C": X}})}
+    res_ok = output_with_recorded(ev_ok, rec_ok, recorded_call=4)
+    assert res_ok.passed
+    assert res_ok.summary["recorded_call_verified"] is True
+    assert res_ok.summary["inst_vs_orig"]["of"] == 36  # calls 4,5 of run 3 + call 4 of run 6
+    assert res_ok.summary["verified_tensors"] == [
+        {"name": "C", "dtype": "<f4", "shape": [3, 4], "elements": 12, "comparisons": 7}
+    ]
+    assert res_ok.summary["degenerate_outputs"] == []
+
+    # Run 3 agrees, ONLY run 6 diverges -> blocking Check.OUTPUT failure citing run 6.
+    ev_bad = evidence(tmp_path / "bad")
+    wrong = changed(X, (0, 1), 999.0)
+    rec_bad = {"0": process(tmp_path / "bad" / "run6", {4: {"C": wrong}})}
+    res_bad = output_with_recorded(ev_bad, rec_bad, recorded_call=4)
+    assert not res_bad.passed
+    assert res_bad.summary["recorded_call_verified"] is False
+    (problem,) = res_bad.problems
+    assert problem.check == Check.OUTPUT and problem.who == "user"
+    assert problem.measured["run"] == 6 and problem.measured["call"] == 4
+    assert problem.measured["at"] == [0, 1] and "run 6" in problem.what
+
+    # Within declared tolerance -> passes and marks recorded_call_verified=True.
+    tol = Tolerance(rtol=1e-3, atol=0.0)
+    ev_tol = evidence(tmp_path / "tol", tolerance=tol)
+    rec_tol = {"0": process(tmp_path / "tol" / "run6", {4: {"C": X * (1 + 1e-4)}})}
+    res_tol = output_with_recorded(ev_tol, rec_tol, recorded_call=4)
+    assert res_tol.passed and res_tol.summary["recorded_call_verified"] is True
+
+    # Run 6 missing saved call 4 -> blocking failure and recorded_call_verified=False.
+    ev_miss = evidence(tmp_path / "miss")
+    rec_miss = {"0": process(tmp_path / "miss" / "run6", None)}
+    res_miss = output_with_recorded(ev_miss, rec_miss, recorded_call=4)
+    assert not res_miss.passed and res_miss.summary["recorded_call_verified"] is False
+    assert any(p.measured.get("run") == 6 for p in res_miss.problems)
+
+    # Run 6 saving an unexpected extra call (even one present in original calls) blocks and
+    # only compares the planned recorded_call (comparisons == 7, not 8).
+    ev_extra = evidence(tmp_path / "extra")
+    rec_extra = {"0": process(tmp_path / "extra" / "run6", {4: {"C": X}, 5: {"C": X}})}
+    res_extra = output_with_recorded(ev_extra, rec_extra, recorded_call=4)
+    assert not res_extra.passed and res_extra.summary["recorded_call_verified"] is False
+    (extra_p,) = res_extra.problems
+    assert extra_p.measured["run"] == 6 and extra_p.measured["expected_calls"] == [4]
+    assert extra_p.measured["extra_calls"] == [5]
+    assert res_extra.summary["verified_tensors"][0]["comparisons"] == 7
+
+    # Original runs 1/3/5 missing planned recorded_call (saved [3, 5] only, no call 4) while
+    # run 6 saves {4: C}: must NEVER fall back to call 3 or increment comparisons.
+    base_35 = tmp_path / "no_ref_call4"
+    ev_35 = dataclasses_replace(
+        evidence(base_35 / "tpl"),
+        original=(
+            {"0": process(base_35 / "r1", {3: {"C": X}, 5: {"C": X}})},
+            {"0": process(base_35 / "r5", {3: {"C": X}, 5: {"C": X}})},
+        ),
+        instrumented=(
+            {"0": process(base_35 / "r3", {3: {"C": X}, 5: {"C": X}})},
+            {"0": process(base_35 / "r4", None)},
+        ),
+    )
+    rec_4 = {"0": process(base_35 / "r6", {4: {"C": X}})}
+    res_no_ref = output_with_recorded(ev_35, rec_4, recorded_call=4)
+    assert not res_no_ref.passed
+    assert res_no_ref.summary["recorded_call_verified"] is False
+    assert res_no_ref.summary["inst_vs_orig"]["of"] == 24  # run 3 calls 3 & 5 only (no run 6)
+    assert res_no_ref.summary["verified_tensors"] == [
+        {"name": "C", "dtype": "<f4", "shape": [3, 4], "elements": 12, "comparisons": 6}
+    ]
+    assert any(
+        p.measured.get("run") == 6
+        and p.measured.get("expected_call") == 4
+        and p.measured.get("orig_calls") == [3, 5]
+        for p in res_no_ref.problems
+    )
+
+    # Run 6 missing GPU process -> blocking failure.
+    res_nogpu = output_with_recorded(evidence(tmp_path / "nogpu"), {}, recorded_call=4)
+    assert not res_nogpu.passed and res_nogpu.summary["recorded_call_verified"] is False
+
+
+def test_output_flags_degenerate_all_zero_and_all_nan_without_failing_bitwise(
+    tmp_path, monkeypatch
+):
+    """All-zero (including -0.0) and all-NaN bitwise matches stay PASS while reporting
+    explicit entries in `degenerate_outputs` (scanning each tensor at most once); normal
+    or partially-NaN outputs stay clean."""
+    from weaveprof.checks import _output as output_mod
+
+    real_deg = output_mod._degenerate_kind
+    deg_calls = 0
+
+    def spy_deg(arr):
+        nonlocal deg_calls
+        deg_calls += 1
+        return real_deg(arr)
+
+    monkeypatch.setattr(output_mod, "_degenerate_kind", spy_deg)
+
+    zeros = np.zeros((2, 3), dtype="<f4")
+    res_zero = checks.output(
+        evidence(tmp_path / "z", orig=((zeros, zeros),) * 2, inst=(zeros, zeros))
+    )
+    assert res_zero.passed
+    assert deg_calls == 1  # scanned once across 6 comparisons of the same (gpu, output)
+    assert res_zero.summary["degenerate_outputs"] == [
+        {
+            "gpu": "0",
+            "output": "C",
+            "reason": "all_zero",
+            "dtype": "<f4",
+            "shape": [2, 3],
+            "elements": 6,
+        }
+    ]
+
+    neg_zeros = np.full((2, 2), -0.0, dtype="<f4")
+    res_nz = checks.output(
+        evidence(tmp_path / "nz", orig=((neg_zeros, neg_zeros),) * 2, inst=(neg_zeros, neg_zeros))
+    )
+    assert res_nz.passed and res_nz.summary["degenerate_outputs"][0]["reason"] == "all_zero"
+
+    all_nan = np.full((2, 2), np.nan, dtype="<f4")
+    res_nan = checks.output(
+        evidence(tmp_path / "nan", orig=((all_nan, all_nan),) * 2, inst=(all_nan, all_nan))
+    )
+    assert res_nan.passed and res_nan.summary["degenerate_outputs"] == [
+        {
+            "gpu": "0",
+            "output": "C",
+            "reason": "all_nan",
+            "dtype": "<f4",
+            "shape": [2, 2],
+            "elements": 4,
+        }
+    ]
+
+    bf16_nan = np.full((4,), 0x7FC0, dtype="<u2")
+    res_bf16 = checks.output(
+        evidence(
+            tmp_path / "bf16",
+            orig=((bf16_nan, bf16_nan),) * 2,
+            inst=(bf16_nan, bf16_nan),
+            dtype="torch.bfloat16",
+        )
+    )
+    assert res_bf16.passed and res_bf16.summary["degenerate_outputs"][0]["reason"] == "all_nan"
+
+    fp8_nan = np.array([127, 255], dtype=np.uint8)
+    res_fp8 = checks.output(
+        evidence(
+            tmp_path / "fp8_e4m3_nan",
+            orig=((fp8_nan, fp8_nan),) * 2,
+            inst=(fp8_nan, fp8_nan),
+            dtype="torch.float8_e4m3fn",
+        )
+    )
+    assert res_fp8.passed and res_fp8.summary["degenerate_outputs"][0]["reason"] == "all_nan"
+
+    fp8_e4m3_z = np.array([0, 128], dtype=np.uint8)
+    res_fp8_z = checks.output(
+        evidence(
+            tmp_path / "fp8_e4m3_zero",
+            orig=((fp8_e4m3_z, fp8_e4m3_z),) * 2,
+            inst=(fp8_e4m3_z, fp8_e4m3_z),
+            dtype="torch.float8_e4m3fn",
+        )
+    )
+    assert res_fp8_z.passed and res_fp8_z.summary["degenerate_outputs"][0]["reason"] == "all_zero"
+
+    fp8_e5m2_nan = np.array([125, 126, 253, 255], dtype=np.uint8)
+    res_e5_nan = checks.output(
+        evidence(
+            tmp_path / "fp8_e5m2_nan",
+            orig=((fp8_e5m2_nan, fp8_e5m2_nan),) * 2,
+            inst=(fp8_e5m2_nan, fp8_e5m2_nan),
+            dtype="torch.float8_e5m2",
+        )
+    )
+    assert res_e5_nan.passed and res_e5_nan.summary["degenerate_outputs"][0]["reason"] == "all_nan"
+
+    fp8_e5m2_z = np.array([0, 128], dtype=np.uint8)
+    res_e5_z = checks.output(
+        evidence(
+            tmp_path / "fp8_e5m2_zero",
+            orig=((fp8_e5m2_z, fp8_e5m2_z),) * 2,
+            inst=(fp8_e5m2_z, fp8_e5m2_z),
+            dtype="torch.float8_e5m2",
+        )
+    )
+    assert res_e5_z.passed and res_e5_z.summary["degenerate_outputs"][0]["reason"] == "all_zero"
+
+    # Non-degenerate FP8: e4m3 [NaN, nonzero] and e5m2 [+inf, NaN] stay clean.
+    fp8_e4_mix = np.array([127, 1], dtype=np.uint8)
+    assert (
+        checks.output(
+            evidence(
+                tmp_path / "fp8_e4_mix",
+                orig=((fp8_e4_mix, fp8_e4_mix),) * 2,
+                inst=(fp8_e4_mix, fp8_e4_mix),
+                dtype="torch.float8_e4m3fn",
+            )
+        ).summary["degenerate_outputs"]
+        == []
+    )
+    fp8_e5_inf = np.array([124, 125], dtype=np.uint8)
+    assert (
+        checks.output(
+            evidence(
+                tmp_path / "fp8_e5_inf",
+                orig=((fp8_e5_inf, fp8_e5_inf),) * 2,
+                inst=(fp8_e5_inf, fp8_e5_inf),
+                dtype="torch.float8_e5m2",
+            )
+        ).summary["degenerate_outputs"]
+        == []
+    )
+
+    # Mixed [1.0, nan] and empty (0,) arrays are NOT degenerate.
+    mixed = np.array([1.0, np.nan], dtype="<f4")
+    res_mix = checks.output(
+        evidence(tmp_path / "mix", orig=((mixed, mixed),) * 2, inst=(mixed, mixed))
+    )
+    assert res_mix.passed and res_mix.summary["degenerate_outputs"] == []
+
+    empty = np.zeros((0,), dtype="<f4")
+    res_empty = checks.output(
+        evidence(tmp_path / "emp", orig=((empty, empty),) * 2, inst=(empty, empty))
+    )
+    assert res_empty.passed and res_empty.summary["degenerate_outputs"] == []
+
+
+def test_overhead_unrounded_gates_near_threshold_inst_drift_and_multipass_guidance(tmp_path):
+    """Exact unrounded ±5%/±10% gating, near-limit cliff warning (9.96%), inst_drift_pct
+    between Run 3 and Run 4, and anti-shell-degradation multi-pass guidance."""
+    # 1. Sub-rounding over-limit: 5.004% drift rounds to 5.00% but MUST fail!
+    over_drift = checks.overhead(
+        evidence(tmp_path / "d5004", times={5: CALLS[:3] + [105.004] * 16})
+    )
+    assert not over_drift.passed
+    assert "+5.004%" in over_drift.problems[0].what
+
+    # 2. Sub-rounding over-limit: 10.004% overhead rounds to 10.00% but MUST fail!
+    over_10004 = checks.overhead(
+        evidence(
+            tmp_path / "o10004",
+            times={3: CALLS[:3] + [110.004] * 16, 4: CALLS[:3] + [110.004] * 16},
+        )
+    )
+    assert not over_10004.passed
+    assert "10.004%" in over_10004.problems[0].what
+
+    # 3. Exact 9.96% cliff passes with near_limit_warning and inst_drift_pct.
+    cliff = checks.overhead(
+        evidence(
+            tmp_path / "cliff",
+            times={3: CALLS[:3] + [109.96] * 16, 4: CALLS[:3] + [109.96] * 16},
+        )
+    )
+    assert cliff.passed
+    assert cliff.summary["overhead_pct"] == 9.96
+    assert cliff.summary["inst_drift_pct"] == 0.0
+    assert "near_limit_warning" in cliff.summary
+    assert "+9.96%" in cliff.summary["near_limit_warning"]
+
+    # 4. Run 3 vs Run 4 drift is reported in inst_drift_pct (top-level & by_gpu).
+    drifting_inst = checks.overhead(
+        evidence(
+            tmp_path / "idrift",
+            times={3: CALLS[:3] + [100.0] * 16, 4: CALLS[:3] + [106.0] * 16},
+        )
+    )
+    assert drifting_inst.passed
+    assert drifting_inst.summary["inst_drift_pct"] == 6.0
+    assert drifting_inst.summary["by_gpu"]["0"]["inst_drift_pct"] == 6.0
+    assert "near_limit_warning" not in drifting_inst.summary
+
+    # 5. Over-overhead guidance never tells agent to widen probes into a coarse outer shell,
+    #    and recommends keeping core-warp inner-loop probes + multi-pass profiling.
+    slow = CALLS[:3] + [115.0] * 16
+    over = checks.overhead(evidence(tmp_path / "over", times={3: slow, 4: slow}))
+    assert not over.passed
+    assert "around its loop" not in over.next
+    assert "widen it" not in over.next
+    assert "multi-pass profiling" in over.next
+    assert "inner-loop probes" in over.next
+    assert "cannot be read off the record counts" in over.next and "per CTA" in over.next
+
+
+def test_structure_scalar_kernel_coverage_none_and_sync_change_warnings(tmp_path):
+    """Scalar kernels with 0 main instructions report coverage='none' with scalar_families
+    while staying PASS; sync instruction shifts emit explicit non-blocking warnings."""
+    orig_scalar = Instance(
+        Path("k.o"),
+        "_Z4topkPf",
+        "sm_90a",
+        64,
+        0,
+        {"FFMA": 20, "LDG": 8, "STG": 4, "ATOMG": 2, "SHFL": 6, "BAR": 2, "SYNCS": 4},
+        frozenset(),
+    )
+    inst_scalar = Instance(
+        Path("k.o"),
+        "_Z4topkPf",
+        "sm_90a",
+        64,
+        0,
+        {"FFMA": 20, "LDG": 8, "STG": 10, "ATOMG": 2, "SHFL": 6, "BAR": 2, "SYNCS": 6},
+        TAGS - {1},
+    )
+    res_scalar = checks.structure(evidence(tmp_path / "sc", kernel=(orig_scalar, inst_scalar)))
+    assert res_scalar.passed
+    assert res_scalar.summary["coverage"] == "none"
+    assert res_scalar.summary["main_instructions"] == {"orig": 0, "inst": 0}
+    assert res_scalar.summary["sync_changes"] == {"SYNCS": {"orig": 4, "inst": 6, "delta": 2}}
+    assert any("coverage=none" in w for w in res_scalar.summary["warnings"])
+    assert any("SYNCS (4 -> 6)" in w for w in res_scalar.summary["warnings"])
+    fams = res_scalar.summary["scalar_families"]
+    assert fams["memory"]["orig"] == 12 and fams["memory"]["inst"] == 18
+    assert fams["atomic"]["orig"] == 2 and fams["shuffle"]["orig"] == 6
+    assert fams["sync"]["orig"] == 6 and fams["sync"]["inst"] == 8
+    # Preserves static_unmatched_but_observed semantics!
+    assert len(res_scalar.summary["static_unmatched_but_observed"]) == 1
+    assert res_scalar.summary["missing_probes"] == []
+
+    # Matrix kernel with matching main and unchanged sync reports main_instructions, no warnings.
+    res_mat = checks.structure(evidence(tmp_path / "mat"))
+    assert res_mat.passed
+    assert res_mat.summary["coverage"] == "main_instructions"
+    assert res_mat.summary["sync_changes"] == {}
+    assert res_mat.summary["warnings"] == []
+    assert "scalar_families" not in res_mat.summary
+
+
+def test_stack_parse_build_log_spills_and_severity_classification(tmp_path):
+    """Build-log spill parser isolates functions/architectures and spill_summary assigns
+    none/low/high severity with heuristic attribution and actionable recommendation."""
+    from weaveprof.checks._stack import parse_build_log_spills, spill_summary
+
+    orig_log = """\
+compiler info : Compiling entry function '_Z1kPf' for 'sm_80'
+compiler info : Function properties for _Z1kPf
+    32 bytes stack frame, 32 bytes spill stores, 32 bytes spill loads
+compiler info : Compiling entry function '_Z1kPf' for 'sm_90a'
+compiler info : Function properties for _Z1kPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+compiler info : Function properties for _Z6helperv
+    64 bytes stack frame, 128 bytes spill stores, 64 bytes spill loads
+"""
+    inst_log = """\
+compiler info : Compiling entry function '_Z1kPf' for 'sm_90a'
+compiler info : Function properties for _Z1kPf
+    64 bytes stack frame, 156 bytes spill stores, 84 bytes spill loads
+"""
+    parsed_orig = parse_build_log_spills(orig_log, "_Z1kPf", arch="sm_90a", short_name="k")
+    assert parsed_orig == {
+        "function": "_Z1kPf",
+        "arch": "sm_90a",
+        "stack_frame_bytes": 0,
+        "spill_stores_bytes": 0,
+        "spill_loads_bytes": 0,
+        "total_bytes": 0,
+    }
+    # Short-name fallback matches ONLY the function's own base name (excluding namespaces,
+    # template args, and parameter types), and cross-arch logs never mismatch a target arch.
+    from weaveprof.checks._stack import _has_short_name
+
+    for bad_sym in (
+        "_Z14my_matrix_1k_vEv",
+        "_Z3foo1k",
+        "_ZN1k3fooEv",
+        "_Z3fooI1kEvv",
+        "_ZNK3ns13fooI1kEEv",
+        "k::foo(int)",
+        "foo<k>()",
+        "void foo(k)",
+    ):
+        assert not _has_short_name(bad_sym, "k"), bad_sym
+    for good_sym in (
+        "_Z1kPf",
+        "_ZN5flash1kILi128EEEvP6Params",
+        "ns::k<float>(float*)",
+    ):
+        assert _has_short_name(good_sym, "k"), good_sym
+    assert not _has_short_name("_ZN3ns16kernelILi2E3TagEEvv", "Tag")
+    assert _has_short_name("_ZN3ns16kernelILi2E3TagEEvv", "kernel")
+    assert _has_short_name("_ZN3ns15OuterILi2EE6kernelEv", "kernel")
+    assert _has_short_name("_ZN3ns16kernelILin2E3TagEEvv", "kernel")
+
+    unrelated_log = """\
+compiler info : Compiling entry function '_Z5other21kernelv' for 'sm_90a'
+compiler info : Function properties for _Z5other21kernelv
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+compiler info : Compiling entry function '_Z3foo1k' for 'sm_90a'
+compiler info : Function properties for _Z3foo1k
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+compiler info : Compiling entry function '_ZN1k3fooEv' for 'sm_90a'
+compiler info : Function properties for _ZN1k3fooEv
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+compiler info : Compiling entry function '_Z3fooI1kEvv' for 'sm_90a'
+compiler info : Function properties for _Z3fooI1kEvv
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+"""
+    assert (
+        parse_build_log_spills(unrelated_log, "_Z9missingPf", arch="sm_90a", short_name="k") is None
+    )
+
+    # Cross-arch conflict: log only has sm_80 when target arch is sm_90a -> None (no mismatch).
+    sm80_only_log = """\
+compiler info : Compiling entry function '_Z1kPf' for 'sm_80'
+compiler info : Function properties for _Z1kPf
+    32 bytes stack frame, 32 bytes spill stores, 32 bytes spill loads
+"""
+    assert parse_build_log_spills(sm80_only_log, "_Z1kPf", arch="sm_90a", short_name="k") is None
+    assert (
+        spill_summary(
+            evidence(tmp_path / "xarch", kernel=(ORIG_KERNEL, INST_KERNEL)),
+            orig_build_log=sm80_only_log,
+            inst_build_log=sm80_only_log,
+        )["build_log_available"]
+        is False
+    )
+    # Qualified `k::foo` (with or without arch header, with or without trailing colon/template)
+    # preserves its full qualified name so base name `foo` never collides with `short_name="k"`.
+    k_foo_arch_orig = """\
+compiler info : Compiling entry function 'k::foo' for 'sm_90a'
+compiler info : Function properties for k::foo
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+"""
+    k_foo_arch_inst = """\
+compiler info : Compiling entry function 'k::foo' for 'sm_90a'
+compiler info : Function properties for k::foo:
+    0 bytes stack frame, 12 bytes spill stores, 0 bytes spill loads
+"""
+    k_foo_no_arch = """\
+compiler info : Function properties for k::foo
+    0 bytes stack frame, 12 bytes spill stores, 0 bytes spill loads
+"""
+    assert parse_build_log_spills(k_foo_arch_inst, "_Z1kPf", arch="sm_90a", short_name="k") is None
+    assert parse_build_log_spills(k_foo_no_arch, "_Z1kPf", arch="sm_90a", short_name="k") is None
+    assert parse_build_log_spills(k_foo_no_arch, "_Z1kPf", arch=None, short_name="k") is None
+    s_kfoo = spill_summary(
+        evidence(tmp_path / "kfoo", kernel=(ORIG_KERNEL, INST_KERNEL)),
+        orig_build_log=k_foo_arch_orig,
+        inst_build_log=k_foo_arch_inst,
+    )
+    assert s_kfoo["build_log_available"] is False and s_kfoo["severity"] == "none"
+    # Qualified template function whose own base name IS `k` still matches under matching arch.
+    ns_k_log = """\
+compiler info : Compiling entry function 'ns::k<float>(float*)' for 'sm_90a'
+compiler info : Function properties for ns::k<float>(float*)
+    0 bytes stack frame, 8 bytes spill stores, 4 bytes spill loads
+"""
+    assert parse_build_log_spills(ns_k_log, "_Z9missingPf", arch="sm_90a", short_name="k") == {
+        "function": "ns::k<float>(float*)",
+        "arch": "sm_90a",
+        "stack_frame_bytes": 0,
+        "spill_stores_bytes": 8,
+        "spill_loads_bytes": 4,
+        "total_bytes": 12,
+    }
+
+    # Strict arch matching: when target arch is specified (sm_90a), arch-less build logs are
+    # rejected (never promoted to severity='high'); arch=None still accepts arch-less logs.
+    archless_orig = """\
+compiler info : Function properties for _Z1kPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+"""
+    archless_inst = """\
+compiler info : Function properties for _Z1kPf
+    16 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+"""
+    assert parse_build_log_spills(archless_inst, "_Z1kPf", arch="sm_90a", short_name="k") is None
+    s_archless = spill_summary(
+        evidence(tmp_path / "archless", kernel=(ORIG_KERNEL, INST_KERNEL)),
+        orig_build_log=archless_orig,
+        inst_build_log=archless_inst,
+    )
+    assert s_archless["build_log_available"] is False and s_archless["severity"] == "none"
+    assert parse_build_log_spills(archless_inst, "_Z1kPf", arch=None, short_name="k") == {
+        "function": "_Z1kPf",
+        "arch": None,
+        "stack_frame_bytes": 16,
+        "spill_stores_bytes": 8,
+        "spill_loads_bytes": 8,
+        "total_bytes": 16,
+    }
+
+    # 1. Original 0 B -> Instrumented 240 B with loop flag -> severity == 'high'.
+    original_code = [Op("FFMA", True)]
+    inst_code = [Op("CS2R", True, BEGIN_0), Op("STL", True, BEGIN_0), Op("STG", True, BEGIN_0)]
+    ev_loop = evidence(tmp_path / "loop", kernel=_kernels(original_code, inst_code))
+    s_high = spill_summary(ev_loop, orig_build_log=orig_log, inst_build_log=inst_log)
+    assert s_high["analysis_available"] is True
+    assert s_high["build_log_available"] is True
+    assert s_high["attribution"] == "heuristic"
+    assert s_high["original_spill_bytes"]["total_bytes"] == 0
+    assert s_high["instrumented_spill_bytes"]["spill_stores_bytes"] == 156
+    assert s_high["instrumented_spill_bytes"]["spill_loads_bytes"] == 84
+    assert s_high["delta_spill_bytes"]["total_bytes"] == 240
+    assert s_high["loop_flags"] == 1
+    assert s_high["severity"] == "high"
+    assert "multi-pass profiling" in s_high["recommendation"]
+
+    # 2. Original 0 B -> Instrumented 0 B with compiler-reordered stack op -> severity == 'low'.
+    ev_reord = evidence(
+        tmp_path / "reord",
+        kernel=_kernels([Op("STL", True), Op("LDL", True)], [Op("LDL", True), Op("STL", True)]),
+    )
+    s_reord = spill_summary(ev_reord, orig_build_log=orig_log, inst_build_log=orig_log)
+    assert s_reord["severity"] == "low"
+    assert s_reord["delta_spill_bytes"]["total_bytes"] == 0
+    assert "recommendation" not in s_reord
+
+    # 3. Original 0 B -> Instrumented 0 B with 0 flags -> severity == 'none'.
+    ev_clean = evidence(
+        tmp_path / "clean",
+        kernel=_kernels([Op("FFMA", True)], [Op("FFMA", True)]),
+    )
+    s_none = spill_summary(ev_clean, orig_build_log=orig_log, inst_build_log=orig_log)
+    assert s_none["severity"] == "none" and s_none["analysis_available"] is True
+
+    # 4. Out-of-loop spill only (0 B -> 240 B, loop_flags == 0, code analyzed) -> severity == 'low'.
+    ev_nonloop = evidence(
+        tmp_path / "nonloop",
+        kernel=_kernels(
+            [Op("FFMA", False)],
+            [Op("CS2R", False, BEGIN_0), Op("STL", False, BEGIN_0), Op("STG", False, BEGIN_0)],
+        ),
+    )
+    s_nonloop = spill_summary(ev_nonloop, orig_build_log=orig_log, inst_build_log=inst_log)
+    assert s_nonloop["loop_flags"] == 0 and s_nonloop["severity"] == "low"
+
+    # 5. High severity without disassembly (loop_flags == 0) must not claim "inside a hot loop".
+    ev_nocode = evidence(tmp_path / "nocode", kernel=(ORIG_KERNEL, INST_KERNEL))
+    s_nocode = spill_summary(ev_nocode, orig_build_log=orig_log, inst_build_log=inst_log)
+    assert s_nocode["severity"] == "high" and s_nocode["loop_flags"] == 0
+    assert "inside a hot loop" not in s_nocode["recommendation"]
+    assert "multi-pass profiling" in s_nocode["recommendation"]
+
+    # 6. No build log and no code -> analysis_available == False, severity == 'none'.
+    ev_empty = evidence(tmp_path / "empty", kernel=(ORIG_KERNEL, INST_KERNEL))
+    s_empty = spill_summary(ev_empty)
+    assert s_empty["analysis_available"] is False and s_empty["severity"] == "none"
+
+
+def test_overhead_exact_ns_boundaries_and_over_limit_formatting(tmp_path):
+    """Exact integer/half-integer ns medians pass all 991 exact ±5%/±10% boundaries,
+    strictly fail sub-rounding over-limits, and format tiny over-limits cleanly."""
+    from fractions import Fraction
+
+    from weaveprof.checks._overhead import _format_over_limit
+
+    base = evidence(tmp_path / "exact_ns")
+    runs = (*base.original, *base.instrumented)
+
+    def with_ns(r1, r5, r3, r4):
+        updated = [
+            {
+                g: dataclasses_replace(p, kernel_ns=np.asarray(ns, dtype=np.int64))
+                for g, p in r.items()
+            }
+            for r, ns in zip(runs, (r1, r5, r3, r4), strict=True)
+        ]
+        return dataclasses_replace(
+            base, original=tuple(updated[:2]), instrumented=tuple(updated[2:])
+        )
+
+    # 1. All 991 exact integer ns boundaries (1000..100000 ns in 100 ns steps): ±5% drift & ±10%
+    # overhead must ALL pass without float-division false rejection.
+    for k in range(10, 1001):
+        b = 100 * k
+        assert checks.overhead(with_ns([b] * 4, [105 * k] * 4, [b] * 4, [b] * 4)).passed
+        assert checks.overhead(with_ns([b] * 4, [95 * k] * 4, [b] * 4, [b] * 4)).passed
+        assert checks.overhead(with_ns([b] * 4, [b] * 4, [110 * k] * 4, [110 * k] * 4)).passed
+        assert checks.overhead(with_ns([b] * 4, [b] * 4, [90 * k] * 4, [90 * k] * 4)).passed
+
+    # 2. Exact half-integer ns medians at ±5% and ±10% boundaries must also pass.
+    assert checks.overhead(
+        with_ns([1010] * 4, [1060, 1061] * 2, [1010] * 4, [1010] * 4)
+    ).passed
+    assert checks.overhead(
+        with_ns([1010] * 4, [959, 960] * 2, [1010] * 4, [1010] * 4)
+    ).passed
+    assert checks.overhead(
+        with_ns([1005] * 4, [1005] * 4, [1105, 1106] * 2, [1105, 1106] * 2)
+    ).passed
+    assert checks.overhead(
+        with_ns([1005] * 4, [1005] * 4, [904, 905] * 2, [904, 905] * 2)
+    ).passed
+
+    # 3. Kernel-basis 100000 -> 105004 ns (+5.004%) and 100000 -> 110004 ns (+10.004%) FAIL.
+    res_d = checks.overhead(with_ns([100_000] * 4, [105_004] * 4, [100_000] * 4, [100_000] * 4))
+    assert not res_d.passed and "+5.004%" in res_d.problems[0].what
+    res_o = checks.overhead(with_ns([100_000] * 4, [100_000] * 4, [110_004] * 4, [110_004] * 4))
+    assert not res_o.passed and "10.004%" in res_o.problems[0].what
+
+    # 4. Tiny over-limits never emit "+>5%" or "->5%"; they use "> +5%" / "< -5%" / ">10%".
+    assert _format_over_limit(Fraction(50_000_001, 10_000_000), 5.0, signed=True) == "> +5%"
+    assert _format_over_limit(Fraction(-50_000_001, 10_000_000), 5.0, signed=True) == "< -5%"
+    assert _format_over_limit(Fraction(100_000_001, 10_000_000), 10.0, signed=False) == ">10%"
+
+    tiny_pos = checks.overhead(
+        with_ns([1_000_000_000] * 4, [1_050_000_001] * 4, [1_000_000_000] * 4, [1_000_000_000] * 4)
+    )
+    assert not tiny_pos.passed
+    assert "> +5%" in tiny_pos.problems[0].what and "+>5%" not in tiny_pos.problems[0].what
+    tiny_neg = checks.overhead(
+        with_ns([1_000_000_000] * 4, [949_999_999] * 4, [1_000_000_000] * 4, [1_000_000_000] * 4)
+    )
+    assert not tiny_neg.passed
+    assert "< -5%" in tiny_neg.problems[0].what and "->5%" not in tiny_neg.problems[0].what

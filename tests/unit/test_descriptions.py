@@ -50,7 +50,7 @@ def test_nvidia_platforms_and_generic_archs_have_high_rate_defaults_and_semantic
     assert {"h20", "b200", "b300"} <= set(builtins)
     expected_primary = {"h20": 200000, "b200": 100000, "b300": 100000}
     expected_shorts = {
-        "tensor_active_pct": "Compute",
+        "tensor_active_pct": "Tensor Active",
         "sm_active_pct": "Active SMs",
         "memory_bw_pct": "HBM BW",
         "link_tx_pct": "NVLink TX",
@@ -62,14 +62,17 @@ def test_nvidia_platforms_and_generic_archs_have_high_rate_defaults_and_semantic
         assert desc.metric_config is None
         by_name = {c.name: c for c in desc.curves}
         for curve_name, short in expected_shorts.items():
-            assert by_name[curve_name].short == short
+            expected_short = (
+                "Tensor Active ×4" if stem == "h20" and curve_name == "tensor_active_pct" else short
+            )
+            assert by_name[curve_name].short == expected_short
             assert by_name[curve_name].label
         if stem == "h20":
             assert by_name["tensor_active_pct"].label == (
-                "Compute — Tensor Active x4 (H20 die-normalized)"
+                "Tensor Active (normalized ×4 for H20)"
             )
         else:
-            assert by_name["tensor_active_pct"].label == "Compute — Tensor Active %"
+            assert by_name["tensor_active_pct"].label == "Tensor Active %"
 
     assert set(nvidia._GENERIC_ARCHS) >= {"8.0", "8.6", "8.7", "8.9", "9.0", "10.0", "10.1", "10.3"}
     for cap, template in nvidia._GENERIC_ARCHS.items():
@@ -79,7 +82,7 @@ def test_nvidia_platforms_and_generic_archs_have_high_rate_defaults_and_semantic
         assert template.metric_frequency_secondary_hz == 20000
         assert template.metric_config is None
         by_name = {c.name: c for c in template.curves}
-        assert by_name["tensor_active_pct"].label == "Compute — Tensor Active %"
+        assert by_name["tensor_active_pct"].label == "Tensor Active %"
         assert {c.name: c.short for c in template.curves} == expected_shorts
 
 
@@ -680,3 +683,211 @@ def test_builtin_match_overrides_compute_units_from_driver_and_respects_custom_f
     found_fake = platforms.detect()
     assert found_fake.platform is not None and found_fake.platform.compute_units == 148
     assert found_fake.why == "matched fake"
+
+
+# --- export.select() bimodal empty-path, CTA->SM lookup, and five-state warp roles --
+
+
+def test_export_select_excludes_two_cta_cluster_empty_path_follower_and_picks_leader():
+    """In a 2-CTA cluster where Follower CTAs still enter a conditional wrapper
+    (`WP_REC(begin); if (is_leader) mainloop(); WP_REC(end);`), bimodal empty-path detection
+    strips the ~150 ns Follower shells from effective coverage so `select()` always chooses
+    a Leader CTA with active W06/W07 work."""
+    from tests.unit.test_decode import A_, B_, PLAN, A, B, make
+    from weaveprof import decode, export
+    from weaveprof.export import Selection
+
+    wpc = 8
+    n_ctas = 8  # even CTAs = Leaders (SM 0,2,4,6), odd CTAs = Followers (SM 1,3,5,7)
+    segs = {}
+    for cta in range(n_ctas):
+        is_leader = cta % 2 == 0
+        sm = cta
+        base = cta * wpc
+        # Warps 0-5 run shared epilogue/setup (region A) ~50 us on BOTH Leader and Follower.
+        for w in range(6):
+            segs[base + w] = {
+                "t0": 1000,
+                "c0": 0,
+                "rate": 1.0,
+                "sm": sm,
+                "end": 200_000,
+                "records": [(10_000, A, 0), (60_000, A_, 0)],
+            }
+        # Warps 6-7 run region B: Leader runs 150 us mainloop; Follower runs 150 ns empty branch!
+        b_len = 150_000 if is_leader else 150
+        for w in (6, 7):
+            segs[base + w] = {
+                "t0": 1000,
+                "c0": 0,
+                "rate": 1.0,
+                "sm": sm,
+                "end": 200_000 if is_leader else 205_000,  # Followers slightly longer on purpose
+                "records": [(10_000, B, 0), (10_000 + b_len, B_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, n_segments=n_ctas * wpc), wpc, PLAN)
+    feats = {f.cta: f for f in export.cta_features(tl)}
+
+    # Followers have region B flagged as empty-path and W06/W07 excluded from active_warp_mask.
+    for cta in range(n_ctas):
+        f = feats[cta]
+        if cta % 2 == 0:
+            assert "/regions/1" in f.effective_regions
+            assert "/regions/1" not in f.empty_path_regions
+            assert f.active_warp_mask == 0xFF and f.active_warp_count == 8
+        else:
+            assert "/regions/1" not in f.effective_regions
+            assert "/regions/1" in f.empty_path_regions
+            assert f.active_warp_mask == 0x3F and f.active_warp_count == 6
+
+    shown = export.select([tl], Selection(None, None))
+    assert shown.ctas is not None and shown.sms is not None
+    chosen_cta = shown.ctas[0]
+    assert chosen_cta % 2 == 0  # MUST select a Leader CTA!
+    assert shown.sms == (feats[chosen_cta].sm,)
+
+
+def test_export_select_preserves_real_fast_vs_slow_paths_and_resolves_explicit_cta_sm():
+    """Substantive fast-path (15 us) vs slow-path (60 us) is NOT treated as bimodal empty-path,
+    and passing Selection(sms=None, ctas=(k,)) resolves the physical SM of CTA k."""
+    from tests.unit.test_decode import A_, PLAN, A, make
+    from weaveprof import decode, export
+    from weaveprof.export import Selection
+
+    segs = {}
+    for cta, (sm, dur_ns) in enumerate(
+        [(0, 15_000), (1, 16_000), (2, 60_000), (3, 62_000), (4, 65_000)]
+    ):
+        segs[cta] = {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": sm,
+            "end": dur_ns + 5_000,
+            "records": [(1_000, A, 0), (1_000 + dur_ns, A_, 0)],
+        }
+    tl = decode.timeline_of(make(segs, n_segments=5), 1, PLAN)
+    feats = {f.cta: f for f in export.cta_features(tl)}
+    # Fast-path CTAs (15-16 us vs 60-65 us = 25% ratio) MUST stay effective, NOT empty-path.
+    assert all(
+        "/regions/0" in f.effective_regions and not f.empty_path_regions for f in feats.values()
+    )
+
+    # Explicit CTA without SM resolves its exact physical SM from timeline.
+    assert export.select([tl], Selection(None, (0,))) == Selection((0,), (0,))
+    assert export.select([tl], Selection(None, (4,))) == Selection((4,), (4,))
+    assert export.select([tl], Selection(None, (0, 3))) == Selection((0, 3), (0, 3))
+
+
+def test_export_warp_roles_report_unobserved_missing_and_avoid_uniform_slash_chains():
+    """export.warp_roles_of and warp_roles_by_cta propagate five-state classification:
+    unprobed anchored warps -> 'unobserved', missing anchors -> 'missing', explicit 'idle' ->
+    'idle', and uniform multi-role kernels -> '' (no 'a/b/c' chain)."""
+    from tests.unit.test_decode import A_, B_, PLAN, PROBE, A, B, make
+    from weaveprof import decode, export
+
+    # 4-warp CTA: warp 0 runs A (producer), warp 1 explicit 'idle', warp 2 anchored unprobed,
+    # warp 3 never opened an anchor at all.
+    probe_spec = PROBE.model_copy(update={"warp_roles": {"1": "idle"}})
+    segs = {
+        0: {"records": [(110, A, 0), (150, A_, 0)], "end": 200, "sm": 0},
+        1: {"records": [], "end": 200, "sm": 0},
+        2: {"records": [], "end": 200, "sm": 0},
+        # segment 3 omitted -> warp 3 missing anchor
+    }
+    tl = decode.timeline_of(make(segs, n_segments=4), 4, PLAN)
+    expected = {0: "producer", 1: "idle", 2: "unobserved", 3: "missing"}
+    assert export.warp_roles_of(tl, probe_spec) == expected
+    assert export.warp_roles_by_cta(tl, probe_spec) == {0: expected}
+
+    # Uniform kernel where both warps run A (role='producer') and B (role='consumer') -> ""
+    uniform_segs = {
+        0: {"records": [(110, A, 0), (130, A_, 0), (140, B, 0), (160, B_, 0)], "end": 200},
+        1: {"records": [(110, A, 0), (130, A_, 0), (140, B, 0), (160, B_, 0)], "end": 200},
+    }
+    tl_u = decode.timeline_of(make(uniform_segs, n_segments=2), 2, PLAN)
+    assert export.warp_roles_of(tl_u, PROBE) == {0: "", 1: ""}
+    assert export.warp_roles_by_cta(tl_u, PROBE) == {0: {0: "", 1: ""}}
+
+
+def test_export_select_ignores_unimodal_short_phases_continuous_ramps_and_trims_outliers():
+    """Unimodal nanosecond phases and continuous causal ramps are NOT misclassified as bimodal
+    empty-path; extreme duration outliers are trimmed before choosing the representative CTA."""
+    from tests.unit.test_decode import A_, PLAN, A, make
+    from weaveprof import decode, export
+    from weaveprof.export import Selection
+
+    # 1. Unimodal nanosecond barrier phase (150..350 ns) stays effective on every CTA.
+    nano_segs = {
+        cta: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": cta,
+            "end": 1_000,
+            "records": [(100, A, 0), (100 + 150 + cta * 50, A_, 0)],
+        }
+        for cta in range(5)
+    }
+    tl_nano = decode.timeline_of(make(nano_segs, n_segments=5), 1, PLAN)
+    assert all(not f.empty_path_regions for f in export.cta_features(tl_nano))
+
+    # 2. Continuous causal ramp (10 us .. 100 us in 10 us steps) stays effective on every CTA.
+    ramp_segs = {
+        cta: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": cta,
+            "end": 120_000,
+            "records": [(1_000, A, 0), (1_000 + (cta + 1) * 10_000, A_, 0)],
+        }
+        for cta in range(10)
+    }
+    tl_ramp = decode.timeline_of(make(ramp_segs, n_segments=10), 1, PLAN)
+    assert all(not f.empty_path_regions for f in export.cta_features(tl_ramp))
+
+    # 3. Globally trimmed outlier CTA on the median-busy SM is NEVER re-admitted on that SM.
+    #    SM 0: 1 normal CTA (100 us, busy=100 us);
+    #    SM 1 (median busy): 1 normal CTA (100 us) + 1 outlier CTA (800 us, busy=800 us);
+    #    SM 2: 9 back-to-back normal CTAs (100 us each, busy=900 us).
+    out_segs = {
+        0: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": 0,
+            "end": 100_000,
+            "records": [(1_000, A, 0), (51_000, A_, 0)],
+        },
+        1: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": 1,
+            "end": 100_000,
+            "records": [(1_000, A, 0), (51_000, A_, 0)],
+        },
+        2: {
+            "t0": 1000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": 1,
+            "end": 800_000,  # CTA 2: outlier (>5x median 100 us) on median-busy SM 1
+            "records": [(1_000, A, 0), (51_000, A_, 0)],
+        },
+    }
+    for k in range(9):
+        out_segs[3 + k] = {
+            "t0": 1000 + k * 100_000,
+            "c0": 0,
+            "rate": 1.0,
+            "sm": 2,
+            "end": 100_000,
+            "records": [(1_000, A, 0), (51_000, A_, 0)],
+        }
+    tl_out = decode.timeline_of(make(out_segs, n_segments=12), 1, PLAN)
+    shown = export.select([tl_out], Selection(None, None))
+    assert shown == Selection((1,), (1,))
+    # Unknown explicit CTA without SM keeps sms=None rather than pairing with an unrelated SM.
+    assert export.select([tl_out], Selection(None, (99,))) == Selection(None, (99,))

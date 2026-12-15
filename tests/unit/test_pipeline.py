@@ -1866,8 +1866,9 @@ def test_hw_devices_first_label_1_primary_launch_loss_and_clock_skew(call, monke
     - missing target launch on initial run or after low-freq retry -> Check.ENVIRONMENT (no false
       PASS), figure shows label '1' and its launch-missing reason (not first-only skip), and
       initial missing launch does not trigger a pointless low-freq retry;
-    - clock skew (>1%) on label '1' -> distinct from zero-sample (no low-freq retry), still fails
-      Check.ENVIRONMENT because no GPU has usable curves, and figure shows the skew reason."""
+    - clock skew (>1%) on label '1' -> distinct from zero-sample (no low-freq retry), passes
+      with curves omitted and explicit notice (unified with WEAVEPROF_HW_DEVICES=all), and figure
+      shows label '1' with the skew reason."""
     source, inputs, out, _ = call
     orig_prog = (inputs / "run_once.py").read_text()
     two_gpu_prog = (
@@ -2032,8 +2033,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert_no_internal_keys(summary_rl)
     assert summary_rl["per_gpu"][1]["hardware"]["why"] == no_launch_why
 
-    # 4. Clock skew (>1%) on label "1" -> NO low-freq retry (distinct from zero-sample), still
-    #    fails Check.ENVIRONMENT because no GPU has usable curves, figure shows skew reason.
+    # 4. Clock skew (>1%) on label "1" -> NO low-freq retry (distinct from zero-sample), unified
+    #    with WEAVEPROF_HW_DEVICES=all (code 0 with omission notice), figure shows skew reason.
     seen_runs.clear()
     draw_calls.clear()
 
@@ -2044,8 +2045,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
 
     monkeypatch.setattr(pipeline.capture, "read", read_skew)
     res_sk = pipeline.profile(source, inputs, HardwareMode.DIRECT, out.parent / "lbl1-skew")
-    assert (res_sk.code, res_sk.who) == (ExitCode.STOP, "user")
-    assert Check.ENVIRONMENT in res_sk.failed
+    assert res_sk.code == ExitCode.PASS, res_sk.error
+    assert res_sk.failed == ()
     assert [n for n in seen_runs if n.startswith("run6-")] == ["run6-record"]
     assert draw_calls[-1][0] == ["1", "0"]
     assert draw_calls[-1][1]["hardware"] is None
@@ -2055,14 +2056,15 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert_no_internal_keys(summary_sk)
     assert summary_sk["per_gpu"][1]["hardware"]["alignment_error_pct"] > 1.0
     assert "not placed" in summary_sk["per_gpu"][1]["hardware"]["why"]
+    assert any("hardware curves omitted on GPU 1:" in n for n in summary_sk["notices"])
 
 
 def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, monkeypatch):
     """Under explicit WEAVEPROF_HW_DEVICES=first on a single GPU:
-    - direct clock skew (>1%) fails Check.ENVIRONMENT (code 2) with the skew reason and does NOT
-      trigger a low-frequency PMU retry or seal/write the trace;
+    - direct clock skew (>1%) does NOT trigger a low-frequency PMU retry and passes with curves
+      omitted + notice (unified with WEAVEPROF_HW_DEVICES=all);
     - initial zero-sample miss at 50 kHz retries once at 20 kHz, and if that retry hits clock skew
-      it still fails Check.ENVIRONMENT (code 2) with the skew reason;
+      it passes with curves omitted + notice (distinct from zero-sample collection failure);
     - normal aligned curves on the single GPU pass (code 0) with curves and trace written."""
     source, inputs, out, _ = call
     run_cfg = json.loads((inputs / "run.json").read_text())
@@ -2107,7 +2109,7 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
             assert "not_collected" not in hw
             assert not any(k.startswith("_") for k in hw)
 
-    # 1. Single-GPU direct clock skew -> code 2, Check.ENVIRONMENT, NO low-freq retry.
+    # 1. Single-GPU direct clock skew -> NO low-freq retry, unified PASS + omission notice.
     def read_single_skew(platform, out_dir, sudo_cleanup=False):
         cap = _make_hw_capture(procs_of(out_dir), 50000, in_window=True, sampled_indices={0})
         cap.kernels["end"][0] += 500
@@ -2116,22 +2118,19 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
     monkeypatch.setattr(pipeline.capture, "read", read_single_skew)
     out_skew = out.parent / "single-first-skew"
     res_skew = pipeline.profile(source, inputs, HardwareMode.DIRECT, out_skew)
-    assert (res_skew.code, res_skew.who) == (ExitCode.STOP, "user")
-    assert Check.ENVIRONMENT in res_skew.failed
+    assert res_skew.code == ExitCode.PASS, res_skew.error
+    assert res_skew.failed == ()
     assert [n for n in seen_runs if n.startswith("run6-")] == ["run6-record"]
     assert draw_calls[-1]["hardware"] is None
     assert "not placed" in draw_calls[-1]["hardware_why"]
-    assert not (out_skew / pipeline.TRACE).exists()
-    assert not (out_skew / pipeline.RECORDS).exists()
-    assert not (out_skew / "seal.json").exists()
     summary_skew = json.loads((out_skew / "summary.json").read_text())
     assert_no_internal_keys(summary_skew)
     assert summary_skew["per_gpu"][0]["hardware"]["available"] is False
     assert summary_skew["per_gpu"][0]["hardware"]["alignment_error_pct"] > 1.0
-    feedback_skew = json.loads((out_skew / "feedback.json").read_text())
-    assert any("not placed" in p["what"] for p in feedback_skew["problems"])
+    assert any("hardware curves omitted on GPU 0:" in n for n in summary_skew["notices"])
+    assert any("hardware curves omitted on GPU 0:" in n for n in res_skew.notices)
 
-    # 2. Single-GPU miss at 50 kHz -> retries once at 20 kHz, hits skew -> code 2.
+    # 2. Single-GPU miss at 50 kHz -> retries once at 20 kHz, hits skew -> unified PASS + notice.
     seen_runs.clear()
     draw_calls.clear()
 
@@ -2147,8 +2146,8 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
     monkeypatch.setattr(pipeline.capture, "read", read_single_retry_skew)
     out_rskew = out.parent / "single-first-retryskew"
     res_rskew = pipeline.profile(source, inputs, HardwareMode.DIRECT, out_rskew)
-    assert (res_rskew.code, res_rskew.who) == (ExitCode.STOP, "user")
-    assert Check.ENVIRONMENT in res_rskew.failed
+    assert res_rskew.code == ExitCode.PASS, res_rskew.error
+    assert res_rskew.failed == ()
     assert [n for n in seen_runs if n.startswith("run6-")] == [
         "run6-record",
         "run6-record-lowfreq",
@@ -2156,12 +2155,10 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
     assert draw_calls[-1]["hw_freq_hz"] == 20000
     assert draw_calls[-1]["hardware"] is None
     assert "not placed" in draw_calls[-1]["hardware_why"]
-    assert not (out_rskew / pipeline.TRACE).exists()
-    assert not (out_rskew / pipeline.RECORDS).exists()
-    assert not (out_rskew / "seal.json").exists()
     summary_rskew = json.loads((out_rskew / "summary.json").read_text())
     assert_no_internal_keys(summary_rskew)
     assert summary_rskew["per_gpu"][0]["hardware"]["alignment_error_pct"] > 1.0
+    assert any("hardware curves omitted on GPU 0:" in n for n in summary_rskew["notices"])
 
     # 3. Single-GPU normal aligned control -> code 0, curves & trace written.
     seen_runs.clear()
@@ -2775,14 +2772,14 @@ def test_h20_p0_1_boundary_guards_launches_unaligned_shortest_and_inverted_timel
     w_drop2, rows_drop2 = eval_hw([(1, 2), (3, 4)], tl_2_launches, launch=0)
     assert w_drop2 is None and rows_drop2["0"][1].get("_launch_missing") is True
     assert pipeline._retryable_hardware_missing(rows_drop2) == []
-    assert pipeline._hardware_env_failures(rows_drop2, first_only=False)
+    assert pipeline._hardware_env_failures(rows_drop2)
 
     # Same check for per_call = 4: only 4 windows (Call 4 dropped) is rejected; 8 windows passes.
     tl_4_launches = synth_tl([(0.0, 1000.0)], launches=4)
     w_drop4, rows_drop4 = eval_hw([(i, i + 1) for i in range(4)], tl_4_launches, launch=0)
     assert w_drop4 is None and rows_drop4["0"][1].get("_launch_missing") is True
     assert pipeline._retryable_hardware_missing(rows_drop4) == []
-    assert pipeline._hardware_env_failures(rows_drop4, first_only=False)
+    assert pipeline._hardware_env_failures(rows_drop4)
     w_ok4, rows_ok4 = eval_hw([(i, i + 1) for i in range(8)], tl_4_launches, launch=2)
     assert w_ok4 == (6, 7) and rows_ok4["0"][0] == "samples"
 
@@ -2805,9 +2802,7 @@ def test_h20_p0_1_boundary_guards_launches_unaligned_shortest_and_inverted_timel
             "1": (None, {"available": False, "why": "clock skew > 1%"}),
         }
         assert pipeline._choose_display_gpu(["0", "1"], hw_unaligned, tls_unaligned) == "1"
-        assert pipeline._hardware_env_failures(hw_unaligned, first_only=False) == [
-            gpu0_block["why"]
-        ]
+        assert pipeline._hardware_env_failures(hw_unaligned) == [gpu0_block["why"]]
 
     # Deliberately skipped GPUs (`_skipped_first`) remain excluded even when shorter.
     hw_first_skip = {
@@ -3413,8 +3408,8 @@ def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(
         loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         cap = _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
-        # Stretch kernel window by ~2.5% (>1% limit) so align_hardware omits curves.
-        cap.kernels["end"][0] += 52
+        # Stretch 2010 ns kernel window by 70 ns (~3.37%, >3% cap) so align_hardware omits curves.
+        cap.kernels["end"][0] += 70
         return cap
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner)
@@ -3425,12 +3420,13 @@ def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(
     assert res.code == ExitCode.PASS, res.error
     summary = json.loads((dest / "summary.json").read_text())
     assert summary["per_gpu"][0]["hardware"]["available"] is False
-    assert summary["per_gpu"][0]["hardware"]["alignment_error_pct"] > 1.0
+    assert summary["per_gpu"][0]["hardware"]["alignment_error_pct"] > 3.0
+
     def has_omission_notice(ns: list[str] | tuple[str, ...]) -> bool:
         return any(
             "hardware curves omitted on GPU 0:" in n
             and "%" in n
-            and "exceeds 1% alignment limit" in n
+            and "exceeds alignment tolerance" in n
             for n in ns
         )
 
@@ -3438,33 +3434,32 @@ def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(
     assert has_omission_notice(res.notices)
     assert has_omission_notice(json.loads(res.line())["notices"])
 
-    # Boundary precision check: 100000 ns vs 101001 ns -> alignment_error_pct == 1.001%.
-    # Notice must report "1.001%" and must NOT contain a contradictory "1.00%".
+    # Boundary precision check: notice reports "1.001%" (never contradictory "1.00%").
     notice_1001 = pipeline._alignment_omission_notice("0", 1.001)
     assert "1.001%" in notice_1001 and "1.00%" not in notice_1001
-    assert "exceeds 1% alignment limit" in notice_1001
+    assert "exceeds alignment tolerance" in notice_1001
     notice_tiny = pipeline._alignment_omission_notice("0", 1.0)
     assert ">1.000%" in notice_tiny and "1.00%" not in notice_tiny
 
-    # End-to-end 1.001% boundary via pipeline.profile (100000 ns kernel vs 101001 ns timeline).
+    # End-to-end 1.001% boundary: 1_000_000 ns kernel vs 1_010_010 ns timeline (10_010 ns > 5 us).
     real_read_tl = pipeline.decode.read_timeline
 
     def stretch_tl_1001(path, final, plan_arg):
         tl = real_read_tl(path, final, plan_arg)
         warps = tl.warps.copy()
         warps["start"] = 0.0
-        warps["end"] = 101_001.0
+        warps["end"] = 1_010_010.0
         return type(tl)(**{**tl.__dict__, "warps": warps})
 
-    def read_window_100k(platform, out_dir, sudo_cleanup=False):
+    def read_window_1m(platform, out_dir, sudo_cleanup=False):
         loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         cap = _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
-        cap.kernels["end"][0] = cap.kernels["start"][0] + 100_000
+        cap.kernels["end"][0] = cap.kernels["start"][0] + 1_000_000
         return cap
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", stretch_tl_1001)
-    monkeypatch.setattr(pipeline.capture, "read", read_window_100k)
+    monkeypatch.setattr(pipeline.capture, "read", read_window_1m)
     dest_1001 = out.parent / "align-omit-1001"
     res_1001 = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest_1001)
     assert res_1001.code == ExitCode.PASS, res_1001.error
@@ -3478,6 +3473,7 @@ def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(
         matches = [n for n in ns if "hardware curves omitted on GPU 0:" in n]
         assert len(matches) == 1
         assert "1.001%" in matches[0] and "1.00%" not in matches[0]
+        assert "exceeds alignment tolerance" in matches[0]
 
 
 def test_figure_zoom_metadata_written_to_shown_in_figure_and_omitted_when_absent(
@@ -3678,3 +3674,582 @@ def test_plan_inputs_offline_validation_diff_errors_and_strict_read_only(
     assert {
         str(p.relative_to(source)): p.read_bytes() for p in sorted(source.rglob("*")) if p.is_file()
     } == src_before
+
+
+# --- Card 011 Phase 1B end-to-end regressions --------------------------------
+
+
+def test_run6_output_verification_closes_loop_and_alerts_degenerate_outputs(call, monkeypatch):
+    """Run 6 saves call RECORD_CALL outputs (including low-freq retry), blocks if run 6 diverges
+    from original, reports recorded_call_verified & verified_tensors, and emits a non-blocking
+    notice on degenerate all-zero outputs."""
+    source, inputs, out, _ = call
+    real_runner_run = pipeline.runner.run
+    seen_save_outputs: dict[str, tuple[int, ...]] = {}
+
+    def spy_runner(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+        seen_save_outputs[out_dir.name] = plan.save_outputs
+        return real_runner_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+
+    monkeypatch.setattr(pipeline.runner, "run", spy_runner)
+
+    # 1. Normal pass verifies run 6 call 4 without touching run 4 timing.
+    out_ok = out.parent / "run6-ok"
+    res_ok = pipeline.profile(source, inputs, HardwareMode.OFF, out_ok)
+    assert res_ok.code == ExitCode.PASS, res_ok.error
+    assert seen_save_outputs["run6-record"] == (pipeline.RECORD_CALL,)
+    assert seen_save_outputs["run4-inst"] == ()
+    sum_ok = json.loads((out_ok / "summary.json").read_text())
+    out_chk = sum_ok["checks"]["output"]
+    assert out_chk["recorded_call_verified"] is True
+    assert out_chk["verified_tensors"] == [
+        {"name": "x", "dtype": "<f4", "shape": [4], "elements": 4, "comparisons": 7}
+    ]
+    assert out_chk["degenerate_outputs"] == []
+
+    # 2. Corrupt ONLY run 6's recorded call output while runs 1, 3, 5 match -> MUST block!
+    orig_prog = (inputs / "run_once.py").read_text()
+    corrupt_run6 = orig_prog.replace(
+        'struct.pack("<4f", 3, 3, 3, 3)',
+        (
+            'struct.pack("<4f", 9, 3, 3, 3) if plan.get("record_call") '
+            'else struct.pack("<4f", 3, 3, 3, 3)'
+        ),
+    )
+    (inputs / "run_once.py").write_text(corrupt_run6)
+    out_bad = out.parent / "run6-bad"
+    res_bad = pipeline.profile(source, inputs, HardwareMode.OFF, out_bad)
+    assert (res_bad.code, res_bad.who) == (ExitCode.STOP, "user")
+    assert Check.OUTPUT in res_bad.failed
+    sum_bad = json.loads((out_bad / "summary.json").read_text())
+    assert sum_bad["checks"]["output"]["recorded_call_verified"] is False
+    fb_bad = json.loads((out_bad / "feedback.json").read_text())
+    assert any(p["measured"].get("run") == 6 for p in fb_bad["problems"])
+
+    # 3. Low-frequency retry run6-record-lowfreq also saves RECORD_CALL and verifies output.
+    (inputs / "run_once.py").write_text(orig_prog)
+    seen_save_outputs.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            pipeline.capture,
+            "available",
+            lambda platform, mode: (mode == HardwareMode.DIRECT, "hw ready"),
+        )
+        mp.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+
+        def spy_runner_hw(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+            seen_save_outputs[out_dir.name] = plan.save_outputs
+            outcome = real_runner_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+            if out_dir.name.startswith("run6-"):
+                raw = out_dir / pipeline.capture.RAW_DIR
+                raw.mkdir(parents=True, exist_ok=True)
+                (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+            return outcome
+
+        def read_retry_ok(platform, out_dir, sudo_cleanup=False):
+            loaded = [
+                json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")
+            ]
+            procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
+            low = out_dir.name == "run6-record-lowfreq"
+            return _make_hw_capture(procs, 20000 if low else 50000, in_window=low)
+
+        mp.setattr(pipeline.runner, "run", spy_runner_hw)
+        mp.setattr(pipeline.capture, "read", read_retry_ok)
+        out_lf = out.parent / "run6-lowfreq-ok"
+        res_lf = pipeline.profile(source, inputs, HardwareMode.DIRECT, out_lf)
+        assert res_lf.code == ExitCode.PASS, res_lf.error
+        assert seen_save_outputs["run6-record-lowfreq"] == (pipeline.RECORD_CALL,)
+        sum_lf = json.loads((out_lf / "summary.json").read_text())
+        assert sum_lf["checks"]["output"]["recorded_call_verified"] is True
+
+    # 4. Degenerate all-zero output still passes bitwise but alerts in summary & notices.
+    zero_prog = orig_prog.replace(
+        'struct.pack("<4f", 3, 3, 3, 3)',
+        'struct.pack("<4f", 0, 0, 0, 0)',
+    )
+    (inputs / "run_once.py").write_text(zero_prog)
+    out_zero = out.parent / "run6-zero"
+    res_zero = pipeline.profile(source, inputs, HardwareMode.OFF, out_zero)
+    assert res_zero.code == ExitCode.PASS, res_zero.error
+    sum_zero = json.loads((out_zero / "summary.json").read_text())
+    assert sum_zero["checks"]["output"]["recorded_call_verified"] is True
+    assert sum_zero["checks"]["output"]["degenerate_outputs"][0]["reason"] == "all_zero"
+    assert any("all_zero" in n for n in sum_zero["notices"])
+    assert any("all_zero" in n for n in res_zero.notices)
+
+
+def test_pipeline_passthroughs_structured_shown_in_figure_diagnostic_quality_and_spill(
+    call, monkeypatch
+):
+    """Pipeline passes through structured panel_c/panel_d in shown_in_figure, diagnostic_quality
+    from decode.summarize, build-log correlated spill summary with severity='high', and
+    near-threshold overhead warnings."""
+    source, inputs, out, _ = call
+    real_write = pipeline.figure.write
+    real_summarize = pipeline.decode.summarize
+
+    # 1. Structured panel_c / panel_d metadata from figure.write + diagnostic_quality from decode.
+    panel_c = {"sm": 3, "scope": "all_ctas_on_sm", "cta_count": 4, "representative_cta": 0}
+    panel_d = {
+        "sm": 3,
+        "cta": 1,
+        "window_us": [10.0, 20.0],
+        "selection": "steady_state",
+        "iteration_count": 16,
+    }
+    monkeypatch.setattr(
+        pipeline.figure,
+        "write",
+        lambda *a, **k: (real_write(*a, **k), {"panel_c": panel_c, "panel_d": panel_d})[1],
+    )
+    diag_q = {
+        "grade": "B",
+        "events_per_warp": 8.01,
+        "unobserved_warps": [],
+        "warnings": [],
+    }
+    monkeypatch.setattr(
+        pipeline.decode,
+        "summarize",
+        lambda *a, **k: {**real_summarize(*a, **k), "diagnostic_quality": diag_q},
+    )
+
+    # 2. Build command prints compiler spill stats (0 B in orig, 156 B stores + 84 B loads in final)
+    #    and compiled_kernel returns in-loop added stack instruction -> spill severity='high'.
+    build_script = (
+        "import pathlib, sys; "
+        "src = pathlib.Path('k.cu').read_text(); "
+        "inst = 'WP_SEGMENT_LOG2' in src; "
+        "print(\"compiler info : Compiling entry function '_Z1kPf' for 'sm_90a'\"); "
+        "print('compiler info : Function properties for _Z1kPf'); "
+        "print('    64 bytes stack frame, 156 bytes spill stores, 84 bytes spill loads' "
+        "if inst else '    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads')"
+    )
+    import shlex
+
+    run_cfg = json.loads((inputs / "run.json").read_text())
+    run_cfg["build"] = [f"{shlex.quote(sys.executable)} -c {shlex.quote(build_script)}"]
+    run_cfg["env"] = {"INST_US": "109.96"}  # 9.96% near-limit cliff
+    (inputs / "run.json").write_text(json.dumps(run_cfg))
+
+    def given_with_loop_spill(original, instrumented, plan, platform, **kwargs):
+        ids = [s.id | (0 if s.before else records.TAG_END) for s in plan.sites]
+        orig_ops = (Op("FFMA", True),)
+        inst_ops = (Op("CS2R", True, ids[0]), Op("STL", True, ids[0]), Op("STG", True, ids[0]))
+        orig = Instance(Path("k.o"), "_Z1kPf", "sm_90a", 32, 0, {"HGMMA": 4}, frozenset(), orig_ops)
+        inst = Instance(
+            Path("k.o"), "_Z1kPf", "sm_90a", 32, 0, {"HGMMA": 4}, frozenset(ids), inst_ops
+        )
+        return orig, inst
+
+    monkeypatch.setattr(checks, "compiled_kernel", given_with_loop_spill)
+
+    dest = out.parent / "passthrough-all"
+    res = pipeline.profile(source, inputs, HardwareMode.OFF, dest)
+    assert res.code == ExitCode.PASS, res.error
+    summary = json.loads((dest / "summary.json").read_text())
+
+    shown = summary["shown_in_figure"]
+    assert shown["gpu"] == 0 and "sm" in shown and "cta" in shown
+    assert shown["panel_c"] == panel_c
+    assert shown["panel_d"] == panel_d
+    assert shown["zoom_cta"] == 1 and shown["zoom_reason"] == "steady_state"
+
+    assert summary["diagnostic_quality"] == diag_q
+    assert summary["per_gpu"][0]["diagnostic_quality"] == diag_q
+
+    spill = summary["spill"]
+    assert spill["analysis_available"] is True and spill["build_log_available"] is True
+    assert spill["original_spill_bytes"]["total_bytes"] == 0
+    assert spill["instrumented_spill_bytes"]["spill_stores_bytes"] == 156
+    assert spill["instrumented_spill_bytes"]["spill_loads_bytes"] == 84
+    assert spill["delta_spill_bytes"]["total_bytes"] == 240
+    assert spill["attribution"] == "heuristic" and spill["severity"] == "high"
+    assert any("multi-pass profiling" in n for n in summary["notices"])
+
+    assert summary["checks"]["overhead"]["overhead_pct"] == 9.96
+    assert summary["checks"]["overhead"]["inst_drift_pct"] == 0.0
+    assert "near_limit_warning" in summary["checks"]["overhead"]
+    assert any("+9.96%" in n for n in summary["notices"])
+
+
+def test_hardware_env_failures_unified_across_first_only_and_low_confidence(call, monkeypatch):
+    """_hardware_env_failures treats real collection failures & all-skipped rows as
+    Check.ENVIRONMENT, while low-confidence alignment and alignment-only omissions stay
+    non-fatal with explicit notices."""
+    # 1. Direct contract checks.
+    assert pipeline._hardware_env_failures(
+        {"0": (None, {"available": False, "why": "zero samples", "not_collected": True})}
+    ) == ["zero samples"]
+    assert pipeline._hardware_env_failures(
+        {"0": (None, {"available": False, "why": "missing launch", "_launch_missing": True})}
+    ) == ["missing launch"]
+    assert pipeline._hardware_env_failures(
+        {"0": (None, {"available": False, "why": "no hardware samples for this GPU"})}
+    ) == ["no hardware samples for this GPU"]
+    # All GPUs marked skipped_first with zero targets is never silently ignored.
+    assert pipeline._hardware_env_failures(
+        {
+            "0": (None, {"available": False, "why": "skipped", "skipped_first": True}),
+            "1": (None, {"available": False, "why": "skipped", "skipped_first": True}),
+        }
+    )
+    # Low-confidence aligned curves and alignment-only omissions do not fail Check.ENVIRONMENT.
+    assert (
+        pipeline._hardware_env_failures(
+            {
+                "0": (
+                    "aligned-arr",
+                    {
+                        "available": True,
+                        "alignment_confidence": "low",
+                        "alignment_error_pct": 1.4,
+                    },
+                ),
+                "1": (None, {"available": False, "why": "skipped", "skipped_first": True}),
+            }
+        )
+        == []
+    )
+    assert (
+        pipeline._hardware_env_failures(
+            {
+                "0": (
+                    None,
+                    {"available": False, "alignment_error_pct": 3.4, "why": "mismatch"},
+                )
+            }
+        )
+        == []
+    )
+
+    # 2. End-to-end low-confidence alignment under default WEAVEPROF_HW_DEVICES=first -> PASS.
+    source, inputs, out, _ = call
+    monkeypatch.setattr(
+        pipeline.capture,
+        "available",
+        lambda platform, mode: (mode == HardwareMode.DIRECT, "hw ready"),
+    )
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    real_runner_run = pipeline.runner.run
+    real_align = pipeline.decode.align_hardware
+
+    def fake_runner(copy_dir, spec, run_plan, command_prefix, extra_env, out_dir):
+        outcome = real_runner_run(copy_dir, spec, run_plan, command_prefix, extra_env, out_dir)
+        if out_dir.name.startswith("run6-"):
+            raw = out_dir / pipeline.capture.RAW_DIR
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+        return outcome
+
+    def read_ok(platform, out_dir, sudo_cleanup=False):
+        loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
+        procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
+        return _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
+
+    def low_conf_align(timeline, window_ns, samples, hw_source):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+        block["alignment_confidence"] = "low"
+        block["alignment_error_pct"] = 1.4
+        return aligned, block
+
+    monkeypatch.setattr(pipeline.runner, "run", fake_runner)
+    monkeypatch.setattr(pipeline.capture, "read", read_ok)
+    monkeypatch.setattr(pipeline.decode, "align_hardware", low_conf_align)
+
+    dest = out.parent / "low-conf"
+    res = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest)
+    assert res.code == ExitCode.PASS, res.error
+    summary = json.loads((dest / "summary.json").read_text())
+    assert summary["per_gpu"][0]["hardware"]["alignment_confidence"] == "low"
+    assert any("alignment confidence is low on GPU 0 (1.400%" in n for n in summary["notices"])
+    assert any("alignment confidence is low on GPU 0 (1.400%" in n for n in res.notices)
+
+
+def test_hardware_empty_and_all_nan_trigger_retry_and_env_failure(call, monkeypatch):
+    """Empty (0-sample) and all-NaN hardware captures—even when carrying alignment_error_pct—
+    must trigger low-frequency retry and Check.ENVIRONMENT failure, never alignment-only pass."""
+    # 1. Direct contract: not_collected, samples_in_window == 0, and all-None curves all retry
+    # and fail Check.ENVIRONMENT even when alignment_error_pct is present.
+    row_not_collected = {
+        "0": (
+            None,
+            {
+                "available": False,
+                "not_collected": True,
+                "alignment_error_pct": 0.2,
+                "why": "not collected: 0 samples",
+            },
+        )
+    }
+    assert pipeline._retryable_hardware_missing(row_not_collected) == ["not collected: 0 samples"]
+    assert pipeline._hardware_env_failures(row_not_collected) == ["not collected: 0 samples"]
+
+    row_zero_samples = {
+        "0": (
+            None,
+            {
+                "available": False,
+                "samples_in_window": 0,
+                "alignment_error_pct": 0.2,
+                "why": "no sample in window",
+            },
+        )
+    }
+    assert pipeline._retryable_hardware_missing(row_zero_samples) == ["no sample in window"]
+    assert pipeline._hardware_env_failures(row_zero_samples) == ["no sample in window"]
+
+    row_all_nan = {
+        "0": (
+            "aligned-arr",
+            {
+                "available": True,
+                "alignment_error_pct": 0.0,
+                "curves": {"sm_active": None, "dram_read": None},
+            },
+        )
+    }
+    assert pipeline._retryable_hardware_missing(row_all_nan)
+    assert pipeline._hardware_env_failures(row_all_nan)
+
+    # 2. End-to-end under HardwareMode.DIRECT: all-NaN aligned curves trigger run6-record-lowfreq
+    # retry and block with Check.ENVIRONMENT (never emitting an alignment-omission notice).
+    source, inputs, out, _ = call
+    monkeypatch.setattr(
+        pipeline.capture,
+        "available",
+        lambda platform, mode: (mode == HardwareMode.DIRECT, "hw ready"),
+    )
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    real_runner_run = pipeline.runner.run
+    real_align = pipeline.decode.align_hardware
+    run_names: list[str] = []
+
+    def fake_runner(copy_dir, spec, run_plan, command_prefix, extra_env, out_dir):
+        run_names.append(out_dir.name)
+        outcome = real_runner_run(copy_dir, spec, run_plan, command_prefix, extra_env, out_dir)
+        if out_dir.name.startswith("run6-"):
+            raw = out_dir / pipeline.capture.RAW_DIR
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+        return outcome
+
+    def read_all_nan(platform, out_dir, sudo_cleanup=False):
+        loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
+        procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
+        freq = 10000 if "lowfreq" in out_dir.name else 50000
+        return _make_hw_capture(procs, freq, in_window=True, sampled_indices={0})
+
+    def all_nan_align(timeline, window_ns, samples, hw_source):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+        block["curves"] = {k: None for k in (block.get("curves") or {"sm_active": None})}
+        block["alignment_error_pct"] = 0.0
+        return aligned, block
+
+    monkeypatch.setattr(pipeline.runner, "run", fake_runner)
+    monkeypatch.setattr(pipeline.capture, "read", read_all_nan)
+    monkeypatch.setattr(pipeline.decode, "align_hardware", all_nan_align)
+
+    dest = out.parent / "all-nan-hw"
+    res = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest)
+    assert "run6-record-lowfreq" in run_names
+    assert (res.code, res.who) == (ExitCode.STOP, "user")
+    assert Check.ENVIRONMENT in res.failed
+    summary = json.loads((dest / "summary.json").read_text())
+    assert summary["per_gpu"][0]["hardware"]["available"] is False
+    assert "NaN" in summary["per_gpu"][0]["hardware"]["why"]
+    assert not any("exceeds alignment tolerance" in n for n in summary["notices"])
+
+
+def test_draw_forwards_actual_gpu_index_for_nonzero_and_noncontiguous_gpus(call, monkeypatch):
+    """_draw() passes the actual chosen GPU id as `gpu_index` to real `figure.write()` so
+    overview.png matches `summary['shown_in_figure']['gpu']` for non-zero and non-contiguous
+    GPU ids (e.g. two GPUs '1' and '5' selecting '5')."""
+    import numpy as np
+
+    source, inputs, out, _ = call
+    orig_prog = (inputs / "run_once.py").read_text()
+    two_gpu_prog = (
+        orig_prog
+        + """
+out2 = os.path.join(plan["out_dir"], f"process-{os.getpid() + 100000}")
+os.makedirs(out2)
+result2 = dict(result, pid=os.getpid() + 100000, device={"ordinal": 5, "uuid": "u5"}, outputs={})
+for c_num, outs in result["outputs"].items():
+    result2["outputs"][c_num] = {}
+    for k_name, meta in outs.items():
+        open(os.path.join(out2, meta["file"]), "wb").write(
+            open(os.path.join(out, meta["file"]), "rb").read()
+        )
+        result2["outputs"][c_num][k_name] = dict(meta)
+if plan.get("record_call"):
+    open(os.path.join(out2, "records.bin"), "wb").write(
+        open(os.path.join(out, "records.bin"), "rb").read()
+    )
+json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
+"""
+    )
+    (inputs / "run_once.py").write_text(two_gpu_prog)
+
+    real_call_run = pipeline._Call._run
+    real_read_timeline = pipeline.decode.read_timeline
+    real_fig_write = pipeline.figure.write
+    fig_calls: list[dict] = []
+
+    def rekey_run(self, *args, **kwargs):
+        procs, data = real_call_run(self, *args, **kwargs)
+        rekeyed = {"1": procs["0"], "5": procs["1"]}
+        return rekeyed, data
+
+    def stretch_gpu1(path, final, plan_arg):
+        tl = real_read_timeline(path, final, plan_arg)
+        ordinal = json.loads((path.parent / "result.json").read_text())["device"]["ordinal"]
+        if ordinal != 5:
+            # Make GPU '1' slower (4000 ns) so GPU '5' (2010 ns) is chosen as primary_gpu.
+            warps = tl.warps.copy()
+            warps["end"] = np.where(warps["end"] > 0, warps["end"] + 1990.0, warps["end"])
+            tl = type(tl)(**{**tl.__dict__, "warps": warps})
+        return tl
+
+    def spy_fig_write(*args, **kwargs):
+        fig_calls.append({"gpu_index": kwargs.get("gpu_index"), "n_gpus": kwargs.get("n_gpus")})
+        return real_fig_write(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline._Call, "_run", rekey_run)
+    monkeypatch.setattr(pipeline.decode, "read_timeline", stretch_gpu1)
+    monkeypatch.setattr(pipeline.figure, "write", spy_fig_write)
+
+    dest = out.parent / "noncontiguous-gpu-5"
+    res = pipeline.profile(source, inputs, HardwareMode.OFF, dest)
+    assert res.code == ExitCode.PASS, res.error
+    assert (dest / "overview.png").is_file()
+    assert fig_calls == [{"gpu_index": 5, "n_gpus": 2}]
+    summary = json.loads((dest / "summary.json").read_text())
+    assert summary["shown_in_figure"]["gpu"] == 5
+
+
+def test_pipeline_forwards_diagnostic_grade_without_duplicate_summarize(call, monkeypatch):
+    """Pipeline precomputes decode.summarize() once per GPU, forwards primary_gpu's
+    diagnostic_quality['grade'] to figure.write(diagnostic_grade=...), and reuses the result."""
+    source, inputs, out, _ = call
+    real_summarize = pipeline.decode.summarize
+    real_fig_write = pipeline.figure.write
+    summarize_calls = 0
+    seen_grades: list[str | None] = []
+
+    def spy_summarize(*args, **kwargs):
+        nonlocal summarize_calls
+        summarize_calls += 1
+        base = real_summarize(*args, **kwargs)
+        return {**base, "diagnostic_quality": {"grade": "F", "coverage_pct": 12.0}}
+
+    def spy_fig_write(*args, **kwargs):
+        seen_grades.append(kwargs.get("diagnostic_grade"))
+        return real_fig_write(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline.decode, "summarize", spy_summarize)
+    monkeypatch.setattr(pipeline.figure, "write", spy_fig_write)
+
+    dest = out.parent / "diag-grade-forward"
+    res = pipeline.profile(source, inputs, HardwareMode.OFF, dest)
+    assert res.code == ExitCode.PASS, res.error
+    assert (dest / "overview.png").is_file()
+    assert summarize_calls == 1
+    assert seen_grades == ["F"]
+    summary = json.loads((dest / "summary.json").read_text())
+    assert summary["per_gpu"][0]["diagnostic_quality"]["grade"] == "F"
+
+
+def test_draw_forwards_hardware_alignment_note_on_low_confidence(call, monkeypatch, tmp_path):
+    """_draw() forwards `hardware_alignment_note` only when chosen GPU has aligned hardware
+    with `alignment_confidence == 'low'` (`low alignment (±1.1%)` for finite error,
+    `low alignment` otherwise), and passes `None` for `'high'` or missing hardware."""
+    from weaveprof import platforms
+    from weaveprof.export import Selection
+    from weaveprof.formats import probe as probe_format
+
+    source, inputs, out, _ = call
+    monkeypatch.setattr(
+        pipeline.capture,
+        "available",
+        lambda platform, mode: (mode == HardwareMode.DIRECT, "hw ready"),
+    )
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    real_runner_run = pipeline.runner.run
+    real_align = pipeline.decode.align_hardware
+    real_fig_write = pipeline.figure.write
+    seen_notes: list[str | None] = []
+
+    def fake_runner(copy_dir, spec, run_plan, command_prefix, extra_env, out_dir):
+        outcome = real_runner_run(copy_dir, spec, run_plan, command_prefix, extra_env, out_dir)
+        if out_dir.name.startswith("run6-"):
+            raw = out_dir / pipeline.capture.RAW_DIR
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+        return outcome
+
+    def read_ok(platform, out_dir, sudo_cleanup=False):
+        loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
+        procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
+        return _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
+
+    def low_conf_align(timeline, window_ns, samples, hw_source):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+        block["alignment_confidence"] = "low"
+        block["alignment_error_pct"] = 1.101
+        return aligned, block
+
+    def spy_fig_write(*args, **kwargs):
+        seen_notes.append(kwargs.get("hardware_alignment_note"))
+        return real_fig_write(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline.runner, "run", fake_runner)
+    monkeypatch.setattr(pipeline.capture, "read", read_ok)
+    monkeypatch.setattr(pipeline.decode, "align_hardware", low_conf_align)
+    monkeypatch.setattr(pipeline.figure, "write", spy_fig_write)
+
+    # 1. End-to-end low confidence with finite 1.101% error -> "low alignment (±1.1%)".
+    dest = out.parent / "low-align-note"
+    res = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest)
+    assert res.code == ExitCode.PASS, res.error
+    assert (dest / "overview.png").is_file()
+    assert seen_notes == ["low alignment (±1.1%)"]
+
+    # 2. Direct _draw() branch checks: non-finite/missing error, high confidence, aligned=None.
+    direct_notes: list[str | None] = []
+    monkeypatch.setattr(
+        pipeline.figure,
+        "write",
+        lambda *a, **k: (direct_notes.append(k.get("hardware_alignment_note")), {})[1],
+    )
+    art = tmp_path / "draw-branches"
+    art.mkdir()
+    runner_call = pipeline._Call(source, inputs, HardwareMode.DIRECT, art, tmp_path / "work")
+    probe = probe_format.load(inputs, source)
+    h20 = platforms.load("h20")
+    for row in (
+        ("aligned-arr", {"available": True, "alignment_confidence": "low"}),
+        (
+            "aligned-arr",
+            {"available": True, "alignment_confidence": "low", "alignment_error_pct": float("nan")},
+        ),
+        (
+            "aligned-arr",
+            {"available": True, "alignment_confidence": "high", "alignment_error_pct": 0.2},
+        ),
+        (None, {"available": False, "alignment_confidence": "low", "alignment_error_pct": 1.101}),
+    ):
+        assert (
+            runner_call._draw(
+                ["fake-tl"],
+                probe,
+                None,
+                Selection(None, None),
+                h20,
+                {"0": row},
+                chosen_gpu="0",
+            )
+            is None
+        )
+    assert direct_notes == ["low alignment", "low alignment", None, None]
