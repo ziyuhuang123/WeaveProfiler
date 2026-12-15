@@ -1496,7 +1496,7 @@ def test_overhead_per_run_medians_preserve_exact_half_nanosecond_even_sample_val
         {g: dataclasses_replace(p, kernel_ns=np.array(ns)) for g, p in run.items()}
         for run, ns in zip(
             runs,
-            ([50_125, 50_126] * 8, [53_250] * 16, [50_500, 50_501] * 8, [51_250] * 16),
+            ([100_125, 100_126] * 8, [106_250] * 16, [100_500, 100_501] * 8, [101_250] * 16),
             strict=True,
         )
     ]
@@ -1505,8 +1505,8 @@ def test_overhead_per_run_medians_preserve_exact_half_nanosecond_even_sample_val
     )
     res = checks.overhead(traced)
     assert not res.passed
-    assert res.summary["by_gpu"]["0"]["orig_medians_us"] == [50.1255, 53.25]
-    assert res.summary["by_gpu"]["0"]["inst_medians_us"] == [50.5005, 51.25]
+    assert res.summary["by_gpu"]["0"]["orig_medians_us"] == [100.1255, 106.25]
+    assert res.summary["by_gpu"]["0"]["inst_medians_us"] == [100.5005, 101.25]
     assert res.summary["call_by_gpu"]["0"]["orig_medians_us"] == [100.1255, 106.25]
     assert res.summary["call_by_gpu"]["0"]["inst_medians_us"] == [101.5005, 102.75]
 
