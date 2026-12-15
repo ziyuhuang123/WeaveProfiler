@@ -39,6 +39,7 @@ def test_exactly_the_tools_whose_functions_exist_are_offered():
     assert sorted(tool.name for tool in tools.tools) == [
         "doctor",
         "export_trace",
+        "plan",
         "profile",
         "verify",
     ]
@@ -49,6 +50,9 @@ def test_the_parameters_are_the_ones_the_interface_defines():
     profile = tools["profile"].input_schema
     assert sorted(profile["properties"]) == ["hardware", "input_dir", "out_dir", "source_dir"]
     assert sorted(profile["required"]) == ["hardware", "input_dir", "source_dir"]
+    plan_tool = tools["plan"].input_schema
+    assert sorted(plan_tool["properties"]) == ["include_diff", "input_dir", "source_dir"]
+    assert sorted(plan_tool["required"]) == ["input_dir", "source_dir"]
     assert tools["doctor"].input_schema.get("properties", {}) == {}
     verify = tools["verify"].input_schema
     assert sorted(verify["properties"]) == ["out_dir", "source_dir"]
@@ -405,3 +409,63 @@ def test_a_second_profile_at_the_same_time_is_refused_at_once(monkeypatch, tmp_p
     assert codes == [0, 2]
     refused = next(a for a in answers if json.loads(text_of(a))["code"] == 2)
     assert json.loads(text_of(refused))["who"] == "user"
+
+
+def test_plan_tool_matches_cli_offline_without_lock_and_returns_structured_feedback(
+    tmp_path, capsys, monkeypatch
+):
+    """MCP `plan` validates offline without GPUs or locks, supports include_diff, and returns
+    structured Feedback JSON identical to `weaveprof plan` on agent/user rejections."""
+    example = Path(__file__).parents[2] / "examples" / "quickstart-gemm"
+    src, inp = example / "src", example / "input"
+
+    # Works even while the profile lock is held and must never touch GPU detection.
+    monkeypatch.setattr(
+        pipeline,
+        "detect_platform",
+        lambda: (_ for _ in ()).throw(AssertionError("plan must not probe GPUs")),
+    )
+    with pipeline.OneCall():
+        mcp_ok = asked(
+            lambda c: c.call_tool(
+                "plan", {"source_dir": str(src), "input_dir": str(inp), "include_diff": True}
+            )
+        )
+    assert mcp_ok.is_error is False
+    assert cli.main(["plan", str(src), str(inp), "--diff"]) == ExitCode.PASS
+    cli_ok = capsys.readouterr().out.strip().splitlines()[-1]
+    assert text_of(mcp_ok) == cli_ok
+    assert mcp_ok.structured_content == json.loads(cli_ok)
+    assert mcp_ok.structured_content["code"] == 0 and "diff" in mcp_ok.structured_content
+
+    # Agent-fixable rejection -> code 1 structured Feedback JSON matching CLI.
+    bad_in = tmp_path / "bad_in"
+    bad_in.mkdir()
+    (bad_in / "probe.json").write_text("{broken", encoding="utf-8")
+    mcp_bad = asked(
+        lambda c: c.call_tool("plan", {"source_dir": str(src), "input_dir": str(bad_in)})
+    )
+    assert mcp_bad.is_error is False
+    assert cli.main(["plan", str(src), str(bad_in)]) == ExitCode.AGENT_CAN_FIX
+    cli_bad = capsys.readouterr().out.strip().splitlines()[-1]
+    assert text_of(mcp_bad) == cli_bad
+    assert mcp_bad.structured_content == json.loads(cli_bad)
+    assert mcp_bad.structured_content["code"] == 1
+    assert mcp_bad.structured_content["problems"][0]["who"] == "agent"
+
+    # User-stop rejection (e.g. goal.json red-line lock violation) -> code 2 Feedback JSON.
+    locked_in = tmp_path / "locked_in"
+    locked_in.mkdir()
+    (locked_in / "probe.json").write_bytes((inp / "probe.json").read_bytes())
+    (locked_in / "goal.json").write_text(
+        json.dumps({"locked_kernel": "different_kernel"}), encoding="utf-8"
+    )
+    mcp_stop = asked(
+        lambda c: c.call_tool("plan", {"source_dir": str(src), "input_dir": str(locked_in)})
+    )
+    assert mcp_stop.is_error is False
+    assert cli.main(["plan", str(src), str(locked_in)]) == ExitCode.STOP
+    cli_stop = capsys.readouterr().out.strip().splitlines()[-1]
+    assert text_of(mcp_stop) == cli_stop
+    assert mcp_stop.structured_content["code"] == 2
+    assert mcp_stop.structured_content["problems"][0]["who"] == "user"

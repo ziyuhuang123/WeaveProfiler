@@ -43,6 +43,7 @@ from typing import Any
 
 from weaveprof import capture, checks, decode, inject, runner, seal
 from weaveprof.export import Selection, figure, select, trace
+from weaveprof.formats import goal as goal_format
 from weaveprof.formats import paths, records
 from weaveprof.formats import probe as probe_format
 from weaveprof.formats import run as run_format
@@ -244,6 +245,9 @@ def plan_inputs(
     run_file = inputs / run_format.FILE_NAME
     if os.path.lexists(run_file):
         run_format.load(inputs)
+    goal = goal_format.load_optional(inputs)
+    if goal is not None:
+        goal_format.check_static(goal, probe, inputs, source)
     plan = inject.plan(probe, source)
     payload: dict[str, Any] = {
         "schema": 1,
@@ -583,6 +587,9 @@ class _Call:
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
         probe = probe_format.load(self.inputs, self.source)
+        goal = goal_format.load_optional(self.inputs)
+        if goal is not None:
+            goal_format.check_static(goal, probe, self.inputs, self.source)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
         traced, why = capture.available(platform, HardwareMode.OFF)
@@ -663,7 +670,11 @@ class _Call:
 
         vendor = vendor_of(platform)
         found = [
-            vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
+            vendor.read_binaries(
+                frontend.find_binaries(copy, _home(copy), probe.kernel, binary=spec.binary)
+                if spec.binary is not None
+                else frontend.find_binaries(copy, _home(copy), probe.kernel)
+            )
             for copy in (orig, inst)
         ]
         observed_inst = _observed_mangled(run3[1]) or _observed_mangled(run4[1])
@@ -773,6 +784,7 @@ class _Call:
             records=timelines,
             platform=platform,
             kernel=kernel,
+            goal=goal,
         )
         results = [check(evidence) for check in checks.CHECKS]
         problems = [p for r in results if not r.passed for p in r.problems] + extra
@@ -815,19 +827,21 @@ class _Call:
         trace_timelines = [timelines[g] for g in gpu_order]
         shown = select(draw_timelines, Selection(None, None))
         arch = (kernel[1].arch or None) or (platform.archs[0] if platform.archs else None)
-        no_picture = self._draw(
-            draw_timelines,
-            probe,
-            run6[1],
-            shown,
-            platform,
-            hardware_rows,
-            flags,
-            arch=arch,
-            chosen_gpu=primary_gpu,
-        )
-        if no_picture is not None:
-            problems = [*problems, no_picture]
+        no_picture: Problem | None = None
+        if goal is None or not problems:
+            no_picture = self._draw(
+                draw_timelines,
+                probe,
+                run6[1],
+                shown,
+                platform,
+                hardware_rows,
+                flags,
+                arch=arch,
+                chosen_gpu=primary_gpu,
+            )
+            if no_picture is not None:
+                problems = [*problems, no_picture]
         code = _code(problems) if problems else ExitCode.PASS
         if not self.failed:
             for gpu, p in run6[0].items():

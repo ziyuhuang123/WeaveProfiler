@@ -28,7 +28,7 @@ MOST_BUNDLE_LINES = 560
 
 INVOCATION = re.compile(r"\bweaveprof\s+(?P<rest>[a-z][\w-]*(?:\s+\S+)*)")
 PLACEHOLDER = re.compile(r"(?P<flag>--[\w-]+[= ])?<[^<>]+>")
-TOOL_NAMES = {"profile", "doctor", "verify", "export_trace"}
+TOOL_NAMES = {"profile", "plan", "doctor", "verify", "export_trace"}
 UV = shutil.which("uv")
 UV_INVOCATION = re.compile(r"\buv\s+[a-z].*")
 UV_REFUSED = ("unexpected argument", "invalid value")

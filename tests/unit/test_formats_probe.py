@@ -371,3 +371,19 @@ def test_warp_roles_leading_zero_normalization_and_out_of_range_diagnostics():
         probe.resolve_warp_roles(spec_oob, 2, {})
     # Valid when warps_per_cta > 32
     assert probe.expand_warp_roles(spec_oob.warp_roles, warps_per_cta=64) == {32: "epilogue"}
+
+
+def test_region_and_async_optional_category_field(write_input):
+    """Regions and async ops accept optional `category` tags and reject empty strings."""
+    doc = copy.deepcopy(V6)
+    doc["regions"][0]["category"] = "load"
+    doc["async"][0]["category"] = "comm"
+    spec = probe.load(write_input("probe.json", doc), KERNELS)
+    assert spec.regions[0].category == "load"
+    assert spec.regions[1].category is None
+    assert spec.async_ops[0].category == "comm"
+
+    bad = copy.deepcopy(V6)
+    bad["regions"][0]["category"] = ""
+    found = rejected(write_input, bad)
+    assert [p.where for p in found.problems] == ["probe.json:/regions/0/category"]

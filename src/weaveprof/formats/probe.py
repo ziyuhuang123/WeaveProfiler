@@ -66,6 +66,7 @@ class Region(Strict):
     lines: tuple[int, int]  # first and last line, both included
     role: Name | None = None  # a label for the group of warps that run it
     waiting: bool = False  # true when the region does nothing but wait
+    category: Name | None = None  # optional semantic tag (e.g. comm/load/compute/epilogue/wait)
 
     @field_validator("lines")
     @classmethod
@@ -91,6 +92,7 @@ class AsyncOp(Strict):
     # A source expression valid at the issue point and at every wait point;
     # it pairs a wait with the issue that used the same slot.
     slot: str | None = None
+    category: Name | None = None  # optional semantic tag (e.g. comm/load/compute/epilogue/wait)
 
 
 class ProbeSpec(Strict):

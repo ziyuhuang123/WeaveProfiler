@@ -195,6 +195,32 @@ def test_the_compiled_files_that_name_the_kernel_are_found(tmp_path):
     assert CudaCpp().find_binaries(copy, tmp_path / "no_home", "matmul") == [copy / "build/prog"]
 
 
+def test_explicit_binary_resolves_relative_home_and_absolute_and_rejects_missing(tmp_path):
+    """When `run.json:/binary` is set, resolve relative (copy -> home) or absolute path first
+    and reject missing/blank paths with a clear pointer to `run.json:/binary`."""
+    from weaveprof.formats.feedback import Rejected
+
+    copy, home = tmp_path / "copy", tmp_path / "home"
+    (copy / "build").mkdir(parents=True)
+    (home / ".cache").mkdir(parents=True)
+    prog = copy / "build/libcustom.so"
+    jit = home / ".cache/jit.fatbin"
+    abs_bin = tmp_path / "external.so"
+    for target in (prog, jit, abs_bin):
+        target.write_bytes(b"\x7fELF" + b"\0" * 32)
+
+    fe = CudaCpp()
+    assert fe.find_binaries(copy, home, "matmul", binary="build/libcustom.so") == [prog]
+    assert fe.find_binaries(copy, home, "matmul", binary=".cache/jit.fatbin") == [jit]
+    assert fe.find_binaries(copy, home, "matmul", binary=str(abs_bin)) == [abs_bin]
+
+    for bad in ("build/does_not_exist.so", "   "):
+        with pytest.raises(Rejected) as caught:
+            fe.find_binaries(copy, home, "matmul", binary=bad)
+        (problem,) = caught.value.problems
+        assert problem.where == "run.json:/binary" and problem.who == "agent"
+
+
 def test_a_name_across_two_reads_is_found(tmp_path, monkeypatch):
     from weaveprof.frontends import cuda_cpp
 

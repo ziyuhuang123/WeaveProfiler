@@ -19,7 +19,7 @@ picking GPUs, queueing or locking devices, and deciding whether to authorize
 
 ## 1. Setup and interface choice
 
-- **Local GPU machine**: MCP (`profile`, `doctor`, `verify`, `export_trace`) is
+- **Local GPU machine**: MCP (`profile`, `plan`, `doctor`, `verify`, `export_trace`) is
   recommended, and the CLI works identically. If the tools are not registered:
 
   ```
@@ -63,12 +63,13 @@ Create an input directory **outside** the source tree containing:
 | `run_once.py` | launches the kernel once via `weaveprof.runonce.run` |
 | `run.json` | build commands, run command, optional `wrap`, `env`, `tolerance` |
 | `probe.json` | kernel name, source SHA-256 hashes, `regions`, and/or `async` |
+| `goal.json` | optional user-owned red-line locks and required `must_cover` checklist |
 
 See `references/inputs.md` for schemas and placement rules. Do not run
 `run_once.py` directly (`pitfalls.md` item 4); `profile` validates it during its
-first uninstrumented pass. Before acquiring a GPU lock, run
+first uninstrumented pass. Before acquiring a GPU lock, call MCP `plan` or run
 `weaveprof plan <source dir> <input dir>` (add `--diff` for the unified diff)
-for a ~1 s offline check of `probe.json`/`run.json` and AST probe sites; on
+for a ~1 s offline check of `probe.json`/`run.json`/`goal.json` and AST probe sites; on
 multi-GPU runs, hardware sampling defaults to the primary GPU at full rate
 (`WEAVEPROF_HW_DEVICES=first`, set `all` to sample every GPU).
 

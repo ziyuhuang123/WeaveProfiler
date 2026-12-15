@@ -1,6 +1,6 @@
 """Access: the MCP server for agent hosts (Spec 5.1).
 
-Responsible for: exposing `profile`, `doctor`, `verify`, and `export_trace`
+Responsible for: exposing `profile`, `plan`, `doctor`, `verify`, and `export_trace`
 over stdio, delegating directly to the same underlying functions used by the
 CLI, and returning identical JSON lines and structured payloads.
 Not responsible for: duplicating validation, locking, or environment logic.
@@ -19,11 +19,16 @@ from weaveprof import doctor as doctor_module
 from weaveprof import pipeline, runner, seal
 from weaveprof.export import Selection
 from weaveprof.formats import paths
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import HardwareMode
+from weaveprof.formats.feedback import Feedback, Rejected
+from weaveprof.formats.vocab import ExitCode, HardwareMode
 
 NAME = "weaveprof"
 INSTRUCTIONS = """In-kernel timelines for one GPU kernel.
+
+`plan` validates probe.json (and optional run.json / goal.json) and computes probe sites
+offline without touching GPUs or acquiring the profile lock. Call it before `profile` to
+catch bad line ranges, hash mismatches, or missing required categories in ~1 s; set
+`include_diff=true` to inspect the unified diff.
 
 `profile` builds an instrumented copy of the kernel, runs it against the original,
 checks that it still behaves the same, and writes a figure and a numeric summary. It
@@ -55,13 +60,45 @@ def serve() -> None:
 
 
 def server() -> MCPServer:
-    """Build the MCP server with all four tools registered."""
+    """Build the MCP server with all five tools registered."""
     built: MCPServer = MCPServer(name=NAME, instructions=INSTRUCTIONS)
     built.add_tool(profile, name="profile")
+    built.add_tool(plan, name="plan")
     built.add_tool(doctor, name="doctor")
     built.add_tool(verify, name="verify")
     built.add_tool(export_trace, name="export_trace")
     return built
+
+
+def plan(
+    source_dir: Annotated[str, Field(description="the kernel's source; read only")],
+    input_dir: Annotated[
+        str,
+        Field(
+            description="the directory holding probe.json (and optional run.json / goal.json); "
+            "it must be outside the source directory"
+        ),
+    ],
+    include_diff: Annotated[
+        bool,
+        Field(description="include unified diff of instrumented source in the JSON output"),
+    ] = False,
+) -> types.CallToolResult:
+    """Validate inputs and compute the read-only instrumentation plan offline."""
+    try:
+        answer = pipeline.plan_inputs(
+            Path(source_dir), Path(input_dir), include_diff=bool(include_diff)
+        )
+    except Rejected as refused:
+        code = (
+            ExitCode.STOP
+            if any(problem.who == "user" for problem in refused.problems)
+            else ExitCode.AGENT_CAN_FIX
+        )
+        feedback = Feedback(code=code, problems=refused.problems, next=refused.next)
+        line = runner.mask_text(feedback.model_dump_json(by_alias=True), os.environ)
+        return _answer(line)
+    return _answer(runner.mask_text(json.dumps(answer, separators=(",", ":")), os.environ))
 
 
 def profile(

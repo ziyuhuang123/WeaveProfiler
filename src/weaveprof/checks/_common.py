@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from weaveprof.formats.feedback import Problem
+from weaveprof.formats.goal import GoalSpec
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.run import Tolerance
 from weaveprof.formats.vocab import Action, Check, Who
@@ -48,6 +49,7 @@ class Evidence:
     # The profiled kernel as each build compiled it: original, instrumented
     # (`compiled_kernel` finds them).
     kernel: tuple[Instance, Instance]
+    goal: GoalSpec | None = None
 
 
 @dataclass(frozen=True)

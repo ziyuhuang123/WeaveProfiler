@@ -856,3 +856,17 @@ def test_collect_process_outcomes_never_silently_drops_unreadable_or_symlinked_r
     done_link, crashed_link = runner._collect_process_outcomes(out_link)
     assert [p["pid"] for p in done_link] == [1, 2, 3]
     assert crashed_link == ({"dir": "process-4", "stage": "unknown"},)
+
+
+def test_make_copy_excludes_goal_json_alongside_probe_and_run_json(tmp_path):
+    """`goal.json` in `input_dir` is an engine input and is never copied into the source tree."""
+    source, inputs = tmp_path / "src", tmp_path / "in"
+    source.mkdir()
+    inputs.mkdir()
+    (source / "kernel.cu").write_text("// kernel\n")
+    (inputs / "run_once.py").write_text(PROGRAM)
+    (inputs / "probe.json").write_text("{}")
+    (inputs / "run.json").write_text("{}")
+    (inputs / "goal.json").write_text("{}")
+    made = runner.make_copy(source, inputs, tmp_path / "work", "orig")
+    assert sorted(p.name for p in made.iterdir()) == ["kernel.cu", "run_once.py"]

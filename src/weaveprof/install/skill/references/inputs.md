@@ -83,8 +83,8 @@ in `wrap` (not `run`) so the lock selects the device before the collector starts
 | `entry` | no | `{"file": ..., "line": ...}` if the body lives in a callee such as a functor `operator()` |
 | `launch` | no | 0-based launch index when `call` launches the kernel multiple times |
 | `sources` | yes | map of source path (relative to `<source dir>`) to `"sha256:<hex>"` |
-| `regions` | at least one | list of `{name, file, lines: [first, last]}` plus optional `role` (<=16 chars), `waiting` |
-| `async` | of the two | list of `{name, issue: {file, line}, wait: [{file, line}, ...]}` plus optional `slot` |
+| `regions` | at least one | list of `{name, file, lines: [first, last]}` plus optional `role` (<=16 chars), `waiting`, `category` |
+| `async` | of the two | list of `{name, issue: {file, line}, wait: [{file, line}, ...]}` plus optional `slot`, `category` |
 | `warp_roles` | no | optional map of warp index/range to role name (e.g. `{"0-1": "dispatch", "2": "loader_a"}`); display-only |
 
 Note: the key in `probe.json` is `regions` (while `summary.json` reports them
@@ -113,6 +113,14 @@ Placement rules:
 - Every declared region and async op must execute at least once.
 - Hash each source file as read; if wp reports a hash mismatch, see
   `pitfalls.md` item 2.
+
+## Optional `goal.json`
+
+When `<input dir>/goal.json` is present, wp enforces user-owned red-line locks
+(`locked_run_sha256`, `locked_kernel`, `locked_launch`, `locked_sources` — any mismatch
+stops with `code` 2) and required coverage (`must_cover` matched against `category` tags
+offline in `plan` and verified for >0 runtime executions in `records`,
+`forbid_single_region_only`, `min_warp_coverage_pct` — omissions return `code` 1).
 
 ## `--hardware` modes and environment overrides
 

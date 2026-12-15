@@ -3678,3 +3678,110 @@ def test_plan_inputs_offline_validation_diff_errors_and_strict_read_only(
     assert {
         str(p.relative_to(source)): p.read_bytes() for p in sorted(source.rglob("*")) if p.is_file()
     } == src_before
+
+
+def test_pipeline_wires_run_json_binary_and_rejects_missing_binary(call, monkeypatch):
+    """`run.json:/binary` is forwarded to `frontend.find_binaries` and rejects missing paths."""
+    source, inputs, out, _ = call
+    run_cfg = json.loads((inputs / "run.json").read_text())
+
+    # 1. Missing binary -> code 1 with pointer run.json:/binary.
+    (inputs / "run.json").write_text(json.dumps(run_cfg | {"binary": "build/missing.so"}))
+    res_missing = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "bin-missing")
+    assert (res_missing.code, res_missing.who) == (ExitCode.AGENT_CAN_FIX, "agent")
+    fb = json.loads((out.parent / "bin-missing" / "feedback.json").read_text())
+    assert fb["problems"][0]["where"] == "run.json:/binary"
+    assert not (out.parent / "bin-missing" / "overview.png").exists()
+
+    # 2. Existing binary produced by build -> forwarded to frontend.find_binaries and passes.
+    (inputs / "run.json").write_text(
+        json.dumps(
+            run_cfg
+            | {
+                "build": ["mkdir -p build && printf '\\177ELFstub' > build/custom.so"],
+                "binary": "build/custom.so",
+            }
+        )
+    )
+    seen_binaries: list[tuple[str | None, list[Path]]] = []
+    fe = pipeline.frontend_of("cuda_cpp")
+    real_find = fe.find_binaries
+
+    def spy_find(copy_dir, home_dir, kernel, binary=None):
+        found = real_find(copy_dir, home_dir, kernel, binary=binary)
+        seen_binaries.append((binary, found))
+        return found
+
+    monkeypatch.setattr(fe, "find_binaries", spy_find)
+    monkeypatch.setattr(platforms.nvidia.Nvidia, "read_binaries", lambda self, files: ())
+    res_ok = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "bin-ok")
+    assert res_ok.code == ExitCode.PASS, res_ok.error
+    assert len(seen_binaries) == 2
+    assert all(b == "build/custom.so" and len(paths) == 1 for b, paths in seen_binaries)
+    assert all(paths[0].name == "custom.so" for _, paths in seen_binaries)
+
+
+def test_goal_json_enforces_offline_locks_and_runtime_coverage_without_drawing_on_fail(call):
+    """`goal.json` rejects red-line lock breaks (code 2) and static/runtime coverage misses
+    (code 1), and never produces overview.png when a runtime goal check fails."""
+    source, inputs, out, _ = call
+    probe_doc = json.loads((inputs / "probe.json").read_text())
+    probe_doc["regions"][0]["category"] = "compute"
+    (inputs / "probe.json").write_text(json.dumps(probe_doc))
+    run_sha = hashlib.sha256((inputs / "run.json").read_bytes()).hexdigest()
+
+    # 1. Offline red-line lock violation in plan_inputs -> Rejected (who="user").
+    (inputs / "goal.json").write_text(
+        json.dumps({"locked_run_sha256": "sha256:" + "0" * 64, "locked_kernel": "k"})
+    )
+    with pytest.raises(Rejected) as lock_err:
+        pipeline.plan_inputs(source, inputs)
+    assert lock_err.value.problems[0].who == "user"
+    res_lock = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "goal-lock")
+    assert (res_lock.code, res_lock.who) == (ExitCode.STOP, "user")
+    assert not (out.parent / "goal-lock" / "overview.png").exists()
+
+    # 2. Offline missing category in plan_inputs -> Rejected (who="agent").
+    (inputs / "goal.json").write_text(
+        json.dumps({"locked_run_sha256": f"sha256:{run_sha}", "must_cover": ["comm", "compute"]})
+    )
+    with pytest.raises(Rejected) as cat_err:
+        pipeline.plan_inputs(source, inputs)
+    assert cat_err.value.problems[0].who == "agent"
+    assert cat_err.value.problems[0].measured["missing_categories"] == ["comm"]
+
+    # 3. Runtime goal failure (min_warp_coverage_pct=90% vs actual 50%) -> code 1, NO overview.png.
+    (inputs / "goal.json").write_text(
+        json.dumps(
+            {
+                "locked_run_sha256": f"sha256:{run_sha}",
+                "locked_kernel": "k",
+                "locked_launch": 0,
+                "must_cover": ["compute"],
+                "min_warp_coverage_pct": 90.0,
+            }
+        )
+    )
+    assert pipeline.plan_inputs(source, inputs)["code"] == int(ExitCode.PASS)
+    res_cov = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "goal-cov-fail")
+    assert (res_cov.code, res_cov.who) == (ExitCode.AGENT_CAN_FIX, "agent")
+    assert Check.RECORDS in res_cov.failed
+    assert not (out.parent / "goal-cov-fail" / "overview.png").exists()
+    assert not (out.parent / "goal-cov-fail" / pipeline.TRACE).exists()
+    assert not (out.parent / "goal-cov-fail" / "seal.json").exists()
+
+    # 4. Satisfied goal -> code 0, overview.png written.
+    (inputs / "goal.json").write_text(
+        json.dumps(
+            {
+                "locked_run_sha256": f"sha256:{run_sha}",
+                "locked_kernel": "k",
+                "locked_launch": 0,
+                "must_cover": ["compute"],
+                "min_warp_coverage_pct": 40.0,
+            }
+        )
+    )
+    res_pass = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "goal-pass")
+    assert res_pass.code == ExitCode.PASS, res_pass.error
+    assert (out.parent / "goal-pass" / "overview.png").exists()

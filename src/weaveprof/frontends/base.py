@@ -135,5 +135,11 @@ class Frontend(Protocol):
         the program runs passes what it needs through here.
         """
 
-    def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
+    def find_binaries(
+        self,
+        copy_dir: Path,
+        home_dir: Path,
+        kernel: str,
+        binary: str | None = None,
+    ) -> list[Path]:
         """Files produced by the build or the run that contain the kernel."""

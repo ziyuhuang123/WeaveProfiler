@@ -2918,3 +2918,57 @@ def test_output_empty_numeric_combined_with_bytes_reports_none_and_bytes_in_both
         assert block["compared"] == "bytes"
     assert r2.summary["inst_vs_orig"]["bytes_elements_differing"] == 1
     json.dumps(r2.summary, allow_nan=False)
+
+
+def test_records_enforces_goal_must_cover_single_region_and_min_warp_coverage(tmp_path):
+    """Runtime `goal.json` verification in `checks.records`: required categories must have >0
+    runtime executions, `forbid_single_region_only` rejects single-region runtime probes, and
+    `min_warp_coverage_pct` rejects low warp coverage — all returning `who='agent'`."""
+    from weaveprof.formats.goal import GoalSpec
+
+    tagged_probe = PROBE.model_copy(
+        update={
+            "regions": (
+                PROBE.regions[0].model_copy(update={"category": "load"}),
+                PROBE.regions[1].model_copy(update={"category": "compute"}),
+                PROBE.regions[2].model_copy(update={"category": "wait"}),
+            ),
+            "async_ops": (PROBE.async_ops[0].model_copy(update={"category": "comm"}),),
+        }
+    )
+
+    # 1. All required categories executed and coverage (52.5%) meets 50% floor -> PASS.
+    ok_goal = GoalSpec.model_validate(
+        {
+            "must_cover": ["load", "compute", "comm"],
+            "forbid_single_region_only": True,
+            "min_warp_coverage_pct": 50.0,
+        }
+    )
+    ev_ok = dataclasses_replace(evidence(tmp_path / "ok", probe=tagged_probe), goal=ok_goal)
+    res_ok = checks.records(ev_ok)
+    assert res_ok.passed
+    assert res_ok.summary["goal"]["missing_runtime_categories"] == []
+    assert res_ok.summary["goal"]["must_cover"]["load"] == 2
+    assert res_ok.summary["goal"]["must_cover"]["comm"] == 4
+    assert res_ok.summary["goal"]["warp_coverage_pct"] == 52.5
+
+    # 2. Required category `wait` had 0 runtime executions + min_warp_coverage_pct=80% fails.
+    consumer_no_wait = {"records": [(105, B, 0), (170, B_, 0)], "end": 200}
+    gpus_no_wait = {"0": timeline({0: PRODUCER, 1: consumer_no_wait})}
+    strict_goal = GoalSpec.model_validate(
+        {
+            "must_cover": ["load", "wait"],
+            "min_warp_coverage_pct": 80.0,
+        }
+    )
+    ev_fail = dataclasses_replace(
+        evidence(tmp_path / "fail", probe=tagged_probe, gpus=gpus_no_wait),
+        goal=strict_goal,
+    )
+    res_fail = checks.records(ev_fail)
+    assert not res_fail.passed
+    assert all(p.who == "agent" for p in res_fail.problems)
+    assert any(p.measured.get("category") == "wait" for p in res_fail.problems)
+    assert any(p.measured.get("min_warp_coverage_pct") == 80.0 for p in res_fail.problems)
+    assert res_fail.summary["goal"]["missing_runtime_categories"] == ["wait"]

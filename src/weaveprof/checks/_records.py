@@ -223,7 +223,11 @@ def records(evidence: Evidence) -> _Found:
                 measured={"warps_by_launches": seen},
             )
 
-    summary = {
+    goal_summary: dict[str, Any] | None = None
+    if evidence.goal is not None:
+        goal_summary = _check_goal_runtime(problem, evidence)
+
+    summary: dict[str, Any] = {
         "total": _total(warps),
         "unpaired": sum(unpaired.values()) + without_issue,
         "full_warps": n_full,
@@ -236,6 +240,8 @@ def records(evidence: Evidence) -> _Found:
         "back_to_back_issues": back_to_back,
         "flags": _issued_more_often(evidence),
     }
+    if goal_summary is not None:
+        summary["goal"] = goal_summary
     if any(p.who == "user" for p in found):
         then = (
             "Stop and show the user the problems marked who: user; changing probe.json will "
@@ -246,6 +252,94 @@ def records(evidence: Evidence) -> _Found:
         if never and probe.entry:
             then += " Check also that the specialisation `entry` names runs in this call."
     return summary, found, then
+
+
+def _check_goal_runtime(
+    problem: Callable[..., None], evidence: Evidence
+) -> dict[str, Any]:
+    """Verify runtime `goal.json` coverage constraints against recorded executions."""
+    goal = evidence.goal
+    assert goal is not None
+    probe, gpus = evidence.probe, evidence.records
+    missing_categories: list[str] = []
+    category_counts: dict[str, int] = {}
+    for cat in dict.fromkeys(goal.must_cover):
+        total_execs = 0
+        for idx, region in enumerate(probe.regions):
+            if region.category == cat:
+                total_execs += sum(_executions(t, f"/regions/{idx}") for t in gpus.values())
+        for idx, op in enumerate(probe.async_ops):
+            if op.category == cat:
+                total_execs += sum(_executions(t, f"/async/{idx}/issue") for t in gpus.values())
+                for j in range(len(op.wait)):
+                    total_execs += sum(
+                        _executions(t, f"/async/{idx}/wait/{j}") for t in gpus.values()
+                    )
+        category_counts[cat] = total_execs
+        if total_execs <= 0:
+            missing_categories.append(cat)
+            problem(
+                f"required goal.json category {cat!r} had 0 runtime executions: ensure a probe "
+                f"with category {cat!r} executes in this call",
+                Action.MOVE,
+                where="probe.json:",
+                measured={"category": cat, "executions": 0},
+            )
+
+    if goal.forbid_single_region_only:
+        exec_regions = sum(
+            1
+            for idx in range(len(probe.regions))
+            if any(_executions(t, f"/regions/{idx}") > 0 for t in gpus.values())
+        )
+        exec_async = sum(
+            1
+            for idx, op in enumerate(probe.async_ops)
+            if any(
+                _executions(t, f"/async/{idx}/issue") > 0
+                or any(_executions(t, f"/async/{idx}/wait/{j}") > 0 for j in range(len(op.wait)))
+                for t in gpus.values()
+            )
+        )
+        if exec_regions <= 1 and exec_async == 0:
+            problem(
+                "goal.json forbids probing only a single region, and at most one region "
+                "executed at runtime without any async operations",
+                Action.FIX_INPUT,
+                where="probe.json:/regions",
+                measured={"executed_regions": exec_regions, "executed_async": exec_async},
+            )
+
+    warp_coverage_pct = _overall_warp_coverage_pct(gpus)
+    if goal.min_warp_coverage_pct is not None and warp_coverage_pct < goal.min_warp_coverage_pct:
+        problem(
+            f"overall warp region coverage is {warp_coverage_pct:.1f}%, below goal.json's "
+            f"min_warp_coverage_pct ({goal.min_warp_coverage_pct:g}%)",
+            Action.FIX_INPUT,
+            where="probe.json:/regions",
+            measured={
+                "warp_coverage_pct": warp_coverage_pct,
+                "min_warp_coverage_pct": goal.min_warp_coverage_pct,
+            },
+        )
+    return {
+        "must_cover": category_counts,
+        "missing_runtime_categories": missing_categories,
+        "warp_coverage_pct": warp_coverage_pct,
+    }
+
+
+def _overall_warp_coverage_pct(gpus: Mapping[str, Timeline]) -> float:
+    """Percentage of total warp elapsed time covered by top-level probed regions."""
+    covered = 0.0
+    total = 0.0
+    for t in gpus.values():
+        if len(t.warps):
+            total += float(np.maximum(0.0, t.warps["end"] - t.warps["start"]).sum())
+        if len(t.nested):
+            top = t.nested["parent"] == -1
+            covered += float(np.maximum(0.0, t.nested["end"][top] - t.nested["start"][top]).sum())
+    return round(100.0 * covered / total, 1) if total > 0.0 else 0.0
 
 
 def _launch_shape(

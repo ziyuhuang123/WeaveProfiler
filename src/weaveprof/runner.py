@@ -21,6 +21,7 @@ from pathlib import Path
 
 import weaveprof
 from weaveprof.formats.feedback import Problem, Rejected
+from weaveprof.formats.goal import FILE_NAME as GOAL_FILE
 from weaveprof.formats.probe import FILE_NAME as PROBE_FILE
 from weaveprof.formats.run import FILE_NAME as RUN_FILE
 from weaveprof.formats.run import RunSpec
@@ -68,7 +69,7 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
     if copy.exists():
         shutil.rmtree(copy)
     shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns(*_COPY_IGNORE))
-    extra = [f for f in sorted(inputs.iterdir()) if f.name not in (PROBE_FILE, RUN_FILE)]
+    extra = [f for f in sorted(inputs.iterdir()) if f.name not in (PROBE_FILE, RUN_FILE, GOAL_FILE)]
     clashes = [f.name for f in extra if (copy / f.name).exists() or (copy / f.name).is_symlink()]
     if clashes:
         raise _rejected(

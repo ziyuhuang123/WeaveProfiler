@@ -64,11 +64,20 @@ class CudaCpp:
         """Nothing: the recorder is compiled into the copy."""
         return {}
 
-    def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
+    def find_binaries(
+        self,
+        copy_dir: Path,
+        home_dir: Path,
+        kernel: str,
+        binary: str | None = None,
+    ) -> list[Path]:
         """Files the build or the run wrote that hold compiled code and name the kernel:
         in the copy, and in its HOME, where compilers that run inside the program keep
-        what they build. A link is not followed: it points at something this run did
-        not build."""
+        what they build. When `binary` is specified (from `run.json:/binary`), resolve
+        that explicit relative or absolute path first instead of scanning. A link is not
+        followed during auto-discovery: it points at something this run did not build."""
+        if binary is not None:
+            return [_resolve_explicit_binary(copy_dir, home_dir, binary)]
         name = kernel.encode()
         found = []
         for root in (copy_dir, home_dir):
@@ -76,6 +85,48 @@ class CudaCpp:
                 if path.is_file() and not path.is_symlink() and _holds(path, name):
                     found.append(path)
         return found
+
+
+def _resolve_explicit_binary(copy_dir: Path, home_dir: Path, binary: str) -> Path:
+    """Resolve `run.json:/binary` against `copy_dir` / `home_dir` or as an absolute path."""
+    cleaned = binary.strip()
+    if not cleaned:
+        raise Rejected(
+            [
+                Problem(
+                    check=Check.INPUT,
+                    what="run.json:/binary must be a non-empty path to a compiled binary",
+                    measured={"binary": binary},
+                    where="run.json:/binary",
+                    action=Action.FIX_INPUT,
+                    who="agent",
+                )
+            ],
+            "Set run.json:/binary to an existing compiled binary path or remove the field.",
+        )
+    raw = Path(cleaned)
+    candidates = [raw] if raw.is_absolute() else [copy_dir / raw, home_dir / raw]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    checked = [str(c) for c in candidates]
+    raise Rejected(
+        [
+            Problem(
+                check=Check.INPUT,
+                what=(
+                    f"configured binary {cleaned!r} was not found "
+                    f"(checked {', '.join(checked)})"
+                ),
+                measured={"binary": cleaned, "checked": checked},
+                where="run.json:/binary",
+                action=Action.FIX_INPUT,
+                who="agent",
+            )
+        ],
+        "Fix run.json:/binary to point to the compiled binary produced by build (relative to "
+        "the copy or HOME, or an absolute path), or remove run.json:/binary to auto-discover.",
+    )
 
 
 def _resolved(path: Path) -> Path | None:
