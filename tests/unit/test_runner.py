@@ -856,3 +856,32 @@ def test_collect_process_outcomes_never_silently_drops_unreadable_or_symlinked_r
     done_link, crashed_link = runner._collect_process_outcomes(out_link)
     assert [p["pid"] for p in done_link] == [1, 2, 3]
     assert crashed_link == ({"dir": "process-4", "stage": "unknown"},)
+
+
+def test_effective_build_timeout_defaults_and_override():
+    assert runner.effective_build_timeout_s(spec(timeout_s=120)) == 600
+    assert runner.effective_build_timeout_s(spec(timeout_s=900)) == 900
+    assert runner.effective_build_timeout_s(spec(timeout_s=900, build_timeout_s=45)) == 45
+
+
+def test_build_past_its_timeout_kills_entire_process_group_and_raises(copy, monkeypatch):
+    """`runner.build()` runs in a dedicated process group and kills spawned children on timeout."""
+    monkeypatch.setattr(runner, "_GRACE_S", 1)
+    log = copy.parent / "build-timeout.log"
+    started = time.time()
+    cmd = "sleep 60 & echo $! > build_child.pid; wait"
+    with pytest.raises(runner.BuildTimeoutError) as caught:
+        runner.build(copy, spec(build=[cmd], build_timeout_s=1), log)
+    assert caught.value.timeout_s == 1
+    assert time.time() - started < 10
+    assert "[build timed out after 1s]" in log.read_text()
+    child = int((copy / "build_child.pid").read_text().strip())
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        try:
+            os.kill(child, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.1)
+    with pytest.raises((ProcessLookupError, PermissionError)):
+        os.kill(child, 0)

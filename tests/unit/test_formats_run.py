@@ -17,6 +17,7 @@ def test_defaults(write_input):
     assert spec.build == () and spec.wrap == () and spec.env == {}
     assert spec.run == ("python", "run_once.py")
     assert spec.timeout_s == 600
+    assert spec.build_timeout_s is None
     assert spec.tolerance is None and spec.binary is None
 
 
@@ -31,13 +32,25 @@ def test_multi_gpu_example_sets_gpus_through_env():
     [
         ({"gpus": [0]}, "run.json:/gpus"),
         ({"timeout_s": 0}, "run.json:/timeout_s"),
+        ({"build_timeout_s": 0}, "run.json:/build_timeout_s"),
+        ({"build_timeout_s": -10}, "run.json:/build_timeout_s"),
         ({"run": []}, "run.json:/run"),
         ({"build": "make"}, "run.json:/build"),
         ({"tolerance": {"rtol": -1, "atol": 0}}, "run.json:/tolerance/rtol"),
         ({"tolerance": {"rtol": 1e-6}}, "run.json:/tolerance/atol"),
         ({"env": {"PORT": 23641}}, "run.json:/env/PORT"),
     ],
-    ids=["gpus", "timeout", "empty-run", "build-not-list", "negative", "half-tolerance", "env-int"],
+    ids=[
+        "gpus",
+        "timeout",
+        "build-timeout-zero",
+        "build-timeout-negative",
+        "empty-run",
+        "build-not-list",
+        "negative",
+        "half-tolerance",
+        "env-int",
+    ],
 )
 def test_violation_is_reported_at_its_field(write_input, content, where):
     with pytest.raises(Rejected) as rejected:

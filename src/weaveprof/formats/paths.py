@@ -76,6 +76,11 @@ def drawing_cache() -> Path:
     return engine_dir() / "drawing-cache"
 
 
+def orig_build_cache() -> Path:
+    """Where cached uninstrumented (`orig`) build trees live under the engine directory."""
+    return engine_dir() / "cache" / "orig"
+
+
 def left_by_a_call(out_dir: Path | None) -> tuple[Path, ...]:
     """The only places a finished profile call may have left a file.
 

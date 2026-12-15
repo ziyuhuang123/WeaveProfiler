@@ -3678,3 +3678,147 @@ def test_plan_inputs_offline_validation_diff_errors_and_strict_read_only(
     assert {
         str(p.relative_to(source)): p.read_bytes() for p in sorted(source.rglob("*")) if p.is_file()
     } == src_before
+
+
+def test_orig_build_cache_reuses_unchanged_invalidates_on_edit_and_respects_disable(
+    call, monkeypatch
+):
+    """Unchanged `orig` builds are cached atomically with 0700 perms and reused on subsequent
+    calls while timing runs still execute live; editing 1 byte of source or setting
+    `WEAVEPROF_NO_BUILD_CACHE=1` forces a fresh build."""
+    import os
+    import stat
+
+    source, inputs, out, _ = call
+    run_cfg = json.loads((inputs / "run.json").read_text())
+    run_cfg["build"] = [
+        "echo built-ok > built.txt && mkdir -p \"$HOME/.cache\" && echo jit-ok > \"$HOME/.cache/j\""
+    ]
+    (inputs / "run.json").write_text(json.dumps(run_cfg))
+
+    real_build = pipeline.runner.build
+    real_run = pipeline.runner.run
+    builds: list[str] = []
+    runs_seen: list[str] = []
+    restored_markers: list[tuple[bool, bool]] = []
+
+    def spy_build(copy_dir, spec, log):
+        builds.append(copy_dir.name)
+        return real_build(copy_dir, spec, log)
+
+    def spy_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+        runs_seen.append(out_dir.name)
+        if out_dir.name == "run1-orig":
+            home_orig = copy_dir.parent / "home-orig"
+            restored_markers.append(
+                ((copy_dir / "built.txt").is_file(), (home_orig / ".cache" / "j").is_file())
+            )
+        return real_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+
+    monkeypatch.setattr(pipeline.runner, "build", spy_build)
+    monkeypatch.setattr(pipeline.runner, "run", spy_run)
+
+    # 1. Cold run: builds orig + inst-counting + inst-final -> orig_build_cached=False.
+    res1 = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "cache-1")
+    assert res1.code == ExitCode.PASS, res1.error
+    assert builds == ["orig", "inst", "inst"]
+    assert json.loads((out.parent / "cache-1" / "summary.json").read_text())[
+        "orig_build_cached"
+    ] is False
+    cache_root = paths.orig_build_cache()
+    assert cache_root.is_dir() and stat.S_IMODE(cache_root.stat().st_mode) == 0o700
+    entries = [p for p in cache_root.iterdir() if not p.name.startswith(".")]
+    assert len(entries) == 1 and stat.S_IMODE(entries[0].stat().st_mode) == 0o700
+
+    # 2. Second run with unchanged source & build -> skips orig build, still runs run1/run5 live!
+    builds.clear()
+    runs_seen.clear()
+    restored_markers.clear()
+    res2 = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "cache-2")
+    assert res2.code == ExitCode.PASS, res2.error
+    assert builds == ["inst", "inst"]
+    assert "run1-orig" in runs_seen and "run5-orig" in runs_seen
+    assert restored_markers == [(True, True)]
+    assert json.loads((out.parent / "cache-2" / "summary.json").read_text())[
+        "orig_build_cached"
+    ] is True
+    assert (out.parent / "cache-2" / "logs" / "build-orig.log").is_file()
+
+    # 3. WEAVEPROF_NO_BUILD_CACHE=1 disables cache reuse -> rebuilds orig.
+    builds.clear()
+    monkeypatch.setenv(pipeline.NO_BUILD_CACHE_ENV, "1")
+    res3 = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "cache-disabled")
+    assert res3.code == ExitCode.PASS, res3.error
+    assert builds == ["orig", "inst", "inst"]
+    assert json.loads((out.parent / "cache-disabled" / "summary.json").read_text())[
+        "orig_build_cached"
+    ] is False
+    monkeypatch.delenv(pipeline.NO_BUILD_CACHE_ENV)
+
+    # 4. Changing 1 byte of source invalidates cache and forces orig rebuild.
+    builds.clear()
+    edited_src = SOURCE + " "
+    (source / "k.cu").write_text(edited_src)
+    probe_doc = json.loads((inputs / "probe.json").read_text())
+    probe_doc["sources"]["k.cu"] = "sha256:" + hashlib.sha256(edited_src.encode()).hexdigest()
+    (inputs / "probe.json").write_text(json.dumps(probe_doc))
+    res4 = pipeline.profile(source, inputs, HardwareMode.OFF, out.parent / "cache-edited")
+    assert res4.code == ExitCode.PASS, res4.error
+    assert builds == ["orig", "inst", "inst"]
+    assert json.loads((out.parent / "cache-edited" / "summary.json").read_text())[
+        "orig_build_cached"
+    ] is False
+    assert len([p for p in cache_root.iterdir() if not p.name.startswith(".")]) == 2
+    assert not list(cache_root.glob(".tmp-*"))
+    _ = os.getpid()
+
+
+def test_orig_build_cache_lru_evicts_oldest_entries(tmp_path):
+    """LRU pruning retains only the `max_entries` most recently used cache entries."""
+    import os
+
+    cache_root = pipeline.runner.private_dir(paths.orig_build_cache())
+    src = tmp_path / "orig"
+    home = tmp_path / "home-orig"
+    log = tmp_path / "build-orig.log"
+    src.mkdir()
+    (src / "a.txt").write_text("x")
+    home.mkdir()
+    log.write_text("ok\n")
+
+    for idx in range(5):
+        key = f"{idx:064x}"
+        pipeline._store_orig_build_cache(key, src, home, log, max_entries=10)
+        t = 1_700_000_000 + idx * 100
+        os.utime(cache_root / key, (t, t))
+
+    # Touch entry 0 so it becomes the most recently used; entry 1 is now the LRU victim.
+    os.utime(cache_root / f"{0:064x}", (1_700_009_999, 1_700_009_999))
+    pipeline._prune_orig_build_cache(cache_root, max_entries=4)
+    kept = sorted(p.name for p in cache_root.iterdir() if not p.name.startswith("."))
+    assert len(kept) == 4
+    assert f"{0:064x}" in kept
+    assert f"{1:064x}" not in kept
+
+
+def test_build_timeout_in_pipeline_stops_cleanly_and_releases_machine_lock(call, monkeypatch):
+    """A hanging build hits `build_timeout_s`, writes feedback.json, and releases `OneCall()`."""
+    source, inputs, out, _ = call
+    monkeypatch.setattr(pipeline.runner, "_GRACE_S", 1)
+    run_cfg = json.loads((inputs / "run.json").read_text())
+    run_cfg["build"] = ["sleep 60"]
+    run_cfg["build_timeout_s"] = 1
+    (inputs / "run.json").write_text(json.dumps(run_cfg))
+
+    res = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert (res.code, res.who, res.read) == (ExitCode.AGENT_CAN_FIX, "agent", "feedback.json")
+    fb = json.loads((out / "feedback.json").read_text())
+    (problem,) = fb["problems"]
+    assert problem["check"] == Check.BUILD.value
+    assert problem["where"] == "run.json:/build_timeout_s"
+    assert problem["measured"]["timed_out"] is True
+    assert problem["measured"]["timeout_s"] == 1
+    assert (out / "logs" / "build-orig.log").is_file()
+    # Lock must be released cleanly so a subsequent OneCall() succeeds immediately.
+    with pipeline.OneCall():
+        pass

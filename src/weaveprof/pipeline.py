@@ -88,6 +88,8 @@ FIGURE_NEXT = (
 # Per-machine lock file name; machine name is included when home is shared across hosts.
 LOCK_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 ANY_MACHINE = "any-machine"
+NO_BUILD_CACHE_ENV = "WEAVEPROF_NO_BUILD_CACHE"
+ORIG_BUILD_CACHE_MAX = 4
 HELD = (
     "this machine already has one profile call running: wait for it to finish, or stop it"
 )
@@ -579,6 +581,7 @@ class _Call:
         self.collector_program: dict[str, str | None] | None = None
         self.hardware_measured: dict[str, Any] = {}
         self.figure_meta: dict[str, Any] = {}
+        self.orig_build_cached = False
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -594,9 +597,29 @@ class _Call:
             hardware_why = None if ok else f"not collected: {why_not}"
         plan = inject.plan(probe, self.source)
         frontend = frontend_of(plan.frontend)
+        vendor = vendor_of(platform)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
         inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
-        self._build(orig, spec, "orig", original=True)
+        if spec.build and not _build_cache_disabled(spec):
+            cache_key = _orig_build_cache_key(orig, self.inputs, spec, platform, vendor)
+            if _restore_orig_build_cache(
+                cache_key, orig, _home(orig), self.work / "build-orig.log"
+            ):
+                self.orig_build_cached = True
+                self._keep(self.work / "build-orig.log", "build-orig.log")
+            else:
+                if not orig.exists():
+                    orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
+                self._build(orig, spec, "orig", original=True)
+                _store_orig_build_cache(
+                    cache_key,
+                    orig,
+                    _home(orig),
+                    self.work / "build-orig.log",
+                    max_entries=ORIG_BUILD_CACHE_MAX,
+                )
+        else:
+            self._build(orig, spec, "orig", original=True)
         counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
         inject.write(plan, inst, counting)
         self._build(inst, spec, "inst-counting", original=False)
@@ -661,7 +684,6 @@ class _Call:
             except Rejected as retry_failed:
                 raise _fallback_failure("run6-record", failed, retry_failed) from retry_failed
 
-        vendor = vendor_of(platform)
         found = [
             vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
             for copy in (orig, inst)
@@ -934,7 +956,37 @@ class _Call:
 
     def _build(self, copy: Path, spec: RunSpec, name: str, original: bool) -> None:
         log = self.work / f"build-{name}.log"
-        status = runner.build(copy, spec, log)
+        try:
+            status = runner.build(copy, spec, log)
+        except runner.BuildTimeoutError as error:
+            self._keep(log, f"build-{name}.log")
+            tail = _tail(log, 30)
+            raise Rejected(
+                [
+                    Problem(
+                        check=Check.BUILD,
+                        what=(
+                            f"the {'original' if original else 'instrumented'} build ({name}) "
+                            f"timed out after {error.timeout_s}s and was stopped"
+                        ),
+                        measured={
+                            "timed_out": True,
+                            "timeout_s": error.timeout_s,
+                            "command": error.command,
+                            "log_tail": tail,
+                        },
+                        where="run.json:/build_timeout_s" if original else "injected.diff",
+                        action=Action.FIX_BUILD if original else Action.NONE,
+                        who="agent" if original else "user",
+                    )
+                ],
+                (
+                    "Read the build log for a hung command or increase run.json's "
+                    "build_timeout_s; then call again."
+                    if original
+                    else "Tell the user the instrumented build timed out while the original built."
+                ),
+            ) from error
         self._keep(log, f"build-{name}.log")
         if status == 0:
             return
@@ -1335,6 +1387,7 @@ class _Call:
                 "sources": dict(probe.sources),
             },
             "shown_in_figure": shown_in_figure,
+            "orig_build_cached": self.orig_build_cached,
             "files": {
                 "host": socket.gethostname(),
                 "dir": str(self.artifacts),
@@ -2202,3 +2255,177 @@ def _norm_uuid(value: Any) -> str:
 
 def _sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def _build_cache_disabled(spec: RunSpec) -> bool:
+    """True when `WEAVEPROF_NO_BUILD_CACHE` disables original-build caching."""
+    for raw in (spec.env.get(NO_BUILD_CACHE_ENV), os.environ.get(NO_BUILD_CACHE_ENV)):
+        if raw is not None and raw.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _hash_tree(root: Path, *, exclude_top: frozenset[str] = frozenset()) -> str:
+    """Deterministic SHA-256 over all files, symlinks, and directories under `root`."""
+    digest = hashlib.sha256()
+    if not root.is_dir():
+        return digest.hexdigest()
+    entries = sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix())
+    for path in entries:
+        rel_parts = path.relative_to(root).parts
+        if rel_parts and rel_parts[0] in exclude_top:
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            digest.update(b"L\0" + rel.encode("utf-8") + b"\0")
+            digest.update(os.readlink(path).encode("utf-8", errors="surrogateescape") + b"\0")
+        elif path.is_dir():
+            digest.update(b"D\0" + rel.encode("utf-8") + b"\0")
+        elif path.is_file():
+            mode = oct(path.lstat().st_mode & 0o777).encode("ascii")
+            digest.update(b"F\0" + rel.encode("utf-8") + b"\0" + mode + b"\0")
+            with path.open("rb") as handle:
+                while chunk := handle.read(1 << 20):
+                    digest.update(chunk)
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _compiler_fingerprint(vendor: Any) -> list[dict[str, str | None]]:
+    """Collect compiler path/version entries from `vendor.tools()` generically."""
+    tools_fn = getattr(vendor, "tools", None)
+    if not callable(tools_fn):
+        return []
+    try:
+        items = tools_fn()
+    except Exception:  # noqa: BLE001
+        return []
+    found = [
+        {
+            "role": str(t.role),
+            "name": str(t.name),
+            "path": t.path,
+            "version": t.version,
+        }
+        for t in items
+        if getattr(t, "role", None) in ("compiler", "c_compiler")
+    ]
+    found.sort(key=lambda row: (row["role"] or "", row["name"] or ""))
+    return found
+
+
+def _orig_build_cache_key(
+    orig_copy: Path,
+    input_dir: Path,
+    spec: RunSpec,
+    platform: Platform,
+    vendor: Any,
+) -> str:
+    """Compute cache key for an uninstrumented (`orig`) build tree."""
+    payload = {
+        "schema": 1,
+        "copy_tree_sha256": _hash_tree(orig_copy),
+        "input_extras_sha256": _hash_tree(
+            input_dir,
+            exclude_top=frozenset({probe_format.FILE_NAME, run_format.FILE_NAME}),
+        ),
+        "build": list(spec.build),
+        "env": runner.build_env_fingerprint(spec),
+        "platform_name": platform.name,
+        "platform_archs": list(platform.archs),
+        "compilers": _compiler_fingerprint(vendor),
+        "engine_version": _engine_version(),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _restore_orig_build_cache(key: str, orig: Path, home_orig: Path, log_path: Path) -> bool:
+    """Restore cached `orig` (and `home-orig`) into `self.work`, returning True on cache hit."""
+    entry = paths.orig_build_cache() / key
+    if entry.is_symlink() or not entry.is_dir():
+        return False
+    cached_orig = entry / "orig"
+    if cached_orig.is_symlink() or not cached_orig.is_dir():
+        return False
+    staging_orig = orig.parent / f".restore-orig-{os.getpid()}-{time.time_ns()}"
+    staging_home = orig.parent / f".restore-home-{os.getpid()}-{time.time_ns()}"
+    try:
+        shutil.copytree(cached_orig, staging_orig, symlinks=True)
+        cached_home = entry / "home-orig"
+        has_home = cached_home.is_dir() and not cached_home.is_symlink()
+        if has_home:
+            shutil.copytree(cached_home, staging_home, symlinks=True)
+        if orig.exists():
+            shutil.rmtree(orig)
+        os.replace(staging_orig, orig)
+        if has_home:
+            if home_orig.exists():
+                shutil.rmtree(home_orig)
+            os.replace(staging_home, home_orig)
+            runner.private_dir(home_orig)
+            runner.private_dir(home_orig / "tmp")
+        cached_log = entry / "build-orig.log"
+        if cached_log.is_file() and not cached_log.is_symlink():
+            shutil.copy2(cached_log, log_path)
+        os.utime(entry, None)
+        return True
+    except OSError:
+        shutil.rmtree(staging_orig, ignore_errors=True)
+        shutil.rmtree(staging_home, ignore_errors=True)
+        return False
+
+
+def _store_orig_build_cache(
+    key: str,
+    orig: Path,
+    home_orig: Path,
+    log_path: Path,
+    *,
+    max_entries: int = ORIG_BUILD_CACHE_MAX,
+) -> None:
+    """Atomically store a built `orig` tree under `0o700` cache dir and enforce LRU limit."""
+    staging: Path | None = None
+    try:
+        cache_root = paths.orig_build_cache()
+        runner.private_dir(cache_root.parent)
+        runner.private_dir(cache_root)
+        target = cache_root / key
+        staging = runner.private_dir(
+            cache_root / f".tmp-{key[:12]}-{os.getpid()}-{time.time_ns()}"
+        )
+        shutil.copytree(orig, staging / "orig", symlinks=True)
+        if home_orig.is_dir() and not home_orig.is_symlink():
+            shutil.copytree(home_orig, staging / "home-orig", symlinks=True)
+        if log_path.is_file() and not log_path.is_symlink():
+            shutil.copy2(log_path, staging / "build-orig.log")
+        staging.chmod(0o700)
+        if target.exists() or target.is_symlink():
+            shutil.rmtree(staging, ignore_errors=True)
+            staging = None
+            if target.is_dir() and not target.is_symlink():
+                os.utime(target, None)
+        else:
+            os.replace(staging, target)
+            staging = None
+            os.utime(target, None)
+        _prune_orig_build_cache(cache_root, max_entries)
+    except OSError:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _prune_orig_build_cache(cache_root: Path, max_entries: int) -> None:
+    """Keep only the `max_entries` most-recently-used cache entries under `cache_root`."""
+    if max_entries < 0 or not cache_root.is_dir():
+        return
+    entries = [
+        p
+        for p in cache_root.iterdir()
+        if not p.name.startswith(".") and p.is_dir() and not p.is_symlink()
+    ]
+    if len(entries) <= max_entries:
+        return
+    entries.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    for stale in entries[max_entries:]:
+        shutil.rmtree(stale, ignore_errors=True)

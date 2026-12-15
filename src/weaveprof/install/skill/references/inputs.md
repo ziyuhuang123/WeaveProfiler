@@ -70,6 +70,7 @@ the tested kernel itself before `wp.run` (rule 3).
 | `env` | `{}` | extra environment variables for build and run (e.g., `CUDA_VISIBLE_DEVICES`, rendezvous ports) |
 | `tolerance` | bitwise | optional `{"rtol": ..., "atol": ...}` approved by the user |
 | `timeout_s` | `600` | per-run timeout in seconds after the tested process starts |
+| `build_timeout_s` | `max(timeout_s, 600)` | per-build timeout in seconds (cleans up build process group on timeout) |
 | `binary` | auto | specify only if wp finds multiple candidate binaries |
 
 Pass sensitive values via `env`, never as command-line arguments. Put GPU locks
@@ -140,6 +141,7 @@ Optional environment variables:
   single-GPU jobs run concurrently on one host.
 - `WEAVEPROF_MARK_TIMEOUT_S`: multi-GPU profiler start synchronization timeout
   in seconds (default `120`, cap `600`).
+- `WEAVEPROF_NO_BUILD_CACHE`: set to `1` to bypass cached unchanged original builds.
 
 Before entering a restricted GPU lock, you can pre-build `wp_runonce` outside
 the lock to verify the C compiler and CUDA headers:

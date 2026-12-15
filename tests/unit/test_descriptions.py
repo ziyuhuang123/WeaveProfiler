@@ -600,6 +600,7 @@ def test_the_engines_own_paths_follow_the_home_they_are_asked_under(monkeypatch,
     assert paths.runs() == custom / "runs"
     assert paths.seal_key() == custom / "seal.key"
     assert paths.drawing_cache() == custom / "drawing-cache"
+    assert paths.orig_build_cache() == custom / "cache" / "orig"
     assert paths.left_by_a_call(None) == (custom,)
     assert paths.left_by_a_call(tmp_path / "out") == (custom, tmp_path / "out")
 

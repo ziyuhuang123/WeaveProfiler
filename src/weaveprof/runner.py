@@ -45,6 +45,31 @@ _COPY_IGNORE = (".git", ".venv", "__pycache__", "node_modules", ".pytest_cache",
 # Between `wrap` and the program: record the actual start time and process group.
 _STARTER = 'echo "$$" > "$0"; exec "$@"'
 _GRACE_S = 10  # grace period after SIGTERM before SIGKILL
+DEFAULT_BUILD_TIMEOUT_S = 600
+
+
+class BuildTimeoutError(TimeoutError):
+    """Raised when `runner.build()` exceeds its build timeout and kills its process group."""
+
+    def __init__(self, timeout_s: int, command: str, log: Path) -> None:
+        super().__init__(f"build timed out after {timeout_s}s: {command}")
+        self.timeout_s = timeout_s
+        self.command = command
+        self.log = log
+
+
+def effective_build_timeout_s(spec: RunSpec) -> int:
+    """Resolve effective build timeout: `spec.build_timeout_s` or `max(spec.timeout_s, 600)`."""
+    if spec.build_timeout_s is not None:
+        return spec.build_timeout_s
+    return max(spec.timeout_s, DEFAULT_BUILD_TIMEOUT_S)
+
+
+def build_env_fingerprint(spec: RunSpec) -> dict[str, str]:
+    """Normalized build environment (excluding ephemeral HOME/TMPDIR) for cache keying."""
+    env = {name: value for name, value in os.environ.items() if _allowed(name)}
+    merged = env | dict(spec.env)
+    return {k: merged[k] for k in sorted(merged) if k not in ("HOME", "TMPDIR")}
 
 
 def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> Path:
@@ -93,24 +118,49 @@ def private_dir(path: Path) -> Path:
 
 
 def build(copy_dir: Path, spec: RunSpec, log: Path) -> int:
-    """Run `spec.build` shell commands in order at the copy root; return first non-zero exit."""
+    """Run `spec.build` shell commands in order at the copy root; return first non-zero exit.
+
+    Each command runs in its own process group (`start_new_session=True`) under a shared
+    timeout (`effective_build_timeout_s(spec)`). On timeout, the entire process group is
+    terminated cleanly and `BuildTimeoutError` is raised.
+    """
     env = _environment(spec, copy_dir, {})
     shell = shutil.which("bash") or "/bin/sh"
+    timeout_s = effective_build_timeout_s(spec)
+    deadline = time.monotonic() + timeout_s
     with log.open("a") as out:
         for command in spec.build:
             out.write(f"$ {command}\n")
             out.flush()
-            done = subprocess.run(
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                out.write(f"[build timed out after {timeout_s}s]\n")
+                out.flush()
+                raise BuildTimeoutError(timeout_s, command, log)
+            process = subprocess.Popen(
                 [shell, "-c", command],
                 cwd=copy_dir,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
-            if done.returncode != 0:
-                out.write(f"[exit status {done.returncode}]\n")
-                return done.returncode
+            groups = {process.pid}
+            try:
+                returncode = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                _stop(process, groups)
+                _signal(groups, signal.SIGKILL)
+                process.wait()
+                out.write(f"[build timed out after {timeout_s}s]\n")
+                out.flush()
+                raise BuildTimeoutError(timeout_s, command, log) from None
+            finally:
+                _signal(groups, signal.SIGKILL)
+            if returncode != 0:
+                out.write(f"[exit status {returncode}]\n")
+                return returncode
     return 0
 
 

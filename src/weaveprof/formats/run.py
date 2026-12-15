@@ -42,6 +42,8 @@ class RunSpec(Strict):
     tolerance: Tolerance | None = None
     # Longest one run may take, counted from when the tested process starts.
     timeout_s: int = Field(default=600, gt=0)
+    # Longest a build pass may take in seconds; absent defaults to max(timeout_s, 600).
+    build_timeout_s: int | None = Field(default=None, gt=0)
     # Only needed when the engine finds several candidate binaries.
     binary: str | None = None
 
