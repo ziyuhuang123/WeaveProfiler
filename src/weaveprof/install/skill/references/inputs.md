@@ -47,7 +47,7 @@ def worker(rank: int, world: int) -> None:
     dist.init_process_group("nccl", rank=rank, world_size=world)
     inputs, out = prepare_tensors(rank)
     dist.barrier()  # align ranks before wp.run to reduce startup-skew drift
-    wp.run(lambda: launch_kernel(*inputs, out), outputs={"out": out})
+    wp.run(lambda: launch_kernel(*inputs, out), outputs={"out": out}, sync=dist.barrier)
     dist.destroy_process_group()
 
 if __name__ == "__main__":
@@ -55,10 +55,11 @@ if __name__ == "__main__":
     mp.spawn(worker, args=(n,), nprocs=n)
 ```
 
-Call `dist.barrier()` right before `wp.run(...)` so all ranks enter timed passes
-together. For very short kernels (especially after cold compilation), a brief
-unrelated GPU warm-up before `wp.run` can stabilize GPU clocks — never launch
-the tested kernel itself before `wp.run` (rule 3).
+Call `dist.barrier()` right before `wp.run(...)` and optionally pass `sync=dist.barrier`
+so ranks align before each timed call (outside the measured kernel duration). For very
+short kernels (especially after cold compilation), a brief unrelated GPU warm-up before
+`wp.run` can stabilize GPU clocks — never launch the tested kernel itself before `wp.run`
+(rule 3).
 
 ## `run.json`
 

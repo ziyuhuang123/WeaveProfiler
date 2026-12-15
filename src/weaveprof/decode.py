@@ -550,7 +550,8 @@ def summarize(
     return {name: metric(facts) for name, metric in METRICS.items()}
 
 
-ALIGN_LIMIT_PCT = 1.0  # beyond this, the curves are not placed on the records' axis (PR 14)
+ALIGN_LIMIT_PCT = 1.0  # beyond max(1%, 10 us), curves are not placed on the records' axis
+ALIGN_LIMIT_NS = 10_000  # 10 us absolute alignment floor for short kernels
 
 
 def align_hardware(
@@ -563,8 +564,8 @@ def align_hardware(
     on the collector's clock. The two differ by a constant: the kernel's start on the
     collector's clock is taken as the first warp's start. How well that holds is
     checked at the other end: the kernel's duration against the records' window. Beyond
-    ALIGN_LIMIT_PCT of the kernel's duration the samples are not placed, and why is said.
-    Nothing is stretched, only moved.
+    max(ALIGN_LIMIT_PCT of the kernel's duration, ALIGN_LIMIT_NS) the samples are not
+    placed, and why is said. Nothing is stretched, only moved.
     """
     block: dict[str, Any] = {"available": False, "source": source}
     if samples is None:
@@ -576,13 +577,18 @@ def align_hardware(
     start, end = window_ns
     span = end - start
     last = float(timeline.warps["end"].max()) if len(timeline.warps) else 0.0
-    error = abs(span - last) / span * 100 if span > 0 else float("inf")
+    diff_ns = abs(span - last)
+    error = diff_ns / span * 100 if span > 0 else float("inf")
+    limit_ns = max(span * ALIGN_LIMIT_PCT / 100.0, float(ALIGN_LIMIT_NS)) if span > 0 else 0.0
     block["alignment_error_pct"] = round(error, 3)
-    if error > ALIGN_LIMIT_PCT:
+    if span <= 0 or diff_ns > limit_ns:
+        limit_us = ALIGN_LIMIT_NS / 1e3
         block["why"] = (
-            f"the records' window and the kernel's duration differ by {error:.2f}% of the "
-            f"kernel's duration, more than {ALIGN_LIMIT_PCT:g}%: the curves are not placed"
+            f"the records' window and the kernel's duration differ by {error:.2f}% "
+            f"({diff_ns / 1e3:.1f} us), more than max({ALIGN_LIMIT_PCT:g}%, {limit_us:g} us): "
+            "the curves are not placed"
         )
+        block["_alignment_failed"] = True
         return None, block
     t = samples["time"] - start
     inside = (t >= 0) & (t <= span)

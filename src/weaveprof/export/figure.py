@@ -2151,7 +2151,7 @@ def _draw(
         sub_parts.append(arch)
     sub_parts.append(f"{n_sms_disp} SMs × {wpc} warps/CTA")
     sub_parts.append(f"{_total_software_events(timeline):,} software events")
-    if hw_freq_hz and hw_freq_hz > 0:
+    if has_hw and hw_freq_hz and hw_freq_hz > 0:
         sub_parts.append(f"{hw_freq_hz / 1000:.0f} kHz HW metrics")
     subtitle = " · ".join(sub_parts)
 

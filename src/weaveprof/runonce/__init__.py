@@ -43,16 +43,27 @@ class RunOnceError(RuntimeError):
     """Error raised when the run-once helper cannot execute a planned step."""
 
 
-def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
+def run(
+    call: Callable[[], None],
+    outputs: Mapping[str, Any],
+    *,
+    sync: Callable[[], None] | None = None,
+) -> None:
     """Execute `call` according to the engine's plan and persist per-process results.
 
     `call` must launch the target kernel with no synchronization, timing, or device
     selection of its own. `outputs` maps names to contiguous GPU arrays (PyTorch
     tensors or objects implementing `__cuda_array_interface__`).
+
+    For multi-GPU workloads, call `dist.barrier()` before `wp.run(...)` and optionally
+    pass `sync=dist.barrier` so `sync()` runs before each timed `call()` outside the
+    measured kernel duration.
     """
     global _ran
     if _ran:
         raise RunOnceError("wp.run was called a second time in this process; call it once")
+    if sync is not None and not callable(sync):
+        raise RunOnceError("sync must be a callable taking no arguments")
     plan = _plan()
     bad = [name for name in outputs if not _OUTPUT_NAME.fullmatch(str(name))]
     if bad:
@@ -85,7 +96,7 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
             result["buffer_at"] = hex(core.base())
             _write_status(out, "mapped")
         for number in range(1, plan["calls"] + 1):
-            _one_call(call, outputs, plan, core, out, number, result)
+            _one_call(call, outputs, plan, core, out, number, result, sync=sync)
         _write_status(out, "done")
     except BaseException as error:
         result["error"] = f"{type(error).__name__}: {error}"
@@ -194,11 +205,36 @@ def _acquire_lock(fd: int, phase: str, timeout_s: float | None = None) -> None:
             time.sleep(_MARK_POLL_S)
 
 
+_WORLD_SIZE_ENVS = (
+    "WORLD_SIZE",
+    "LOCAL_WORLD_SIZE",
+    "OMPI_COMM_WORLD_SIZE",
+    "PMI_SIZE",
+    "SLURM_NTASKS",
+)
+
+
+def _expected_processes(out_root: Path) -> int:
+    """Resolve expected sibling process count from launcher env vars, else `process-*` count."""
+    observed = len(list(out_root.glob("process-*")))
+    for var in _WORLD_SIZE_ENVS:
+        raw = os.environ.get(var)
+        if not raw:
+            continue
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            continue
+        if value >= 1:
+            return max(value, observed)
+    return max(1, observed)
+
+
 def _serialized_mark(plan: dict, core: "_Core", start: bool) -> None:
     """Serialize cuProfilerStart/Stop across sibling processes to prevent CUPTI races."""
     out_root = Path(plan["out_dir"])
     lock_path = out_root / "mark.lock"
-    expected = max(1, len(list(out_root.glob("process-*"))))
+    expected = _expected_processes(out_root)
     phase = "start" if start else "stop"
     timeout_s = _mark_timeout(plan)
     if not start:
@@ -216,7 +252,17 @@ def _serialized_mark(plan: dict, core: "_Core", start: bool) -> None:
         _wait_barrier(out_root, "mark.start.*", expected, phase, timeout_s)
 
 
-def _one_call(call, outputs, plan, core, out: Path, number: int, result: dict) -> None:
+def _one_call(
+    call,
+    outputs,
+    plan,
+    core,
+    out: Path,
+    number: int,
+    result: dict,
+    *,
+    sync: Callable[[], None] | None = None,
+) -> None:
     if plan.get("buffer_bytes"):
         core.zero()
     first, last = plan.get("mark_calls") or (None, None)
@@ -224,6 +270,9 @@ def _one_call(call, outputs, plan, core, out: Path, number: int, result: dict) -
     if number == first:
         _write_status(out, f"call_{number}_mark_start")
         _serialized_mark(plan, core, True)
+    if sync is not None:
+        sync()
+        core.sync(f"after sync before call {number}")
     _write_status(out, f"call_{number}_exec")
     start = time.perf_counter_ns()
     call()

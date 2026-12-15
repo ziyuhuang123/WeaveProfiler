@@ -775,6 +775,59 @@ class _Call:
             kernel=kernel,
         )
         results = [check(evidence) for check in checks.CHECKS]
+        overhead_res = next((r for r in results if r.check == Check.OVERHEAD), None)
+        if overhead_res is not None and _is_orig_drift_only(overhead_res):
+            retry_orig_plan = RunPlan(calls=WARMUP + TIMED, mark_calls=timed.mark_calls)
+            retry_inst_plan = RunPlan(
+                calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size
+            )
+            r1 = self._run(
+                orig, spec, retry_orig_plan, "run1-orig-retry", platform, traced, original=True
+            )
+            r3 = self._run(
+                inst, spec, retry_inst_plan, "run3-inst-retry", platform, traced, original=False
+            )
+            r4 = self._run(
+                inst, spec, retry_inst_plan, "run4-inst-retry", platform, traced, original=False
+            )
+            r5 = self._run(
+                orig, spec, retry_orig_plan, "run5-orig-retry", platform, traced, original=True
+            )
+            retry_runs = [r1, r3, r4, r5]
+            if traced:
+                retry_names = (kernel[0].name, kernel[1].name, kernel[1].name, kernel[0].name)
+                retry_runs, retry_extra = _with_kernel_times(
+                    retry_runs, retry_names, probe, run_names=_RETRY_TIMED_RUN_NAMES
+                )
+                extra = [*extra, *retry_extra]
+            retry_evidence = checks.Evidence(
+                probe=probe,
+                plan=plan,
+                tolerance=spec.tolerance,
+                warmup=WARMUP,
+                original=(retry_runs[0][0], retry_runs[3][0]),
+                instrumented=(retry_runs[1][0], retry_runs[2][0]),
+                records=timelines,
+                platform=platform,
+                kernel=kernel,
+            )
+            retried = checks.overhead(retry_evidence)
+            initial_drift = overhead_res.summary.get("orig_drift_pct")
+            retried_summary = {
+                **retried.summary,
+                "drift_retried": True,
+                "initial_orig_drift_pct": initial_drift,
+            }
+            retried = checks.CheckResult(
+                retried.check, retried.passed, retried_summary, retried.problems, retried.next
+            )
+            results = [retried if r.check == Check.OVERHEAD else r for r in results]
+            run1, run3, run4, run5 = retry_runs
+            self.notices.append(
+                f"original baseline drifted ({initial_drift}%) on initial timing runs; "
+                "retried once with an interleaved timing round without rebuilding "
+                f"({'stabilized' if retried.passed else 'still outside limit'})"
+            )
         problems = [p for r in results if not r.passed for p in r.problems] + extra
         self.failed = tuple(
             dict.fromkeys([r.check for r in results if not r.passed] + [p.check for p in extra])
@@ -808,27 +861,30 @@ class _Call:
         display_notice = _display_gpu_notice(
             gpu_order, primary_gpu, hardware_rows, timelines, valid_spans=valid_spans
         )
-        if display_notice is not None:
-            self.notices.append(display_notice)
         draw_order = [primary_gpu, *(g for g in gpu_order if g != primary_gpu)]
         draw_timelines = [timelines[g] for g in draw_order]
         trace_timelines = [timelines[g] for g in gpu_order]
         shown = select(draw_timelines, Selection(None, None))
         arch = (kernel[1].arch or None) or (platform.archs[0] if platform.archs else None)
-        no_picture = self._draw(
-            draw_timelines,
-            probe,
-            run6[1],
-            shown,
-            platform,
-            hardware_rows,
-            flags,
-            arch=arch,
-            chosen_gpu=primary_gpu,
-        )
-        if no_picture is not None:
-            problems = [*problems, no_picture]
         code = _code(problems) if problems else ExitCode.PASS
+        no_picture: Problem | None = None
+        if code == ExitCode.PASS:
+            if display_notice is not None:
+                self.notices.append(display_notice)
+            no_picture = self._draw(
+                draw_timelines,
+                probe,
+                run6[1],
+                shown,
+                platform,
+                hardware_rows,
+                flags,
+                arch=arch,
+                chosen_gpu=primary_gpu,
+            )
+            if no_picture is not None:
+                problems = [*problems, no_picture]
+                code = _code(problems)
         if not self.failed:
             for gpu, p in run6[0].items():
                 name = records_name(None if len(timelines) == 1 else gpu)
@@ -1508,6 +1564,21 @@ def _final_constants(
 
 
 _TIMED_RUN_NAMES = ("run1-orig", "run3-inst", "run4-inst", "run5-orig")
+_RETRY_TIMED_RUN_NAMES = (
+    "run1-orig-retry",
+    "run3-inst-retry",
+    "run4-inst-retry",
+    "run5-orig-retry",
+)
+
+
+def _is_orig_drift_only(result: checks.CheckResult) -> bool:
+    """True when the overhead check failed solely due to original baseline drift."""
+    return (
+        not result.passed
+        and bool(result.problems)
+        and all(p.measured.get("reason") == "orig_drift" for p in result.problems)
+    )
 
 
 def _with_kernel_times(
@@ -1927,13 +1998,14 @@ def _alignment_omission_notice(gpu: str, alignment_error_pct: Any) -> str:
     err = float(alignment_error_pct)
     if not math.isfinite(err):
         err_text = f"{err}%"
-    elif err > 1.0:
+    elif err > decode.ALIGN_LIMIT_PCT:
         err_text = f"{err:.3f}%"
     else:
-        err_text = ">1.000%"
+        err_text = f">{decode.ALIGN_LIMIT_PCT:.3f}%"
+    limit_us = decode.ALIGN_LIMIT_NS / 1e3
     return (
         f"hardware curves omitted on GPU {gpu}: records window and kernel duration differ by "
-        f"{err_text} (exceeds 1% alignment limit)"
+        f"{err_text} (exceeds max({decode.ALIGN_LIMIT_PCT:g}%, {limit_us:g} us) alignment limit)"
     )
 
 
@@ -1973,16 +2045,13 @@ def _hardware_env_failures(
     first_only: bool,
 ) -> list[str]:
     """Reasons hardware collection failed `Check.ENVIRONMENT` (excludes deliberate skips)."""
+    _ = first_only
     reasons = [
         b.get("why") or "hardware curves were not collected"
         for _, b in hardware_rows.values()
         if b.get("not_collected") or b.get("_launch_missing")
     ]
-    if (
-        not reasons
-        and first_only
-        and not any(aligned is not None for aligned, _ in hardware_rows.values())
-    ):
+    if not reasons and not any(aligned is not None for aligned, _ in hardware_rows.values()):
         reasons = [
             b.get("why") or "hardware curves are not available"
             for aligned, b in hardware_rows.values()

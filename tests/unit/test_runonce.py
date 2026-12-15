@@ -647,3 +647,80 @@ def test_a_driver_without_a_function_is_reported_not_a_crash(tmp_path):
     assert done.returncode == 0, done.stderr
     assert done.stdout.count("libcuda.so.1 has no cuCtxGetCurrent") == 2
     assert "cuGetErrorName" not in done.stderr
+
+
+def test_wp_run_sync_callback_runs_before_each_call_outside_timing(planned, tmp_path):
+    """Optional `sync` callback runs before every `call` (not counted in call_us) and validates."""
+    import time
+
+    core = planned(calls=3, mark_calls=[2, 3])
+    events: list[str] = []
+
+    def barrier():
+        events.append("sync_cb")
+        core.done.append("sync_cb")
+        time.sleep(0.01)
+
+    def kernel_call():
+        events.append("call")
+        core.done.append("call")
+
+    runonce.run(kernel_call, outputs={}, sync=barrier)
+    assert events == ["sync_cb", "call", "sync_cb", "call", "sync_cb", "call"]
+    # sync_cb runs after mark start on call 2, followed by core.sync before timing starts.
+    m_start = core.done.index("mark start")
+    assert core.done[m_start : m_start + 4] == ["mark start", "sync_cb", "sync", "call"]
+    _, result = result_of(tmp_path)
+    # 10 ms sleep in sync must NOT be billed to call_us.
+    assert all(us < 5_000.0 for us in result["call_us"]), result["call_us"]
+
+
+def test_wp_run_rejects_non_callable_sync(planned):
+    planned(calls=1)
+    with pytest.raises(RunOnceError, match="callable"):
+        runonce.run(lambda: None, outputs={}, sync="not-callable")  # type: ignore[arg-type]
+    # Failed validation must not consume the single-call guard.
+    runonce.run(lambda: None, outputs={})
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    ["WORLD_SIZE", "LOCAL_WORLD_SIZE", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "SLURM_NTASKS"],
+)
+def test_serialized_mark_reads_expected_processes_from_launcher_env(
+    tmp_path, monkeypatch, env_var
+):
+    """Launcher env vars determine expected rank count even before sibling process-* dirs exist."""
+    for var in runonce._WORLD_SIZE_ENVS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(env_var, "2")
+    out_root = tmp_path / "out"
+    (out_root / "process-1").mkdir(parents=True)  # sibling process-2 has NOT started yet!
+    assert runonce._expected_processes(out_root) == 2
+
+    plan = {"out_dir": str(out_root), "mark_timeout_s": 0.05}
+    monkeypatch.setattr(runonce, "_MARK_POLL_S", 0.005)
+    monkeypatch.setattr(runonce, "_MARK_SETTLE_S", 0.0)
+    with pytest.raises(RunOnceError, match=r"start barrier \(1/2 arrived\)"):
+        runonce._serialized_mark(plan, FakeCore(), True)
+
+
+def test_expected_processes_falls_back_to_process_dirs_and_never_undercounts(tmp_path, monkeypatch):
+    """Without valid launcher env vars, fallback to process-* count; never undercount observed."""
+    for var in runonce._WORLD_SIZE_ENVS:
+        monkeypatch.delenv(var, raising=False)
+    out_root = tmp_path / "out"
+    (out_root / "process-1").mkdir(parents=True)
+    (out_root / "process-2").mkdir(parents=True)
+    assert runonce._expected_processes(out_root) == 2
+
+    # Invalid / non-positive env values are ignored.
+    monkeypatch.setenv("WORLD_SIZE", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "abc")
+    assert runonce._expected_processes(out_root) == 2
+
+    # If a launcher sets SLURM_NTASKS=1 but 2 local process-* dirs exist, never undercount.
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.setenv("SLURM_NTASKS", "1")
+    assert runonce._expected_processes(out_root) == 2

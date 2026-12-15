@@ -584,13 +584,14 @@ def test_overhead_beyond_the_limit_fails_with_feedback_and_keeps_no_records(call
     assert result.code == ExitCode.AGENT_CAN_FIX and result.failed == (Check.OVERHEAD,)
     feedback = json.loads((out / "feedback.json").read_text())
     assert feedback["problems"][0]["check"] == "overhead" and feedback["next"]
-    assert (out / "summary.json").exists() and (out / "overview.png").exists()
+    assert (out / "summary.json").exists() and not (out / "overview.png").exists()
     assert not (out / "records.bin").exists()
 
 
 def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(call, monkeypatch):
-    """No silent downgrade and no early stop: software timeline, figure, and summary are
-    written, and exit code 2 reports why hardware counters were unavailable."""
+    """No silent downgrade and no early stop: software summary and feedback are written,
+    overview.png is not drawn on failure, and exit code 2 reports why hardware counters
+    were unavailable."""
     source, inputs, out, _ = call
     why = "sudo is not available"
 
@@ -607,7 +608,7 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     assert summary["env"]["hardware"] == {"mode": "sudo"}
     assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
     assert all(c["pass"] for c in summary["checks"].values())
-    assert (out / "overview.png").exists() and not (out / "records.bin").exists()
+    assert not (out / "overview.png").exists() and not (out / "records.bin").exists()
 
 
 def test_hardware_off_says_so_and_changes_nothing(call):
@@ -1150,7 +1151,7 @@ def test_sudo_mode_passes_sudo_cleanup_true_to_capture_read(call, monkeypatch):
 
 def test_sudo_run6_failure_falls_back_to_software_timeline_with_code_2(call, monkeypatch):
     """If run 6 fails under HardwareMode.SUDO, pipeline retries run 6 without hardware,
-    produces software summary and overview.png, and exits code 2 (`who: user`)."""
+    writes software summary without overview.png, and exits code 2 (`who: user`)."""
     source, inputs, out, _ = call
     monkeypatch.setattr(
         pipeline.capture,
@@ -1182,14 +1183,14 @@ def test_sudo_run6_failure_falls_back_to_software_timeline_with_code_2(call, mon
     summary = json.loads((out / "summary.json").read_text())
     assert summary["per_gpu"][0]["hardware"]["available"] is False
     assert "run 6 with the hardware counters failed" in summary["per_gpu"][0]["hardware"]["why"]
-    assert (out / "overview.png").exists()
+    assert not (out / "overview.png").exists()
 
 
 @pytest.mark.parametrize("mode", [HardwareMode.SUDO, HardwareMode.DIRECT])
 def test_hardware_export_failure_falls_back_once_to_software_timeline(call, monkeypatch, mode):
     """When run 6's tested program succeeds (exit 0) but collector export/read fails,
     raw is cleaned up, pipeline falls back once to the software timeline, keeps the
-    reason, figure, and summary, and returns code 2."""
+    reason and summary without overview.png, and returns code 2."""
     source, inputs, out, _ = call
     monkeypatch.setattr(
         pipeline.capture,
@@ -1234,7 +1235,7 @@ def test_hardware_export_failure_falls_back_once_to_software_timeline(call, monk
     hw_block = summary["per_gpu"][0]["hardware"]
     assert hw_block["available"] is False
     assert "CalledProcessError" in hw_block["why"] and "export boom" in hw_block["why"]
-    assert (out / "overview.png").exists()
+    assert not (out / "overview.png").exists()
     feedback = json.loads((out / "feedback.json").read_text())
     assert feedback["code"] == 2
     hw_problem = next(p for p in feedback["problems"] if p["check"] == "environment")
@@ -1742,7 +1743,7 @@ def test_low_freq_retry_export_failure_falls_back_to_software_timeline_and_clean
     summary = json.loads((out / "summary.json").read_text())
     assert summary["per_gpu"][0]["hardware"]["available"] is False
     assert "lowfreq export boom" in summary["per_gpu"][0]["hardware"]["why"]
-    assert (out / "overview.png").exists()
+    assert not (out / "overview.png").exists()
 
 
 def test_hw_devices_first_multi_gpu_passes_primary_only_and_retries_if_primary_misses(
@@ -1977,7 +1978,7 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert summary_ok["per_gpu"][1]["hardware"]["available"] is True
 
     # 2. Initial run loses target launch on label "1" -> Check.ENVIRONMENT, NO low-freq retry,
-    #    figure picks label "1" and shows launch-missing reason (not first-only skip).
+    #    no overview.png drawn on failure, summary reports launch-missing reason on label "1".
     seen_runs.clear()
     draw_calls.clear()
 
@@ -1992,9 +1993,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert Check.ENVIRONMENT in res_nol.failed
     assert [n for n in seen_runs if n.startswith("run6-")] == ["run6-record"]
     no_launch_why = "the profiled launch is not in the collector's trace"
-    assert draw_calls[-1][0] == ["1", "0"]
-    assert draw_calls[-1][1]["hardware"] is None
-    assert draw_calls[-1][1]["hardware_why"] == no_launch_why
+    assert draw_calls == []
+    assert not (out.parent / "lbl1-nolaunch" / "overview.png").exists()
     summary_nol = json.loads((out.parent / "lbl1-nolaunch" / "summary.json").read_text())
     assert_no_internal_keys(summary_nol)
     assert summary_nol["per_gpu"][0]["hardware"]["why"] == pipeline._FIRST_ONLY_WHY
@@ -2004,7 +2004,7 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert any(no_launch_why in p["what"] for p in feedback_nol["problems"])
 
     # 3. Initial miss at 50 kHz retries once at 20 kHz, then retry loses target launch on label "1"
-    #    -> Check.ENVIRONMENT, figure picks label "1" and shows launch-missing reason.
+    #    -> Check.ENVIRONMENT, no overview.png drawn on failure.
     seen_runs.clear()
     draw_calls.clear()
 
@@ -2025,21 +2025,20 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
         "run6-record",
         "run6-record-lowfreq",
     ]
-    assert draw_calls[-1][0] == ["1", "0"]
-    assert draw_calls[-1][1]["hw_freq_hz"] == 20000
-    assert draw_calls[-1][1]["hardware_why"] == no_launch_why
+    assert draw_calls == []
+    assert not (out.parent / "lbl1-retrylost" / "overview.png").exists()
     summary_rl = json.loads((out.parent / "lbl1-retrylost" / "summary.json").read_text())
     assert_no_internal_keys(summary_rl)
     assert summary_rl["per_gpu"][1]["hardware"]["why"] == no_launch_why
 
-    # 4. Clock skew (>1%) on label "1" -> NO low-freq retry (distinct from zero-sample), still
-    #    fails Check.ENVIRONMENT because no GPU has usable curves, figure shows skew reason.
+    # 4. Clock skew (>max(1%, 10 us)) on label "1" -> NO low-freq retry, fails Check.ENVIRONMENT
+    #    because no GPU has usable curves, and draws no overview.png.
     seen_runs.clear()
     draw_calls.clear()
 
     def read_skew(platform, out_dir, sudo_cleanup=False):
         cap = _make_hw_capture(procs_of(out_dir), 50000, in_window=True, sampled_indices={1})
-        cap.kernels["end"][1] += 500
+        cap.kernels["end"][1] += 20_000
         return cap
 
     monkeypatch.setattr(pipeline.capture, "read", read_skew)
@@ -2047,10 +2046,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert (res_sk.code, res_sk.who) == (ExitCode.STOP, "user")
     assert Check.ENVIRONMENT in res_sk.failed
     assert [n for n in seen_runs if n.startswith("run6-")] == ["run6-record"]
-    assert draw_calls[-1][0] == ["1", "0"]
-    assert draw_calls[-1][1]["hardware"] is None
-    assert "not placed" in draw_calls[-1][1]["hardware_why"]
-    assert "primary GPU only by default" not in draw_calls[-1][1]["hardware_why"]
+    assert draw_calls == []
+    assert not (out.parent / "lbl1-skew" / "overview.png").exists()
     summary_sk = json.loads((out.parent / "lbl1-skew" / "summary.json").read_text())
     assert_no_internal_keys(summary_sk)
     assert summary_sk["per_gpu"][1]["hardware"]["alignment_error_pct"] > 1.0
@@ -2107,10 +2104,10 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
             assert "not_collected" not in hw
             assert not any(k.startswith("_") for k in hw)
 
-    # 1. Single-GPU direct clock skew -> code 2, Check.ENVIRONMENT, NO low-freq retry.
+    # 1. Single-GPU direct clock skew (>max(1%, 10 us)) -> code 2, Check.ENVIRONMENT, NO figure.
     def read_single_skew(platform, out_dir, sudo_cleanup=False):
         cap = _make_hw_capture(procs_of(out_dir), 50000, in_window=True, sampled_indices={0})
-        cap.kernels["end"][0] += 500
+        cap.kernels["end"][0] += 20_000
         return cap
 
     monkeypatch.setattr(pipeline.capture, "read", read_single_skew)
@@ -2119,8 +2116,8 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
     assert (res_skew.code, res_skew.who) == (ExitCode.STOP, "user")
     assert Check.ENVIRONMENT in res_skew.failed
     assert [n for n in seen_runs if n.startswith("run6-")] == ["run6-record"]
-    assert draw_calls[-1]["hardware"] is None
-    assert "not placed" in draw_calls[-1]["hardware_why"]
+    assert draw_calls == []
+    assert not (out_skew / "overview.png").exists()
     assert not (out_skew / pipeline.TRACE).exists()
     assert not (out_skew / pipeline.RECORDS).exists()
     assert not (out_skew / "seal.json").exists()
@@ -2131,7 +2128,7 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
     feedback_skew = json.loads((out_skew / "feedback.json").read_text())
     assert any("not placed" in p["what"] for p in feedback_skew["problems"])
 
-    # 2. Single-GPU miss at 50 kHz -> retries once at 20 kHz, hits skew -> code 2.
+    # 2. Single-GPU miss at 50 kHz -> retries once at 20 kHz, hits skew -> code 2, NO figure.
     seen_runs.clear()
     draw_calls.clear()
 
@@ -2141,7 +2138,7 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
             procs_of(out_dir), 20000 if low else 50000, in_window=low, sampled_indices={0}
         )
         if low:
-            cap.kernels["end"][0] += 500
+            cap.kernels["end"][0] += 20_000
         return cap
 
     monkeypatch.setattr(pipeline.capture, "read", read_single_retry_skew)
@@ -2153,9 +2150,8 @@ def test_hw_devices_first_single_gpu_skew_retry_skew_and_aligned_control(call, m
         "run6-record",
         "run6-record-lowfreq",
     ]
-    assert draw_calls[-1]["hw_freq_hz"] == 20000
-    assert draw_calls[-1]["hardware"] is None
-    assert "not placed" in draw_calls[-1]["hardware_why"]
+    assert draw_calls == []
+    assert not (out_rskew / "overview.png").exists()
     assert not (out_rskew / pipeline.TRACE).exists()
     assert not (out_rskew / pipeline.RECORDS).exists()
     assert not (out_rskew / "seal.json").exists()
@@ -3385,10 +3381,11 @@ def test_profile_forwards_observed_mangled_symbols_to_compiled_kernel_disambigua
 
 
 def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(call, monkeypatch):
-    """P1-4: when hardware curves are omitted due to >1% alignment error, both
-    summary.json['notices'] and ProfileResult.notices explicitly report the mismatch."""
+    """Short kernels within the 10 us alignment floor align and pass; true misalignment beyond
+    max(1%, 10 us) blocks with Check.ENVIRONMENT (code 2), emits no overview.png, and surfaces
+    3-decimal alignment notices."""
     source, inputs, out, _ = call
-    # Explicit WEAVEPROF_HW_DEVICES=all so >1% alignment skew yields code=0 with omitted curves.
+    # Explicit WEAVEPROF_HW_DEVICES=all to verify true misalignment blocks even in `all` mode.
     run_cfg = json.loads((inputs / "run.json").read_text())
     run_cfg["env"] = {"WEAVEPROF_HW_DEVICES": "all"}
     (inputs / "run.json").write_text(json.dumps(run_cfg))
@@ -3409,66 +3406,60 @@ def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(
             (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
         return outcome
 
-    def read_skewed(platform, out_dir, sudo_cleanup=False):
+    # 1. Short kernel (~2 us) with 52 ns diff (~2.5%, <= 10 us floor) -> aligns & passes!
+    def read_short_ok(platform, out_dir, sudo_cleanup=False):
         loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         cap = _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
-        # Stretch kernel window by ~2.5% (>1% limit) so align_hardware omits curves.
         cap.kernels["end"][0] += 52
         return cap
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner)
-    monkeypatch.setattr(pipeline.capture, "read", read_skewed)
+    monkeypatch.setattr(pipeline.capture, "read", read_short_ok)
 
-    dest = out.parent / "align-omit"
-    res = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest)
-    assert res.code == ExitCode.PASS, res.error
-    summary = json.loads((dest / "summary.json").read_text())
-    assert summary["per_gpu"][0]["hardware"]["available"] is False
-    assert summary["per_gpu"][0]["hardware"]["alignment_error_pct"] > 1.0
-    def has_omission_notice(ns: list[str] | tuple[str, ...]) -> bool:
-        return any(
-            "hardware curves omitted on GPU 0:" in n
-            and "%" in n
-            and "exceeds 1% alignment limit" in n
-            for n in ns
-        )
+    dest_ok = out.parent / "align-short-ok"
+    res_ok = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest_ok)
+    assert res_ok.code == ExitCode.PASS, res_ok.error
+    summary_ok = json.loads((dest_ok / "summary.json").read_text())
+    assert summary_ok["per_gpu"][0]["hardware"]["available"] is True
+    assert (dest_ok / "overview.png").exists()
 
-    assert has_omission_notice(summary["notices"])
-    assert has_omission_notice(res.notices)
-    assert has_omission_notice(json.loads(res.line())["notices"])
-
-    # Boundary precision check: 100000 ns vs 101001 ns -> alignment_error_pct == 1.001%.
-    # Notice must report "1.001%" and must NOT contain a contradictory "1.00%".
+    # 2. Boundary precision check for notice helper.
     notice_1001 = pipeline._alignment_omission_notice("0", 1.001)
     assert "1.001%" in notice_1001 and "1.00%" not in notice_1001
-    assert "exceeds 1% alignment limit" in notice_1001
+    assert "alignment limit" in notice_1001
     notice_tiny = pipeline._alignment_omission_notice("0", 1.0)
     assert ">1.000%" in notice_tiny and "1.00%" not in notice_tiny
 
-    # End-to-end 1.001% boundary via pipeline.profile (100000 ns kernel vs 101001 ns timeline).
+    # 3. End-to-end 1.001% boundary above 10 us floor (2,000,000 ns kernel vs 2,020,020 ns timeline)
+    #    -> blocks with Check.ENVIRONMENT (code 2), writes NO overview.png, emits 1.001% notice.
     real_read_tl = pipeline.decode.read_timeline
 
     def stretch_tl_1001(path, final, plan_arg):
         tl = real_read_tl(path, final, plan_arg)
         warps = tl.warps.copy()
         warps["start"] = 0.0
-        warps["end"] = 101_001.0
+        warps["end"] = 2_020_020.0
         return type(tl)(**{**tl.__dict__, "warps": warps})
 
-    def read_window_100k(platform, out_dir, sudo_cleanup=False):
+    def read_window_2m(platform, out_dir, sudo_cleanup=False):
         loaded = [json.loads((p / "result.json").read_text()) for p in out_dir.glob("process-*")]
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         cap = _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
-        cap.kernels["end"][0] = cap.kernels["start"][0] + 100_000
+        cap.kernels["end"][0] = cap.kernels["start"][0] + 2_000_000
         return cap
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", stretch_tl_1001)
-    monkeypatch.setattr(pipeline.capture, "read", read_window_100k)
+    monkeypatch.setattr(pipeline.capture, "read", read_window_2m)
     dest_1001 = out.parent / "align-omit-1001"
     res_1001 = pipeline.profile(source, inputs, HardwareMode.DIRECT, dest_1001)
-    assert res_1001.code == ExitCode.PASS, res_1001.error
+    assert (res_1001.code, res_1001.who) == (ExitCode.STOP, "user")
+    assert Check.ENVIRONMENT in res_1001.failed
+    assert not (dest_1001 / "overview.png").exists()
+    assert not (dest_1001 / pipeline.TRACE).exists()
+    assert not (dest_1001 / "seal.json").exists()
     summary_1001 = json.loads((dest_1001 / "summary.json").read_text())
+    assert summary_1001["per_gpu"][0]["hardware"]["available"] is False
     assert summary_1001["per_gpu"][0]["hardware"]["alignment_error_pct"] == 1.001
     for ns in (
         summary_1001["notices"],
@@ -3678,3 +3669,85 @@ def test_plan_inputs_offline_validation_diff_errors_and_strict_read_only(
     assert {
         str(p.relative_to(source)): p.read_bytes() for p in sorted(source.rglob("*")) if p.is_file()
     } == src_before
+
+
+def test_overhead_drift_retries_once_without_rebuilding_and_blocks_figure_if_still_unstable(
+    call, monkeypatch
+):
+    """When original baseline drifts past max(5%, 5 us), pipeline runs one extra interleaved
+    timing round without rebuilding; passing retry draws overview.png, persistent drift stops
+    with code 2 and produces no overview.png."""
+    source, inputs, out, _ = call
+    real_build = pipeline.runner.build
+    real_run = pipeline.runner.run
+
+    def run_with_schedule(us_by_run: dict[str, float], dest: Path):
+        builds: list[str] = []
+        runs_seen: list[str] = []
+
+        def spy_build(copy_dir, spec, log):
+            builds.append(copy_dir.name)
+            return real_build(copy_dir, spec, log)
+
+        def tuned_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+            runs_seen.append(out_dir.name)
+            outcome = real_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+            override = us_by_run.get(out_dir.name)
+            if override is not None:
+                for proc in outcome.processes:
+                    proc["call_us"] = [500.0] * 3 + [override] * (plan.calls - 3)
+            return outcome
+
+        monkeypatch.setattr(pipeline.runner, "build", spy_build)
+        monkeypatch.setattr(pipeline.runner, "run", tuned_run)
+        result = pipeline.profile(source, inputs, HardwareMode.OFF, dest)
+        return result, builds, runs_seen
+
+    # 1. Transient drift (+15% / +15 us) stabilizes on retry -> PASS, 3 builds only, figure drawn.
+    res_ok, builds_ok, runs_ok = run_with_schedule(
+        {
+            "run1-orig": 100.0,
+            "run5-orig": 115.0,
+            "run1-orig-retry": 100.0,
+            "run3-inst-retry": 102.0,
+            "run4-inst-retry": 102.0,
+            "run5-orig-retry": 101.0,
+        },
+        out.parent / "drift-recover",
+    )
+    assert res_ok.code == ExitCode.PASS, res_ok.error
+    assert len(builds_ok) == 3  # orig, inst-counting, inst-final — NO rebuild on retry
+    assert runs_ok[-4:] == [
+        "run1-orig-retry",
+        "run3-inst-retry",
+        "run4-inst-retry",
+        "run5-orig-retry",
+    ]
+    summary_ok = json.loads((out.parent / "drift-recover" / "summary.json").read_text())
+    assert summary_ok["checks"]["overhead"]["drift_retried"] is True
+    assert summary_ok["checks"]["overhead"]["initial_orig_drift_pct"] == 15.0
+    assert any("without rebuilding" in n for n in summary_ok["notices"])
+    assert (out.parent / "drift-recover" / "overview.png").exists()
+
+    # 2. Persistent drift on retry too -> code 2, Check.OVERHEAD failed, NO figure/trace/seal.
+    res_bad, builds_bad, runs_bad = run_with_schedule(
+        {
+            "run1-orig": 100.0,
+            "run5-orig": 115.0,
+            "run1-orig-retry": 100.0,
+            "run3-inst-retry": 102.0,
+            "run4-inst-retry": 102.0,
+            "run5-orig-retry": 116.0,
+        },
+        out.parent / "drift-persist",
+    )
+    assert (res_bad.code, res_bad.who) == (ExitCode.STOP, "user")
+    assert Check.OVERHEAD in res_bad.failed
+    assert len(builds_bad) == 3
+    assert runs_bad.count("run1-orig-retry") == 1  # retried at most once
+    assert not (out.parent / "drift-persist" / "overview.png").exists()
+    assert not (out.parent / "drift-persist" / pipeline.TRACE).exists()
+    assert not (out.parent / "drift-persist" / "seal.json").exists()
+    summary_bad = json.loads((out.parent / "drift-persist" / "summary.json").read_text())
+    assert summary_bad["checks"]["overhead"]["drift_retried"] is True
+    assert summary_bad["checks"]["overhead"]["pass"] is False

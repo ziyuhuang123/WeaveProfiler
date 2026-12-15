@@ -624,14 +624,35 @@ def test_hardware_samples_are_moved_onto_the_records_axis_within_the_kernel():
 
 
 def test_a_kernel_whose_duration_disagrees_with_the_records_gets_no_curves():
-    """Beyond 1% of the kernel's duration the two clocks are not trusted to line up."""
+    """Beyond max(1% of kernel duration, 10 us) the two clocks are not trusted to line up;
+    short kernels within the 10 us absolute floor still align."""
     t = decode.timeline_of(two_warps(), 2, PLAN)
     last = int(t.warps["end"].max())
-    samples = np.zeros(3, HW)
-    aligned, block = decode.align_hardware(t, (0, int(last * 1.05)), samples, "s")
+    # Short kernel (last=200 ns) with 10 ns diff (5% > 1%, but 10 ns <= 10 us floor) -> aligns!
+    short_samples = np.zeros(3, HW)
+    short_samples["time"] = [0, 100, 200]
+    short_samples["tensor_active_pct"] = 42.0
+    short_aligned, short_block = decode.align_hardware(t, (0, last + 10), short_samples, "s")
+    assert short_aligned is not None and short_block["available"]
+
+    # Short kernel exceeding the 10 us absolute floor (diff = 20 us > 10 us) -> rejected!
+    aligned, block = decode.align_hardware(t, (0, last + 20_000), short_samples, "s")
     assert aligned is None and not block["available"]
-    assert 4.0 < block["alignment_error_pct"] < 5.0 and "not placed" in block["why"]
-    assert decode.align_hardware(t, None, samples, "s")[1]["why"].startswith("the profiled")
+    assert block["alignment_error_pct"] > 1.0 and "not placed" in block["why"]
+    assert block["_alignment_failed"] is True
+
+    # Long kernel (2 ms) exceeding 1% (diff = 100 us > max(20 us, 10 us)) -> rejected!
+    long_warps = t.warps.copy()
+    long_warps["start"] = 0.0
+    long_warps["end"] = 2_000_000.0
+    long_t = type(t)(**{**t.__dict__, "warps": long_warps})
+    long_aligned, long_block = decode.align_hardware(
+        long_t, (0, 2_100_000), short_samples, "s"
+    )
+    assert long_aligned is None and not long_block["available"]
+    assert 4.0 < long_block["alignment_error_pct"] < 5.0 and "not placed" in long_block["why"]
+
+    assert decode.align_hardware(t, None, short_samples, "s")[1]["why"].startswith("the profiled")
     assert decode.align_hardware(t, (0, last), None, "s")[1]["why"].startswith("no hardware")
 
 

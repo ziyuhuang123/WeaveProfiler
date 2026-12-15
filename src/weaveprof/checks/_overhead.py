@@ -23,6 +23,8 @@ LIMIT_PCT = 10.0  # how far the kernel's time may move either way (Spec 4.4)
 # How far the original's two runs may differ before nothing is judged: half the limit,
 # so that its drift can move the verdict by at most that much.
 DRIFT_LIMIT_PCT = LIMIT_PCT / 2
+# Absolute floor (us) below which short-kernel original drift is treated as jitter.
+DRIFT_FLOOR_US = 5.0
 
 
 @_blocking
@@ -52,6 +54,7 @@ def overhead(evidence: Evidence) -> _Found:
     summary = {
         "limit_pct": LIMIT_PCT,
         "drift_limit_pct": DRIFT_LIMIT_PCT,
+        "drift_floor_us": DRIFT_FLOOR_US,
         "basis": basis,
         "overhead_pct": worst["overhead_pct"],
         "orig_drift_pct": drift["orig_drift_pct"],
@@ -75,19 +78,28 @@ def overhead(evidence: Evidence) -> _Found:
             [problem],
             "Stop and check why the original build recorded a 0 us duration.",
         )
-    if abs(drift["orig_drift_pct"]) > DRIFT_LIMIT_PCT:
+    drifted = [row for row in by_gpu.values() if _exceeds_drift(row)]
+    if drifted:
+        drift = max(drifted, key=lambda row: abs(row["orig_drift_pct"]))
+        drift_us = abs(float(drift["orig_medians_us"][1]) - float(drift["orig_medians_us"][0]))
         varies = "the kernel varies" if basis == "kernel" else "the calls vary"
         how_much = (
             "the kernel itself varies" if basis == "kernel" else "the timed calls themselves vary"
         )
         problem = _problem(
             Check.OVERHEAD,
-            f"the original's two runs differ by {drift['orig_drift_pct']:+.1f}%, more than "
-            f"±{DRIFT_LIMIT_PCT:g}% (half the limit): {varies} too much to measure "
-            "the probes' cost",
+            f"the original's two runs differ by {drift['orig_drift_pct']:+.1f}% "
+            f"({drift_us:.1f} us), more than ±{DRIFT_LIMIT_PCT:g}% and {DRIFT_FLOOR_US:g} us "
+            f"(half the limit): {varies} too much to measure the probes' cost",
             Action.NONE,
             "user",
-            measured={"by_gpu": by_gpu, "basis": basis},
+            measured={
+                "by_gpu": by_gpu,
+                "basis": basis,
+                "reason": "orig_drift",
+                "orig_drift_us": round(drift_us, 3),
+                "drift_floor_us": DRIFT_FLOOR_US,
+            },
         )
         then = f"Stop and show the user how much {how_much}."
         if _asymmetric_multi_gpu_drift(by_gpu, drift["orig_drift_pct"]):
@@ -134,6 +146,13 @@ _MULTI_GPU_DRIFT_HINT = (
 )
 
 
+def _exceeds_drift(row: Mapping[str, Any]) -> bool:
+    """True when original drift exceeds both the relative (%) and absolute (us) floors."""
+    medians = row["orig_medians_us"]
+    abs_diff_us = abs(float(medians[1]) - float(medians[0]))
+    return abs(float(row["orig_drift_pct"])) > DRIFT_LIMIT_PCT and abs_diff_us > DRIFT_FLOOR_US
+
+
 def _asymmetric_multi_gpu_drift(
     by_gpu: Mapping[str, Mapping[str, Any]], worst_drift: float
 ) -> bool:
@@ -144,7 +163,7 @@ def _asymmetric_multi_gpu_drift(
     stable_limit = DRIFT_LIMIT_PCT / 2
     drifts = [float(row["orig_drift_pct"]) for row in by_gpu.values()]
     has_stable = any(abs(d) <= stable_limit for d in drifts)
-    has_out_of_limit = any(abs(d) > DRIFT_LIMIT_PCT for d in drifts)
+    has_out_of_limit = any(_exceeds_drift(row) for row in by_gpu.values())
     non_stable = [d for d in drifts if abs(d) > stable_limit]
     return bool(
         has_stable

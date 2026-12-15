@@ -495,6 +495,7 @@ def test_overhead_within_the_limit_passes_on_the_call_basis(tmp_path):
         "pass": True,
         "limit_pct": 10.0,
         "drift_limit_pct": 5.0,
+        "drift_floor_us": 5.0,
         "basis": "call",
         "overhead_pct": 2.5,  # the median of 16 x 105 and 16 x 100 is 102.5
         "orig_drift_pct": 0.0,
@@ -1307,13 +1308,13 @@ def test_overhead_drift_wording_distinguishes_call_vs_kernel_and_records_per_run
     assert gpu_call["orig_medians_us"] == [100.125, 106.25]
     assert gpu_call["inst_medians_us"] == [101.5, 102.75]
 
-    # 2. Kernel-basis drift > 5%: wording keeps kernel variance; both by_gpu & call_by_gpu have
-    # per-run medians.
+    # 2. Kernel-basis drift > 5% and > 5 us: wording keeps kernel variance; both by_gpu &
+    # call_by_gpu have per-run medians.
     base = evidence(tmp_path / "kern_drift")
     runs = (*base.original, *base.instrumented)
     traced_runs = [
         {g: dataclasses_replace(p, kernel_ns=np.full(16, ns)) for g, p in run.items()}
-        for run, ns in zip(runs, (50_125, 53_250, 50_500, 51_250), strict=True)
+        for run, ns in zip(runs, (100_125, 106_250, 100_500, 101_250), strict=True)
     ]
     kern_ev = dataclasses_replace(
         base, original=tuple(traced_runs[:2]), instrumented=tuple(traced_runs[2:])
@@ -1323,11 +1324,40 @@ def test_overhead_drift_wording_distinguishes_call_vs_kernel_and_records_per_run
     (p_kern,) = kern_drift.problems
     assert "the kernel varies too much to measure the probes' cost" in p_kern.what
     assert "the kernel itself varies" in kern_drift.next
-    assert kern_drift.summary["by_gpu"]["0"]["orig_medians_us"] == [50.125, 53.25]
-    assert kern_drift.summary["by_gpu"]["0"]["inst_medians_us"] == [50.5, 51.25]
+    assert kern_drift.summary["by_gpu"]["0"]["orig_medians_us"] == [100.125, 106.25]
+    assert kern_drift.summary["by_gpu"]["0"]["inst_medians_us"] == [100.5, 101.25]
     assert kern_drift.summary["call_by_gpu"]["0"]["orig_medians_us"] == [100.0, 100.0]
 
-    # 3. Strict ±5% drift and ±10% overhead boundaries remain unchanged.
+    # 3. Short-kernel absolute drift floor (5 us): >5% relative drift within 5 us passes;
+    # exceeding both >5% and >5 us fails with reason='orig_drift'.
+    short_ok = checks.overhead(
+        evidence(
+            tmp_path / "short_ok",
+            times={
+                1: CALLS[:3] + [72.0] * 16,
+                5: CALLS[:3] + [76.0] * 16,  # +5.56%, but abs diff 4.0 us <= 5.0 us floor
+                3: CALLS[:3] + [74.0] * 16,
+                4: CALLS[:3] + [74.0] * 16,
+            },
+        )
+    )
+    assert short_ok.passed
+    short_bad = checks.overhead(
+        evidence(
+            tmp_path / "short_bad",
+            times={
+                1: CALLS[:3] + [72.0] * 16,
+                5: CALLS[:3] + [78.0] * 16,  # +8.33% and abs diff 6.0 us > 5.0 us floor
+                3: CALLS[:3] + [74.0] * 16,
+                4: CALLS[:3] + [74.0] * 16,
+            },
+        )
+    )
+    assert not short_bad.passed
+    assert short_bad.problems[0].measured["reason"] == "orig_drift"
+    assert short_bad.problems[0].measured["orig_drift_us"] == 6.0
+
+    # 4. Strict ±5% drift (above 5 us) and ±10% overhead boundaries remain enforced.
     at_drift = checks.overhead(evidence(tmp_path / "d5", times={5: CALLS[:3] + [105.0] * 16}))
     assert at_drift.passed
     over_drift = checks.overhead(evidence(tmp_path / "d51", times={5: CALLS[:3] + [105.1] * 16}))

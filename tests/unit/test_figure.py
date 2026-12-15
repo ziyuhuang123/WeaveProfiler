@@ -1416,3 +1416,24 @@ def test_figure_write_returns_zoom_cta_and_reason_when_panel_d_present_and_empty
         [tl_sparse], PROBE, None, shown_sparse, tmp_path / "sparse.png", sm_count=4
     )
     assert meta_sparse == {}
+
+
+def test_subtitle_omits_hw_freq_when_no_hardware_curves_are_plotted(tmp_path):
+    """Subtitle appends `kHz HW metrics` only when valid hardware curves are actually plotted."""
+    pytest.importorskip("matplotlib")
+
+    tl = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([tl], Selection(None, None))
+    panels = figure.layout(tl, PROBE, shown, sm_count=2)
+    info = figure._draw(
+        panels,
+        tl,
+        PROBE,
+        None,
+        tmp_path / "no_hw_subtitle.png",
+        hardware=None,
+        hardware_why="not collected",
+        hw_freq_hz=200_000,
+    )
+    assert "HW metrics" not in info["subtitle"]
+    assert "200 kHz" not in info["subtitle"]
