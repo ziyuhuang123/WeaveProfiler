@@ -22,7 +22,7 @@ L3 Capability package converting decoded `Timeline` and aligned `CaptureData` in
 
 - **Pure layout vs rendering**: keep `layout()` pure-data (tested without drawing) and `write()` at 200 DPI across four panels plus a bottom hardware summary card:
   - Panel A: aligned hardware utilization curves (never synthesize curves when hardware samples are absent or unaligned).
-  - Panel B: all-SM stage waterfall (`PANEL_B_IMG_W = 2000`).
+  - Panel B: all-SM stage waterfall (`PANEL_B_IMG_W = 2000`) with white horizontal per-SM row separators (and slightly wider tick-group breaks) rendered above the raster so dense multi-SM plots keep every physical SM visually distinct while preserving `panel.raster.shape == (n_sms, PANEL_B_IMG_W, 3)`.
   - Panel C: representative SM timeline across three explicit regimes:
     1. Unfolded per-warp rows when `places * warps_per_cta <= PANEL_C_FOLD_THRESHOLD` (`24`), with role labels and async depth strips.
     2. Folded per-CTA staircase (`scope="per_cta_summary"`, `CTA {id}`, 1 CTA per row sorted by `(start, end, cta)`) when `places * warps_per_cta > 24` and `cta_count <= PANEL_C_PER_CTA_MAX` (`16`), making concurrent and trailing CTAs visually unmistakable without collapsing rows.
