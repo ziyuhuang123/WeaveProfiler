@@ -36,6 +36,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -54,6 +55,7 @@ from weaveprof.formats.artifacts import (
     FIGURE,
     INPUT,
     LOGS,
+    POWER,
     RECORDS,
     SUMMARY,
     TRACE,
@@ -560,6 +562,53 @@ def _lock_broken(file: Path, error: OSError) -> RuntimeError:
     )
 
 
+@contextmanager
+def _power_capture(vendor: Any):
+    """Sample board power around one run; failures are recorded, never raised."""
+    box: dict[str, Any] = {"data": None, "why": None}
+    sampler: Any = None
+    try:
+        factory = getattr(vendor, "power_sampler", None)
+        if not callable(factory):
+            raise RuntimeError("the platform backend provides no board power sampler")
+        sampler = factory()
+        if sampler is None:
+            raise RuntimeError("the platform backend offers no power sensor")
+        if getattr(sampler, "why", None):
+            raise RuntimeError(str(sampler.why).removeprefix("not available: "))
+        sampler.start()
+    except Exception as error:  # noqa: BLE001 - optional sensor must not fail a run
+        box["why"] = f"not available: {type(error).__name__}: {error}"
+        sampler = None
+    try:
+        yield box
+    finally:
+        if sampler is not None:
+            try:
+                box["data"] = sampler.stop()
+                if box["data"] is None:
+                    why = getattr(sampler, "why", None)
+                    box["why"] = str(why) if why else "not available: no power samples read"
+            except Exception as error:  # noqa: BLE001
+                box["why"] = f"not available: {type(error).__name__}: {error}"
+
+
+def _recorded_window(data, mangled, pid, probe, timeline, marked_calls, recorded_offset):
+    """Collector window of the recorded launch (same marked-call choice as hardware)."""
+    windows, launch = capture.profiled_windows(data, mangled, pid), probe.launch or 0
+    if marked_calls <= 1:
+        return windows[launch] if 0 <= launch < len(windows) else None
+    offset = marked_calls - 1 if recorded_offset is None else recorded_offset
+    per_call = _expected_launches_per_call(timeline)
+    if per_call is None and len(windows) >= marked_calls and len(windows) % marked_calls == 0:
+        per_call = len(windows) // marked_calls
+    if per_call is None or len(windows) != marked_calls * per_call:
+        return None
+    if 0 <= launch < per_call and 0 <= offset < marked_calls:
+        return windows[offset * per_call + launch]
+    return None
+
+
 class _Call:
     """State for one profile call across its build, run, decode, check, and export steps."""
 
@@ -581,6 +630,7 @@ class _Call:
         self.collector_program: dict[str, str | None] | None = None
         self.hardware_measured: dict[str, Any] = {}
         self.figure_meta: dict[str, Any] = {}
+        self._power_box: dict[str, Any] = {"data": None, "why": "not available: run 6 did not run"}
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -766,6 +816,13 @@ class _Call:
                     who="user",
                 )
             )
+        power_rows, power_summary, power_payload = self._power(
+            run6, self._power_box, timelines, kernel[1].name, probe,
+            marked_calls=marked_calls, recorded_offset=recorded_offset,
+        )
+        if power_payload is not None:
+            (self.artifacts / POWER).write_text(json.dumps(power_payload, indent=1))
+            power_summary["raw_file"] = POWER
         evidence = checks.Evidence(
             probe=probe,
             plan=plan,
@@ -832,6 +889,11 @@ class _Call:
                         f"hardware alignment confidence is low on GPU {gpu}{detail}: "
                         "software timeline is valid, interpret hardware correlation with caution"
                     )
+        for gpu in gpu_order:
+            aligned_power, pblock = power_rows.get(gpu, (None, {}))
+            why_power = str(pblock.get("why") or "")
+            if aligned_power is None and why_power and not why_power.startswith("not available"):
+                self.notices.append(f"power curve omitted on GPU {gpu}: {why_power}")
         valid_spans = {
             g: span
             for g in gpu_order
@@ -870,6 +932,7 @@ class _Call:
             arch=arch,
             chosen_gpu=primary_gpu,
             diagnostic_grade=diagnostic_grade,
+            power_rows=power_rows,
         )
         if no_picture is not None:
             problems = [*problems, no_picture]
@@ -904,6 +967,7 @@ class _Call:
             figure_meta=self.figure_meta,
             spill=spill,
             gpu_summaries=gpu_summaries,
+            power_summary=power_summary,
         )
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
@@ -929,6 +993,7 @@ class _Call:
         arch: str | None = None,
         chosen_gpu: str | None = None,
         diagnostic_grade: str | None = None,
+        power_rows: dict | None = None,
     ) -> Problem | None:
         """Render overview.png, or log the full traceback and return a user-facing Problem."""
         keys = sorted(hardware_rows, key=int)
@@ -938,6 +1003,7 @@ class _Call:
             else _choose_display_gpu(keys, hardware_rows)
         )
         hw_aligned, hw_block = hardware_rows[chosen]
+        power_aligned, power_block = (power_rows or {}).get(chosen, (None, {}))
         hardware_alignment_note: str | None = None
         if hw_aligned is not None and hw_block.get("alignment_confidence") == "low":
             err = hw_block.get("alignment_error_pct")
@@ -970,6 +1036,9 @@ class _Call:
                 gpu_index=int(chosen) if str(chosen).isdigit() else 0,
                 diagnostic_grade=diagnostic_grade,
                 hardware_alignment_note=hardware_alignment_note,
+                power=power_aligned, power_source=power_block.get("source"),
+                power_interval_s=power_block.get("sample_interval_s"),
+                power_limit_kind=power_block.get("limit_kind"),
             )
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
@@ -1028,6 +1097,68 @@ class _Call:
             "the tool inserted.",
         )
 
+    def _power(self, run6, power_box, timelines, mangled, probe, *, marked_calls=1,
+               recorded_offset=None):
+        """Align board-power samples to each GPU's kernel window and build audit data."""
+        processes, data = run6
+        power_data = power_box.get("data")
+        summary: dict[str, Any] = {"available": False, "source": None, "sample_interval_s": None,
+                                   "stage": "run6", "gpus": {}, "raw_file": None}
+        rows: dict[str, tuple[Any, dict[str, Any]]] = {}
+        if power_data is None:
+            why = power_box.get("why") or "not available: no board power samples were collected"
+            summary["why"] = why
+            unavailable = (None, {"available": False, "why": why})
+            return {gpu: unavailable for gpu in timelines}, summary, None
+        mono = getattr(data, "session_start_mono_ns", None)
+        unix = getattr(data, "session_start_unix_ns", None)
+        summary.update(source=power_data.source, sample_interval_s=power_data.interval_s,
+                       collector_session_start_mono_ns=mono,
+                       collector_session_start_unix_ns=unix, sensor_note=power_data.note)
+        matched: dict[str, Any] = {}
+        for gpu, timeline in timelines.items():
+            result = processes[gpu].result if gpu in processes else {}
+            uuid = _norm_uuid((result.get("device") or {}).get("uuid"))
+            key = next((k for k in power_data.samples if uuid and _norm_uuid(k) == uuid), None)
+            if key is None:
+                why = ("no power curve: this GPU's physical UUID was not recorded" if not uuid
+                       else "no power curve: no board power samples for this GPU's UUID")
+                aligned = None
+                block = {"available": False, "source": power_data.source,
+                         "sample_interval_s": power_data.interval_s, "why": why}
+            else:
+                matched[key] = power_data.samples[key]
+                window = None
+                if data is not None and "pid" in result:
+                    window = _recorded_window(data, mangled, int(result["pid"]), probe, timeline,
+                                              marked_calls, recorded_offset)
+                aligned, block = decode.align_power(
+                    timeline, window, power_data.samples[key], source=power_data.source,
+                    interval_s=power_data.interval_s, session_start_mono_ns=mono,
+                    session_start_unix_ns=unix)
+                block["limit_kind"] = power_data.limit_kinds.get(key)
+            rows[gpu] = (aligned, block)
+            summary["gpus"][gpu] = {k: v for k, v in block.items() if not str(k).startswith("_")}
+        summary["available"] = any(aligned is not None for aligned, _ in rows.values())
+        if not matched:
+            return rows, summary, None
+        devices = []
+        for key, samples in matched.items():
+            raw = [{"mono_ns": int(r["mono_ns"]), "unix_ns": int(r["unix_ns"]),
+                    "power_w": float(r["power_w"]) if math.isfinite(r["power_w"]) else None,
+                    "power_limit_w": float(r["power_limit_w"])
+                    if math.isfinite(r["power_limit_w"]) else None} for r in samples]
+            devices.append({"gpu_uuid": key, "gpu_name": power_data.names.get(key),
+                            "sample_count": len(samples), "samples": raw})
+        payload = {"schema": 1, "source": power_data.source,
+                   "sample_interval_s": power_data.interval_s, "stage": "run6",
+                   "sensor_note": power_data.note, "host": socket.gethostname(),
+                   "collector_clock": {"session_start_mono_ns": mono,
+                                       "session_start_unix_ns": unix,
+                                       "table": "TARGET_INFO_SESSION_START_TIME"},
+                   "devices": devices, "gpus": summary["gpus"]}
+        return rows, summary, payload
+
     def _run(
         self,
         copy: Path,
@@ -1056,8 +1187,14 @@ class _Call:
         raw_dir = out_dir / capture.RAW_DIR
         sudo_cleanup = mode == HardwareMode.SUDO
         entered_read = False
+        sample_power = plan.record_call == RECORD_CALL and (traced or mode != HardwareMode.OFF)
         try:
-            outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+            if sample_power:
+                with _power_capture(vendor_of(platform)) as power:
+                    outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+                self._power_box = power
+            else:
+                outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
             self._keep(out_dir / "run.log", f"{name}.log")
 
             data = None
@@ -1287,6 +1424,7 @@ class _Call:
         figure_meta: Mapping[str, Any] | None = None,
         spill: Mapping[str, Any] | None = None,
         gpu_summaries: Mapping[str, Mapping[str, Any]] | None = None,
+        power_summary: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
@@ -1439,6 +1577,7 @@ class _Call:
             "flags": list(flags),
             **({"spill": dict(spill)} if spill is not None else {}),
             **({"diagnostic_quality": diag_quality} if diag_quality is not None else {}),
+            **({"power": dict(power_summary)} if power_summary is not None else {}),
             "not_done": list(NOT_DONE),
             "notices": self.notices,
             "inputs": {

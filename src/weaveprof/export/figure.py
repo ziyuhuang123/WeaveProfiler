@@ -74,6 +74,8 @@ ZOOM_CAP_ITERS = 32
 ZOOM_SINGLE_CTA_CAP_THRESHOLD = 48
 ZOOM_ACCENT = "#B81D56"  # crisp publication crimson-magenta for synchronized zoom highlight
 ZOOM_FILL = "#FCE7F0"
+POWER_STRIP_H_IN = 0.95
+POWER_COLOR = "#B42318"
 
 ASYNC_PIN_COLOR = "#2B6B46"
 ASYNC_RAIL_BG = "#F4F6F8"
@@ -299,7 +301,9 @@ def write(
     device_name: str | None = None, arch: str | None = None, hw_freq_hz: int | None = None,
     n_gpus: int = 1, zoom_window: tuple[float, float] | None = None, gpu_index: int = 0,
     requested: Selection | None = None, diagnostic_grade: str | None = None,
-    hardware_alignment_note: str | None = None,
+    hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
+    power_source: str | None = None, power_interval_s: float | None = None,
+    power_limit_kind: str | None = None,
 ) -> dict[str, Any]:
     """Write overview.png at 200 DPI and return structured panel metadata."""
     if not timelines:
@@ -321,6 +325,8 @@ def write(
         curves=curves, device_name=device_name, arch=arch, hw_freq_hz=eff_freq,
         n_gpus=max(int(n_gpus), len(timelines)), gpu_index=int(gpu_index),
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
+        power=power, power_source=power_source, power_interval_s=power_interval_s,
+        power_limit_kind=power_limit_kind,
     )
     return _build_figure_metadata(panels, shown, requested=requested)
 
@@ -3242,6 +3248,8 @@ def _draw(
     curves: Sequence[Any] = (), device_name: str | None = None, arch: str | None = None,
     hw_freq_hz: int | None = None, n_gpus: int = 1, gpu_index: int = 0,
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
+    power: np.ndarray | None = None, power_source: str | None = None,
+    power_interval_s: float | None = None, power_limit_kind: str | None = None,
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 200 DPI."""
     _cache_chosen()
@@ -3254,6 +3262,8 @@ def _draw(
     panel_b = panels[0]
     plotted_hw = _prepare_hardware_curves(hardware, curves, span=panel_b.span)
     has_hw = bool(plotted_hw)
+    plotted_power = _prepare_power_strip(power)
+    has_power = plotted_power is not None
     zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
     has_async_depth = any(
         d > 0 for p in panels for s in p.async_strips for _, _, d in s.segments
@@ -3327,7 +3337,10 @@ def _draw(
     header_in += 0.27 * len(leg1_rows) + 0.14 + (0.40 if has_async_legend else 0.0)
     header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
 
-    panel_heights: list[float] = [2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))]
+    base_a_h = 2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
+    panel_heights: list[float] = [
+        base_a_h + (POWER_STRIP_H_IN if has_power else 0.0)
+    ]
     for p in panels:
         if p.kind == "sm_waterfall":
             panel_heights.append(max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40)))
@@ -3351,7 +3364,17 @@ def _draw(
         bottom=footer_in / fig_h, hspace=gap_in / max(sum(panel_heights) / len(panel_heights), 0.5),
     )
 
-    ax_a = figure.add_subplot(gs[0])
+    ax_power = None
+    if has_power:
+        a_gs = gs[0].subgridspec(
+            2, 1, height_ratios=[base_a_h, POWER_STRIP_H_IN], hspace=0.22
+        )
+        ax_a = figure.add_subplot(a_gs[0])
+        ax_power = figure.add_subplot(a_gs[1], sharex=ax_a)
+        ax_a.tick_params(labelbottom=False)
+        ax_power.tick_params(labelbottom=True)
+    else:
+        ax_a = figure.add_subplot(gs[0])
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
     for idx, p in enumerate(panels, start=1):
         if p.kind == "sm_waterfall":
@@ -3457,6 +3480,10 @@ def _draw(
                 style="italic" if i > 0 else "normal", transform=ax_a.transAxes,
             ))
 
+    if has_power:
+        _draw_power_strip(ax_power, plotted_power, panel_b.span, power_source,
+                          power_interval_s, power_limit_kind)
+
     # --- Panels B, C, D ---
     plot_w_px = _estimate_plot_width_px(left_m, fig_w=fig_w, dpi=DPI)
     warp_axes: list[Any] = []
@@ -3504,6 +3531,8 @@ def _draw(
         "hw_card_drawn": has_hw,
         "hw_card_texts": hw_card_texts,
         "hw_curves": [c.name for c in plotted_hw],
+        "power_drawn": has_power,
+        "power_samples": int(len(plotted_power[1])) if has_power else 0,
         "main_title": str(title_art.get_text()),
         "subtitle": str(sub_art.get_text()),
         "legend1_rows": len(leg1_rows),
@@ -3511,6 +3540,65 @@ def _draw(
 
     figure.savefig(path, dpi=DPI)
     return rescue
+
+
+def _prepare_power_strip(
+    power: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return `(time_us, power_w, power_limit_w)` for real finite samples, if drawable."""
+    names = power.dtype.names or () if power is not None else ()
+    if not {"time", "power_w"} <= set(names):
+        return None
+    watts = np.asarray(power["power_w"], dtype=np.float64)
+    limits = (np.asarray(power["power_limit_w"], dtype=np.float64)
+              if "power_limit_w" in names else np.full(len(power), np.nan))
+    finite = np.isfinite(watts)
+    if int(finite.sum()) < 2:
+        return None
+    return np.asarray(power["time"], dtype=np.float64)[finite] / 1e3, watts[finite], limits[finite]
+
+
+def _draw_power_strip(
+    ax: Any, plotted: tuple[np.ndarray, np.ndarray, np.ndarray],
+    span: tuple[float, float], source: str | None, interval_s: float | None,
+    limit_kind: str | None,
+) -> None:
+    """Draw board power (W) just below Panel A on the same kernel time axis."""
+    times_us, watts, limits = plotted
+    finite_limits = limits[np.isfinite(limits)]
+    low, high = float(np.min(watts)), float(np.max(watts))
+    if len(finite_limits):
+        high = max(high, float(np.max(finite_limits)))
+    pad = max(2.0, 0.08 * max(high - low, 1.0))
+    ax.plot(times_us, watts, color=POWER_COLOR, linewidth=1.5, marker="o", markersize=3.0,
+            markeredgewidth=0.0, label="Board power avg (W)", zorder=3)
+    if len(finite_limits):
+        limit_w = float(np.median(finite_limits))
+        label = {"enforced": "Power limit (enforced",
+                 "management": "Power config limit (management"}.get(limit_kind, "Power limit")
+        label += f", {limit_w:.0f} W)" if limit_kind in ("enforced", "management") else (
+            f" ({limit_w:.0f} W)")
+        if np.allclose(finite_limits, limit_w, rtol=0.0, atol=1e-6):
+            ax.axhline(limit_w, color="#64748B", linestyle="--", linewidth=1.15,
+                       label=label, zorder=2)
+        else:
+            ax.plot(times_us[np.isfinite(limits)], finite_limits, color="#64748B",
+                    linestyle="--", linewidth=1.15, label=label, zorder=2)
+    ax.set_ylim(max(0.0, low - pad), high + pad)
+    ax.set_xlim(*(span if span[1] > span[0] else (0.0, 1.0)))
+    ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
+    ax.set_ylabel("Power (W)", fontsize=8.2, fontweight="bold", color="#1E293B")
+    ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#94A3B8")
+    interval = f" · poll {interval_s * 1000:g} ms" if interval_s and interval_s > 0 else ""
+    sensor = f" · {source}" if source else ""
+    ax.set_title(f"(A2) Board Power (W) · {len(watts)} real samples in window{sensor}{interval}",
+                 loc="left", fontsize=8.2, fontweight="bold", color="#0F172A", pad=3)
+    ax.legend(loc="upper right", frameon=True, facecolor="#FFFFFF", edgecolor="#E2E8F0",
+              fontsize=7.4, handlelength=1.5, borderpad=0.25, labelspacing=0.25)
 
 
 def _draw_curves(

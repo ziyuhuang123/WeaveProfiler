@@ -10,6 +10,7 @@ or choosing GPUs (read from `CUDA_VISIBLE_DEVICES` inside the run).
 """
 
 import ctypes
+import math
 import os
 import pwd
 import re
@@ -18,6 +19,8 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -29,7 +32,7 @@ from weaveprof import runonce
 from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check, HardwareMode
-from weaveprof.model import CaptureData, HardwareData, Instance, Op
+from weaveprof.model import CaptureData, HardwareData, Instance, Op, PowerData
 from weaveprof.platforms.base import Gpu, HardwareCurve, Platform, Tool, UnitLimits
 
 REPORT = "collect"  # report stem in raw_dir: collect-<hex>.nsys-rep / .sqlite
@@ -39,6 +42,12 @@ HW_ENV_PREFIX = "WEAVEPROF_HW_"
 HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
 HW_DEVICES_ENV = "WEAVEPROF_HW_DEVICES"
 SMI = "nvidia-smi"
+POWER_LIB = "libnvidia-ml.so.1"
+POWER_INTERVAL_S = 0.1
+POWER_SOURCE = "NVML nvmlDeviceGetPowerUsage (driver board power average, ~1 s)"
+POWER_NOTE = "driver board-power average (~1 s documented); poll interval is not sensor resolution"
+POWER_DTYPE = np.dtype([("mono_ns", "<i8"), ("unix_ns", "<i8"), ("power_w", "<f8"),
+                        ("power_limit_w", "<f8")])
 ASK_TIMEOUT_S = 25
 VERSION = re.compile(r"\d+(?:\.\d+)+")
 TOOLS = (("compiler", "nvcc"), ("disassembler", "cuobjdump"), ("collector", "nsys"))
@@ -329,7 +338,15 @@ class Nvidia:
                 )
         kernels, names, mangled = _kernels(database)
         hardware = _hardware(database, platform, devices, frequency_hz) if devices else None
-        return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled, hardware)
+        session_mono, session_unix = _session_start(database)
+        return CaptureData(
+            "nsys cuda trace", visible_devices, kernels, names, mangled, hardware,
+            session_mono, session_unix,
+        )
+
+    def power_sampler(self) -> Any:
+        """Board-level power sampler via NVML (stdlib ctypes; unavailable never raises)."""
+        return _PowerSampler()
 
     def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
         """Check whether `nsys` (and `sudo`, if needed) can run in `mode`. Never calls `sudo`."""
@@ -1148,3 +1165,136 @@ def _kernels(database: Path) -> tuple[np.ndarray, tuple[str, ...], tuple[str, ..
     for i, (gpid, device, start, end, name, _) in enumerate(rows):
         kernels[i] = ((gpid >> 24) & 0xFFFFFF, device, start, end, index[name])
     return kernels, tuple(demangled[m] for m in mangled), mangled
+
+def _session_start(database: Path) -> tuple[int | None, int | None]:
+    """Collector session `(monotonic_ns, utc_ns)` anchor from nsys metadata, or `(None, None)`."""
+    try:
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+            found = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='TARGET_INFO_SESSION_START_TIME'"
+            ).fetchone()
+            row = found and db.execute(
+                "SELECT utcEpochNs, systemClockNs FROM TARGET_INFO_SESSION_START_TIME LIMIT 1"
+            ).fetchone()
+    except sqlite3.Error:
+        return None, None
+    if row and len(row) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in row):
+        return row[1], row[0]
+    return None, None
+
+
+def _mw(lib: Any, name: str, handle: Any) -> float:
+    fn = getattr(lib, name, None)
+    if fn is None:
+        return float("nan")
+    value = ctypes.c_uint()
+    try:
+        return value.value / 1000.0 if fn(handle, ctypes.byref(value)) == 0 else float("nan")
+    except Exception:  # noqa: BLE001 - failed query is a missing sample field
+        return float("nan")
+
+
+class _PowerSampler:
+    """Poll NVML board power usage/limit on a background thread for one run."""
+
+    def __init__(self) -> None:
+        self.source, self.interval_s = POWER_SOURCE, POWER_INTERVAL_S
+        self.why: str | None = None
+        self._lib: Any = None
+        self._devices: list[dict[str, Any]] = []
+        self._rows: dict[str, list[tuple[int, int, float, float]]] = {}
+        self._stop, self._thread, self._closed = threading.Event(), None, False
+        try:
+            self._open()
+        except Exception as error:  # noqa: BLE001 - optional sensor never fails a run
+            self.why = f"not available: {type(error).__name__}: {error}"
+            self._shutdown()
+
+    def _open(self) -> None:
+        lib = ctypes.CDLL(POWER_LIB)
+        rc = lib.nvmlInit_v2() if hasattr(lib, "nvmlInit_v2") else lib.nvmlInit()
+        if rc != 0:
+            raise RuntimeError(f"nvmlInit returned {rc}")
+        self._lib = lib
+        count = ctypes.c_uint()
+        count_fn = getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount
+        rc = count_fn(ctypes.byref(count))
+        if rc != 0 or count.value == 0:
+            raise RuntimeError(f"no readable devices (rc={rc}, count={count.value})")
+        by_index = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or (
+            lib.nvmlDeviceGetHandleByIndex
+        )
+        for index in range(count.value):
+            handle = ctypes.c_void_p()
+            if by_index(index, ctypes.byref(handle)) != 0 or not handle.value:
+                continue
+            uuid_buf, name_buf = ctypes.create_string_buffer(96), ctypes.create_string_buffer(96)
+            if lib.nvmlDeviceGetUUID(handle, uuid_buf, 96) != 0:
+                continue
+            name = name_buf.value if lib.nvmlDeviceGetName(handle, name_buf, 96) == 0 else b"GPU"
+            uuid = uuid_buf.value.decode("utf-8", "replace")
+            self._devices.append({
+                "uuid": uuid, "name": name.decode("utf-8", "replace").strip(),
+                "handle": handle, "limit_kind": "unavailable",
+            })
+            self._rows[uuid] = []
+        if not self._devices:
+            raise RuntimeError("NVML reported no usable GPU devices")
+
+    def start(self) -> None:
+        if self.why is None and self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="weaveprof-power", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            began = time.monotonic_ns()
+            for device in self._devices:
+                mono, unix = time.monotonic_ns(), time.time_ns()
+                power = _mw(self._lib, "nvmlDeviceGetPowerUsage", device["handle"])
+                limit = _mw(self._lib, "nvmlDeviceGetEnforcedPowerLimit", device["handle"])
+                if math.isfinite(limit):
+                    device["limit_kind"] = "enforced"
+                else:
+                    limit = _mw(self._lib, "nvmlDeviceGetPowerManagementLimit", device["handle"])
+                    if math.isfinite(limit):
+                        device["limit_kind"] = "management"
+                self._rows[device["uuid"]].append((mono, unix, power, limit))
+            self._stop.wait(max(0.0, self.interval_s - (time.monotonic_ns() - began) / 1e9))
+
+    def stop(self) -> PowerData | None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=max(2.0, self.interval_s * 4))
+            if self._thread.is_alive():
+                self.why = "not available: power sampler thread did not stop; NVML left open"
+                return None
+            self._thread = None
+        try:
+            samples, names, kinds = {}, {}, {}
+            for device in self._devices:
+                rows = self._rows.get(device["uuid"], [])
+                if rows:
+                    array = np.array(rows, dtype=POWER_DTYPE)
+                    if np.isfinite(array["power_w"]).any():
+                        samples[device["uuid"]], names[device["uuid"]] = array, device["name"]
+                        kinds[device["uuid"]] = device["limit_kind"]
+            if not samples and self.why is None:
+                self.why = "not available: the power sensor returned no readable samples"
+            return (
+                PowerData(self.source, self.interval_s, samples, names, kinds, POWER_NOTE)
+                if samples else None
+            )
+        finally:
+            self._shutdown()
+
+    def _shutdown(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._lib is not None:
+                try:
+                    self._lib.nvmlShutdown()
+                except Exception:  # noqa: BLE001 - shutdown failure does not invalidate samples
+                    pass
+                self._lib = None

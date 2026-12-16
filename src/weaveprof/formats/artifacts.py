@@ -28,6 +28,7 @@ SEAL = "seal.json"
 INPUT = "input"  # the copy of the input files this call actually used
 LOGS = "logs"  # build and run logs, the last lines of each
 RECORDS = "records.bin"  # one device; with several, RECORDS_MANY per device
+POWER = "power.json"  # raw board-power readouts and their alignment audit
 TRACE = "trace.perfetto-trace.gz"
 
 

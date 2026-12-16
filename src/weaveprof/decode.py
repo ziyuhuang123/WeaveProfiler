@@ -686,6 +686,83 @@ def align_hardware(
     return aligned, block
 
 
+POWER_MIN_SAMPLES = 2
+POWER_CLOCK_SKEW_LIMIT_NS = 1_000_000  # monotonic vs wall mapping limit (empirical <0.2 ms)
+
+
+def align_power(
+    timeline: Timeline, window_ns: tuple[int, int] | None, samples: np.ndarray | None, *,
+    source: str, interval_s: float, session_start_mono_ns: int | None,
+    session_start_unix_ns: int | None,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Map board-power samples via the collector session clock anchor; no interpolation."""
+    block: dict[str, Any] = {"available": False, "source": source, "sample_interval_s": interval_s}
+    if window_ns is None:
+        block["why"] = "no power curve: the profiled launch is not in the collector's trace"
+        return None, block
+    if session_start_mono_ns is None or session_start_unix_ns is None:
+        block["why"] = "no power curve: collector export has no session start clock anchor"
+        return None, block
+    if samples is None or not len(samples):
+        block["why"] = "no power curve: no power samples for this GPU"
+        return None, block
+    start, end = window_ns
+    span = float(end - start)
+    last = float(timeline.warps["end"].max()) if len(timeline.warps) else 0.0
+    error = abs(last - span) / span * 100.0 if span > 0.0 else float("inf")
+    block.update(
+        alignment_error_pct=round(error, 3), kernel_window_ns=[int(start), int(end)],
+        session_start_mono_ns=int(session_start_mono_ns),
+        session_start_unix_ns=int(session_start_unix_ns),
+    )
+    if error > ALIGN_LIMIT_PCT:
+        block["alignment_confidence"] = "rejected"
+        block["why"] = (
+            f"no power curve: records window and kernel duration differ by {error:.2f}% "
+            f"({last - span:+.0f} ns), more than {ALIGN_LIMIT_PCT:g}%: not placed"
+        )
+        return None, block
+    t_ns = samples["mono_ns"].astype(np.int64) - (int(session_start_mono_ns) + int(start))
+    end_bound = min(span, last) if last > 0.0 else span
+    inside = (t_ns >= 0) & (t_ns <= end_bound)
+    power_w = samples["power_w"].astype(np.float64)
+    usable = inside & np.isfinite(power_w)
+    n_inside, n_usable = int(inside.sum()), int(usable.sum())
+    block["samples_in_window"] = n_usable
+    if n_inside == 0:
+        block["why"] = (
+            f"no power curve: no sample in kernel window (0 to {int(end_bound)} ns); samples "
+            f"lie from {int(t_ns.min())} to {int(t_ns.max())} ns from it"
+        )
+        return None, block
+    if "unix_ns" in (samples.dtype.names or ()):
+        t_utc = samples["unix_ns"].astype(np.int64) - (int(session_start_unix_ns) + int(start))
+        skew = int(np.max(np.abs(t_utc[inside] - t_ns[inside])))
+        block["clock_mapping_skew_ns"] = skew
+        if skew > POWER_CLOCK_SKEW_LIMIT_NS:
+            block["why"] = (
+                f"no power curve: monotonic and wall sensor clocks disagree by {skew} ns, "
+                f"above the {POWER_CLOCK_SKEW_LIMIT_NS} ns alignment limit"
+            )
+            return None, block
+    if n_usable < POWER_MIN_SAMPLES:
+        block["why"] = (
+            f"no power curve: only {n_usable} readable sample(s) in kernel window "
+            f"(0 to {int(end_bound)} ns); need at least {POWER_MIN_SAMPLES}"
+        )
+        return None, block
+    keep = np.flatnonzero(usable)
+    order = keep[np.argsort(t_ns[keep], kind="stable")]
+    kept = np.zeros(n_usable, dtype=[("time", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8")])
+    kept["time"], kept["power_w"] = t_ns[order].astype(np.int64), power_w[order]
+    kept["power_limit_w"] = samples["power_limit_w"].astype(np.float64)[order]
+    block.update(
+        available=True, alignment_confidence="ok", first_sample_ns=int(kept["time"][0]),
+        last_sample_ns=int(kept["time"][-1]),
+    )
+    return kept, block
+
+
 def region_hardware(timeline: Timeline, aligned: np.ndarray) -> dict[str, dict[str, Any]]:
     """Per region: each curve's mean while the region ran (question 3 of Spec 1).
 

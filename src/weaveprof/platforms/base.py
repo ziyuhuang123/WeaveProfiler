@@ -165,3 +165,6 @@ class Vendor(Protocol):
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         """Extract compiled kernel functions, resource usage, instructions, and probe tags."""
+
+    def power_sampler(self) -> Any:
+        """Optional run-6 board-power sampler; returns None or `{why, start(), stop()}`."""

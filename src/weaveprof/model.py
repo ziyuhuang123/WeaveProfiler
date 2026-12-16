@@ -10,7 +10,7 @@ Each record gets its fields from the change that first produces one.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +92,21 @@ class CaptureData:
     # Hardware curves when requested and collected; None otherwise (both the figure
     # and the summary report "not collected" when this field is None).
     hardware: HardwareData | None = None
+    # Collector session clock anchor (`systemClockNs`, `utcEpochNs`): origin of kernel times.
+    session_start_mono_ns: int | None = None
+    session_start_unix_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class PowerData:
+    """Board-level power readouts from the platform sensor around run 6."""
+
+    source: str  # backend sensor/API label
+    interval_s: float  # requested polling interval (not sensor resolution)
+    samples: dict[str, Any]  # physical GPU UUID -> rows(mono_ns, unix_ns, power_w, power_limit_w)
+    names: dict[str, str] = field(default_factory=dict)
+    limit_kinds: dict[str, str] = field(default_factory=dict)  # uuid -> enforced/management
+    note: str = ""  # sensor semantics (averaging, resolution) from the backend
 
 
 @dataclass(frozen=True)
