@@ -68,6 +68,8 @@ LEFT_RESCUE_MAX_EXTRA_DRAWS = 2
 MIN_YTICK_GAP_PX = 2.0
 
 ZOOM_TRIGGER_DELTA_PX = 32.0
+ZOOM_SUBPHASE_CRUSH_PX = 6.0  # zoom when repeated sub-phases are crushed below 6 px
+ZOOM_CRUSHED_MIN_ITERS = 6  # require >= 6 repeated iterations before slicing crushed sub-phases
 ZOOM_CAP_ITERS = 32
 ZOOM_SINGLE_CTA_CAP_THRESHOLD = 48
 ZOOM_ACCENT = "#B81D56"  # crisp publication crimson-magenta for synchronized zoom highlight
@@ -2283,7 +2285,7 @@ def _steady_state_interval(
     return (plat_lo, plat_hi) if (plat_hi - plat_lo) >= 0.25 * x_span else None
 
 
-def _cap_to_32_iters(
+def _cap_to_iters(
     cta_id: int,
     c_end: float,
     its: Sequence[float],
@@ -2293,12 +2295,16 @@ def _cap_to_32_iters(
     identified_iters: bool = True,
     is_persistent: bool = True,
     base_label: str | None = None,
+    max_iters: int = ZOOM_CAP_ITERS,
+    prefer_steady: bool = False,
+    anchor_time: float | None = None,
 ) -> tuple[int, tuple[float, float], str, str]:
-    """Slice a 32-iteration window anchored on interior peak wait or steady-state midpoint."""
+    """Slice a bounded-iteration window anchored on interior peak wait or steady-state midpoint."""
     n_it = len(its)
+    cap = max(2, min(n_it, int(max_iters)))
     in_loop_waits = [(s, e) for s, e in wait_spans_us if e > s and its[0] <= s <= its[-1]]
     chosen_wait: tuple[float, float] | None = None
-    if in_loop_waits:
+    if in_loop_waits and not prefer_steady and anchor_time is None:
         global_best = max(in_loop_waits, key=lambda item: (item[1] - item[0], -item[0]))
         chosen_wait = global_best
         if n_it >= 64:
@@ -2313,44 +2319,82 @@ def _cap_to_32_iters(
         anchor = bisect.bisect_left(its, chosen_wait[0])
         if is_persistent:
             reason = (
-                f"persistent-kernel peak-wait {ZOOM_CAP_ITERS}-iter window"
+                f"persistent-kernel peak-wait {cap}-iter window"
                 if identified_iters
                 else "persistent-kernel peak-wait window"
             )
         else:
             prefix = base_label or "peak-wait CTA"
             reason = (
-                f"{prefix}, sub-CTA {ZOOM_CAP_ITERS}-iter slice"
+                f"{prefix}, sub-CTA {cap}-iter slice"
                 if identified_iters
                 else f"{prefix}, sub-CTA dense slice"
             )
         selection = "peak_wait_window"
+    elif anchor_time is not None:
+        anchor = bisect.bisect_left(its, anchor_time)
+        if is_persistent:
+            reason = (
+                f"persistent-kernel crushed-subphase {cap}-iter window"
+                if identified_iters
+                else "persistent-kernel crushed-subphase window"
+            )
+        else:
+            prefix = base_label or "selected CTA"
+            reason = (
+                f"{prefix}, sub-CTA {cap}-iter slice"
+                if identified_iters
+                else f"{prefix}, sub-CTA dense slice"
+            )
+        selection = "crushed_subphase_window"
     else:
         anchor = n_it // 2
         if is_persistent:
             reason = (
-                f"persistent-kernel steady-state {ZOOM_CAP_ITERS}-iter window"
+                f"persistent-kernel steady-state {cap}-iter window"
                 if identified_iters
                 else "persistent-kernel steady-state window"
             )
         else:
             prefix = base_label or "selected CTA"
             reason = (
-                f"{prefix}, sub-CTA {ZOOM_CAP_ITERS}-iter slice"
+                f"{prefix}, sub-CTA {cap}-iter slice"
                 if identified_iters
                 else f"{prefix}, sub-CTA dense slice"
             )
         selection = "steady_state_window"
 
-    half = ZOOM_CAP_ITERS // 2
-    lo = max(0, min(anchor - half, n_it - ZOOM_CAP_ITERS))
-    sub = its[lo : min(n_it, lo + ZOOM_CAP_ITERS)]
+    half = cap // 2
+    lo = max(0, min(anchor - half, n_it - cap))
+    stop = min(n_it, lo + cap)
+    sub = its[lo:stop]
     gaps = [sub[i] - sub[i - 1] for i in range(1, len(sub)) if sub[i] > sub[i - 1]]
     med_gap = sorted(gaps)[len(gaps) // 2] if gaps else 0.0
-    z0, z1 = sub[0], min(c_end, sub[-1] + med_gap)
+    z0 = max(window[0], sub[0])
+    if stop < n_it and its[stop] > sub[-1]:
+        z1_raw = min(c_end, its[stop])
+        tail_gap = max(0.0, its[stop] - sub[-1])
+    else:
+        z1_raw = min(c_end, sub[-1] + med_gap)
+        tail_gap = med_gap
+    z1 = min(window[1], z1_raw)
+    if z1 <= z0:
+        z1 = min(window[1], max(c_end, z0 + max(med_gap, 1e-6)))
     raw_pad = (z1 - z0) * 0.025
-    pad = min(raw_pad, 0.35 * med_gap) if identified_iters and med_gap > 0.0 else raw_pad
-    return cta_id, (max(window[0], z0 - pad), min(window[1], z1 + pad)), reason, selection
+    pos_gaps = [g for g in (med_gap, tail_gap) if g > 0.0]
+    gap_ref = min(pos_gaps) if pos_gaps else 0.0
+    pad = min(raw_pad, 0.25 * gap_ref) if identified_iters and gap_ref > 0.0 else raw_pad
+    z0_out = max(window[0], z0 - pad)
+    z1_out = min(window[1], z1 + pad)
+    if lo > 0:
+        prev_gap = max(0.0, its[lo] - its[lo - 1])
+        z0_out = max(z0_out, its[lo] - 0.25 * prev_gap)
+    if stop < n_it and its[stop] > sub[-1]:
+        next_end = its[stop + 1] if (stop + 1) < n_it else c_end
+        z1_out = min(z1_out, its[stop] + 0.25 * max(0.0, next_end - its[stop]))
+    if z1_out <= z0_out:
+        z0_out, z1_out = max(window[0], z0), min(window[1], max(z1, z0 + 1e-6))
+    return cta_id, (z0_out, z1_out), reason, selection
 
 
 def _pick_micro_zoom_window(
@@ -2396,6 +2440,8 @@ def _pick_micro_zoom_window(
     all_cwr: dict[tuple[int, int, int], list[float]] = {}
     all_cw: dict[tuple[int, int], list[float]] = {}
     waits_cw: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    phase_spans_cwr: dict[tuple[int, int, int], list[tuple[float, float]]] = {}
+    wait_spans_cwo: dict[tuple[int, int, str], list[tuple[float, float]]] = {}
     if len(timeline.nested):
         sub_n = timeline.nested[np.isin(timeline.nested["segment"] // wpc, list(sm_ctas))]
         for ref_i, seg, s_ns, e_ns in zip(
@@ -2405,6 +2451,8 @@ def _pick_micro_zoom_window(
             c_id, w_id, s_us, e_us = seg // wpc, seg % wpc, float(s_ns) / 1e3, float(e_ns) / 1e3
             all_cwr.setdefault((c_id, w_id, ref_i), []).append(s_us)
             all_cw.setdefault((c_id, w_id), []).append(s_us)
+            if e_us > s_us:
+                phase_spans_cwr.setdefault((c_id, w_id, ref_i), []).append((s_us, e_us))
             if ref_i in waiting_refs:
                 waits_cw.setdefault((c_id, w_id), []).append((s_us, e_us))
             else:
@@ -2417,9 +2465,10 @@ def _pick_micro_zoom_window(
         for seg, s_ns, e_ns in zip(
             sub_w["segment"].tolist(), sub_w["start"].tolist(), sub_w["end"].tolist(), strict=True
         ):
-            waits_cw.setdefault((seg // wpc, seg % wpc), []).append(
-                (float(s_ns) / 1e3, float(e_ns) / 1e3)
-            )
+            s_us, e_us = float(s_ns) / 1e3, float(e_ns) / 1e3
+            waits_cw.setdefault((seg // wpc, seg % wpc), []).append((s_us, e_us))
+            if e_us > s_us:
+                wait_spans_cwo.setdefault((seg // wpc, seg % wpc, ref), []).append((s_us, e_us))
 
     def _cta_waits(c_id: int) -> list[tuple[float, float]]:
         out: list[tuple[float, float]] = []
@@ -2435,16 +2484,47 @@ def _pick_micro_zoom_window(
     if delta_px == math.inf:
         delta_px = _median_gap_px(all_cw, x_span, plot_width_px)
 
+    # Adaptive dedup gap preserves real 10 ns iterations while removing sub-ns duplicates.
+    dedup_gap = min(0.001, max(1e-6, x_span * 1e-5))
+    px_per_us = plot_width_px / x_span
+    crushed_by_cta: dict[
+        int, list[tuple[float, tuple[float, ...], tuple[tuple[float, float], ...]]]
+    ] = {}
+    for (c_id, _w, _key), ivs in (*phase_spans_cwr.items(), *wait_spans_cwo.items()):
+        if len(ivs) < ZOOM_CRUSHED_MIN_ITERS:
+            continue
+        ordered_ivs = tuple(sorted(ivs))
+        uniq_starts = _dedup_times([s for s, _ in ordered_ivs], dedup_gap)
+        if len(uniq_starts) < ZOOM_CRUSHED_MIN_ITERS:
+            continue
+        med_px = float(np.median([e - s for s, e in ordered_ivs])) * px_per_us
+        if med_px < ZOOM_SUBPHASE_CRUSH_PX:
+            crushed_ivs = tuple(
+                (s, e) for s, e in ordered_ivs if (e - s) * px_per_us < ZOOM_SUBPHASE_CRUSH_PX
+            )
+            crushed_starts = _dedup_times([s for s, _ in crushed_ivs], dedup_gap)
+            if len(crushed_starts) >= 2:
+                crushed_by_cta.setdefault(c_id, []).append((med_px, crushed_starts, crushed_ivs))
+    crushed_subphase = bool(crushed_by_cta)
+
     med_cta_frac = float(np.median((on_sm["end"] - on_sm["start"]) / 1e3)) / x_span
     places = int(_places(on_sm["start"], on_sm["end"]).max()) + 1
     folded = (places * wpc) > PANEL_C_FOLD_THRESHOLD
     dense_multi = (len(on_sm) >= 4) and (med_cta_frac < 0.25)
     high_conc = folded or ((places >= 3) and (med_cta_frac < 0.45))
-    if delta_px >= ZOOM_TRIGGER_DELTA_PX and not dense_multi and not high_conc:
+    crushed_only = (
+        delta_px >= ZOOM_TRIGGER_DELTA_PX
+        and not dense_multi
+        and not high_conc
+        and crushed_subphase
+    )
+    if (
+        delta_px >= ZOOM_TRIGGER_DELTA_PX
+        and not dense_multi
+        and not high_conc
+        and not crushed_subphase
+    ):
         return None, f"uncrowded (delta_px={delta_px:.1f} >= {ZOOM_TRIGGER_DELTA_PX:.0f})"
-
-    # Adaptive dedup gap preserves real 10 ns iterations while removing sub-ns duplicates.
-    dedup_gap = min(0.001, max(1e-6, x_span * 1e-5))
 
     def _pick_stream(c_id: int) -> tuple[tuple[float, ...], bool]:
         c_async = {
@@ -2481,6 +2561,9 @@ def _pick_micro_zoom_window(
         out = []
         for row_c in on_sm:
             cid = int(row_c["cta"])
+            has_crushed = cid in crushed_by_cta
+            if crushed_only and not has_crushed:
+                continue
             cs, ce = float(row_c["start"]) / 1e3, float(row_c["end"]) / 1e3
             its, ident = streams.get(cid, ((), False))
             eff_min = (
@@ -2488,9 +2571,68 @@ def _pick_micro_zoom_window(
                 if folded
                 else (2 if (len(on_sm) >= 4 and (ce - cs) < 0.25 * x_span) else min_pts)
             )
-            if (ce - cs) > min_dur and (len(its) >= eff_min or folded):
+            if (ce - cs) > min_dur and (
+                len(its) >= eff_min or folded or (crushed_only and has_crushed)
+            ):
                 out.append((cid, cs, ce, its, ident))
         return out
+
+    def _slice_crushed_window(
+        c_id: int,
+        c_e: float,
+        its: tuple[float, ...],
+        is_ident: bool,
+        *,
+        is_persistent: bool,
+        base_label: str,
+    ) -> tuple[int, tuple[float, float], str, str]:
+        groups = sorted(
+            crushed_by_cta[c_id],
+            key=lambda g: (g[0], -len(g[1]), g[1][0]),
+        )
+
+        def _overlaps_crushed(span_z: tuple[float, float]) -> bool:
+            z0, z1 = span_z
+            for _px, _starts, ivs in groups:
+                hit_starts = _dedup_times([s for s, e in ivs if e > z0 and s < z1], dedup_gap)
+                if len(hit_starts) >= 2:
+                    return True
+            return False
+
+        waits = _cta_waits(c_id)
+        if len(its) >= ZOOM_CRUSHED_MIN_ITERS:
+            k_slice = min(3, max(2, len(its) // 6))
+            cand = _cap_to_iters(
+                c_id, c_e, its, waits, window,
+                identified_iters=is_ident, is_persistent=is_persistent,
+                base_label=base_label, max_iters=k_slice, prefer_steady=True,
+            )
+            if _overlaps_crushed(cand[1]):
+                return cand
+            _px, c_starts, _ivs = groups[0]
+            cand2 = _cap_to_iters(
+                c_id, c_e, its, waits, window,
+                identified_iters=is_ident, is_persistent=is_persistent,
+                base_label=base_label, max_iters=k_slice, prefer_steady=True,
+                anchor_time=c_starts[len(c_starts) // 2],
+            )
+            if _overlaps_crushed(cand2[1]):
+                return cand2
+        _px, c_starts, _ivs = groups[0]
+        k_crushed = min(3, max(2, len(c_starts) // 6))
+        return _cap_to_iters(
+            c_id, c_e, c_starts, waits, window,
+            identified_iters=True, is_persistent=is_persistent,
+            base_label=base_label, max_iters=k_crushed, prefer_steady=True,
+            anchor_time=c_starts[len(c_starts) // 2],
+        )
+
+    def _still_crushed_at_full_cta(c_id: int, c_s: float, c_e: float) -> bool:
+        if c_id not in crushed_by_cta:
+            return False
+        cta_span = max(c_e - c_s, 1e-9)
+        min_px = min(g[0] for g in crushed_by_cta[c_id])
+        return (min_px * (x_span / cta_span)) < ZOOM_SUBPHASE_CRUSH_PX
 
     cands = _collect_cands(0.4) or _collect_cands(0.0)
     if not cands:
@@ -2528,10 +2670,16 @@ def _pick_micro_zoom_window(
             selection = "steady_state_p50" if steady_cands else "median_duration"
 
         c_id, c_s, c_e, its, is_ident = chosen
+        if crushed_only and c_id in crushed_by_cta and (
+            (c_e - c_s) > 0.75 * x_span or _still_crushed_at_full_cta(c_id, c_s, c_e)
+        ):
+            return _slice_crushed_window(
+                c_id, c_e, its, is_ident, is_persistent=False, base_label=reason
+            ), None
         if len(its) > ZOOM_SINGLE_CTA_CAP_THRESHOLD or (
             (c_e - c_s) > 0.75 * x_span and len(its) > ZOOM_CAP_ITERS
         ):
-            return _cap_to_32_iters(
+            return _cap_to_iters(
                 c_id, c_e, its, _cta_waits(c_id), window,
                 identified_iters=is_ident, is_persistent=False, base_label=reason,
             ), None
@@ -2543,8 +2691,14 @@ def _pick_micro_zoom_window(
 
     c_id, c_s, c_e, its, is_ident = cands[0]
     is_persistent = len(on_sm) == 1 and (c_e - c_s) >= 0.70 * x_span
+    if crushed_only and c_id in crushed_by_cta and (
+        (c_e - c_s) > 0.70 * x_span or _still_crushed_at_full_cta(c_id, c_s, c_e)
+    ):
+        return _slice_crushed_window(
+            c_id, c_e, its, is_ident, is_persistent=is_persistent, base_label="selected CTA"
+        ), None
     if len(its) > ZOOM_SINGLE_CTA_CAP_THRESHOLD:
-        return _cap_to_32_iters(
+        return _cap_to_iters(
             c_id, c_e, its, _cta_waits(c_id), window,
             identified_iters=is_ident, is_persistent=is_persistent, base_label="selected CTA",
         ), None
@@ -2558,7 +2712,7 @@ def _pick_micro_zoom_window(
         span_b = (max(window[0], its[0] - pad), min(window[1], its[-1] + pad))
         return (c_id, span_b, "dense burst window", "dense_burst"), None
     if len(its) > ZOOM_CAP_ITERS:
-        return _cap_to_32_iters(
+        return _cap_to_iters(
             c_id, c_e, its, _cta_waits(c_id), window,
             identified_iters=is_ident, is_persistent=is_persistent, base_label="selected CTA",
         ), None
