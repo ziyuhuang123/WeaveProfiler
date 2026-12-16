@@ -4085,3 +4085,45 @@ def test_panel_c_folded_lane_no_cross_cta_bin_contamination_and_narrow_separator
 
     # Slim narrow/dense dividers used (never full 2.0 pt wide white halos that swallow narrow bars)
     assert narrow_lws and all(lw <= 1.15 for lw in narrow_lws)
+
+
+def test_panel_b_draws_per_sm_white_row_separators_for_148_sms(tmp_path):
+    """Panel B renders white horizontal separators between every adjacent physical SM (keeping
+    148-SM waterfalls visually distinct row-by-row) without altering panel.raster shape."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    from matplotlib.collections import LineCollection
+
+    n_sms = 148
+    segs = {
+        sm: {
+            "t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": sm,
+            "records": [(0, A, 0), (100_000, A_, 0)],
+        }
+        for sm in range(n_sms)
+    }
+    tl = decode.timeline_of(make(segs, n_sms, size_log2=5), 1, PLAN)
+    panels = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=n_sms)
+    panel_b = panels[0]
+    assert panel_b.raster is not None
+    assert panel_b.raster.shape == (n_sms, figure.PANEL_B_IMG_W, 3)
+
+    sep_ys: list[float] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_ylabel() or "").startswith("Physical SM"):
+                for col in ax.collections:
+                    if isinstance(col, LineCollection) and 2.55 <= col.get_zorder() <= 2.70:
+                        for seg in col.get_segments():
+                            sep_ys.append(round(float(seg[0][1]), 2))
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, PROBE, None, tmp_path / "panel_b_148sms.png")
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    assert sorted(sep_ys) == [r + 0.5 for r in range(n_sms - 1)]

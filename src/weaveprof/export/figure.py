@@ -3176,7 +3176,7 @@ def _draw(
     panel_heights: list[float] = [2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))]
     for p in panels:
         if p.kind == "sm_waterfall":
-            panel_heights.append(max(2.25, min(4.10, 0.016 * len(p.rows) + 1.80)))
+            panel_heights.append(max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40)))
         else:
             n_r = max(1, len(p.rows))
             if p.folded:
@@ -3412,6 +3412,8 @@ def _nice_sm_tick_step(n_rows: int) -> int:
 
 def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
     """Panel B: top aligned CTAs/SM concurrency waveform strip + 1-row-per-SM waterfall."""
+    from matplotlib.collections import LineCollection
+
     if (
         panel.raster is not None
         and panel.raster_extent is not None
@@ -3422,6 +3424,35 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
             extent=panel.raster_extent, zorder=2,
         )
     n_rows = len(panel.rows)
+    if n_rows >= 2 and panel.span[1] > panel.span[0]:
+        x0_b, x1_b = panel.span
+        if n_rows <= 32:
+            sep_lw, major_lw = 1.15, 1.55
+        elif n_rows <= 80:
+            sep_lw, major_lw = 0.85, 1.25
+        elif n_rows <= 160:
+            sep_lw, major_lw = 0.65, 1.05
+        else:
+            sep_lw, major_lw = 0.45, 0.80
+        step = _nice_sm_tick_step(n_rows)
+        major_ys = {tick - 0.5 for tick in range(step, n_rows, step)}
+        minor_seps: list[list[tuple[float, float]]] = []
+        major_seps: list[list[tuple[float, float]]] = []
+        for r in range(n_rows - 1):
+            y_sep = r + 0.5
+            seg = [(x0_b, y_sep), (x1_b, y_sep)]
+            if y_sep in major_ys:
+                major_seps.append(seg)
+            else:
+                minor_seps.append(seg)
+        if minor_seps:
+            ax.add_collection(
+                LineCollection(minor_seps, colors="#FFFFFF", linewidths=sep_lw, zorder=2.6)
+            )
+        if major_seps:
+            ax.add_collection(
+                LineCollection(major_seps, colors="#FFFFFF", linewidths=major_lw, zorder=2.65)
+            )
     if panel.span[1] > panel.span[0]:
         ax.axvline(
             panel.span[1], color="#64748B", linestyle="--", linewidth=0.8, alpha=0.75, zorder=3
