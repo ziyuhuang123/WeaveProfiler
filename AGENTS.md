@@ -95,8 +95,11 @@ CLI subcommands (`weaveprof --version`):
 
 ### Probe Granularity & Diagnostic Quality Guidance
 
-- **Fine-first, coarsen on measured perturbation**: when authoring example probes or generating `probe.json` for a kernel, start at sub-phase granularity inside hot loops — separating data movement (`load` / prefetch), synchronization or async waits (`"waiting": true` / `async.wait`), core compute (`mma` / FMA / reduction), and `epilogue` / `store` (see `src/weaveprof/install/skill/SKILL.md` and `src/weaveprof/install/skill/references/inputs.md`).
-- **Avoid coarse shell probes**: wrapping only an entire persistent loop or top-level warp branch hides inner stalls even when `code == 0`.
+- **Right-sized stage granularity (`load` / `mma` / `store` / `sched` / key `wait`)**: target **~6-12 core hot-loop regions** plus **1-3 repeating hot-loop `async` ops** when authoring examples or generating `probe.json` (see `src/weaveprof/install/skill/SKILL.md` and `src/weaveprof/install/skill/references/inputs.md`).
+- **Avoid both coarse shells and micro-fragmentation**:
+  - Do NOT wrap only an entire persistent loop or top-level warp branch (hides inner stalls even when `code == 0`).
+  - Do NOT micro-fragment 1-line boilerplate: skip one-shot setup/init (`setup_init_*`, descriptor prefetch, startup waits) and trivial pointer/state updates (`tile_advance`, `state_update`, `release_lock`) that flood the legend without adding bottleneck insight.
+  - Declare `async` (`issue` -> `wait`) **only for repeating hot-loop producer-consumer pipelines** (e.g., async tile loads or work-queue queries) so issue pins and in-flight depth illuminate steady-state execution — never one-shot allocation/teardown calls.
 - **Adaptive fallback under the exit-code contract**: if measured instrumentation triggers `overhead` (`|overhead_pct| > 10`) or introduces register spills, inspect the reported `Problem` objects and honor `code == 2` stops; for agent-fixable (`code == 1`) cases, first split probes into focused multi-pass runs (e.g. load/wait pass vs compute/epilogue pass), or selectively coarsen only the highest-frequency inner probe to a repeating outer stage while documenting lost inner detail.
 
 ## Extension Guide & Subdirectory `AGENTS.md` Index
