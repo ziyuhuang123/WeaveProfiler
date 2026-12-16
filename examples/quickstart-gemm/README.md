@@ -20,9 +20,11 @@ A self-contained 2D register-tiled FP32 shared-memory CUDA GEMM example requirin
   or `-arch=sm_90`) and runs `run_once.py`.
 - `input/probe.json`: Declares three macro phases (`init_accum`, `gemm_stage`
   with `"role": "gemm"`, `store`) with the exact SHA-256 of `src/kernel.cu`.
-  Probes are placed on outer macro stages rather than inside the innermost FMA
-  loop so compiler instruction scheduling stays undisturbed and instrumentation
-  overhead remains minimal.
+  While WeaveProfiler generally recommends starting fine-grained inside hot
+  loops (`load`, `wait`/`barrier`, `mma`/compute, `store`), this lightweight
+  scalar example uses the outer `gemm_stage` loop to reduce inner-loop
+  instrumentation perturbation and help keep overhead within the blocking
+  ±10% gate.
 
 > Note: `src/` and `input/` are sibling directories because WeaveProfiler
 > requires the input directory to sit outside the source directory.

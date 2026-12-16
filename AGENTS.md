@@ -93,6 +93,12 @@ CLI subcommands (`weaveprof --version`):
 - Run `uv run ruff check` and `tests/unit/test_layering.py` after every structural edit.
 - Keep pull requests small and single-purpose: CI (`pr-hygiene`) enforces `<= 10` changed files, `<= 500` non-test changed lines, `<= 800` total changed lines (excluding lockfiles and binary assets), and a descriptive PR title/body (`large-pr-approved` label overrides size caps for maintainer-approved refactors).
 
+### Probe Granularity & Diagnostic Quality Guidance
+
+- **Fine-first, coarsen on measured perturbation**: when authoring example probes or generating `probe.json` for a kernel, start at sub-phase granularity inside hot loops — separating data movement (`load` / prefetch), synchronization or async waits (`"waiting": true` / `async.wait`), core compute (`mma` / FMA / reduction), and `epilogue` / `store` (see `src/weaveprof/install/skill/SKILL.md` and `src/weaveprof/install/skill/references/inputs.md`).
+- **Avoid coarse shell probes**: wrapping only an entire persistent loop or top-level warp branch hides inner stalls even when `code == 0`.
+- **Adaptive fallback under the exit-code contract**: if measured instrumentation triggers `overhead` (`|overhead_pct| > 10`) or introduces register spills, inspect the reported `Problem` objects and honor `code == 2` stops; for agent-fixable (`code == 1`) cases, first split probes into focused multi-pass runs (e.g. load/wait pass vs compute/epilogue pass), or selectively coarsen only the highest-frequency inner probe to a repeating outer stage while documenting lost inner detail.
+
 ## Extension Guide & Subdirectory `AGENTS.md` Index
 
 Read the matching subdirectory `AGENTS.md` before modifying any subsystem:

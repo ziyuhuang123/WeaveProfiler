@@ -76,8 +76,13 @@ multi-GPU runs, hardware sampling defaults to the primary GPU at full rate
 
 - Identify the hot loop, active warp roles, and producer-consumer dependencies
   before choosing regions; declare `warp_roles` for warp-specialized kernels.
-- Probe repeated work inside the hot loop when feasible and separate issue,
-  waiting, computation, and completion when the kernel exposes them.
+- Start **fine-grained** inside hot loops: split data movement (`load` /
+  prefetch), waits/barriers (`"waiting": true` or `async.wait`), core compute
+  (`mma` / FMA / reduction), and `epilogue` / `store` (`references/inputs.md`).
+- Only step back on measured perturbation: if `overhead` (`|overhead_pct| > 10`)
+  fails or new spills appear, follow the reported `Problem` / exit code
+  (stop on `code == 2`); for `code == 1`, split passes first (`pitfalls.md` 12),
+  then selectively coarsen hot inner probes while keeping repeating stage work.
 - Never settle for shell probes that only wrap a warp-role branch or an entire
   persistent loop (`pitfalls.md` item 13); check whether a region surrounds an
   empty `if` branch or 0-trip loop for inactive warps.
