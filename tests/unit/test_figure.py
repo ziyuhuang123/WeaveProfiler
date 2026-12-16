@@ -1620,14 +1620,15 @@ def test_panel_c_64_row_high_concurrency_slot_folding_and_zero_collision(tmp_pat
     assert len(panels) == 3
     panel_c, panel_d = panels[1], panels[2]
     assert panel_c.folded is True
-    assert panel_c.rows == (
-        "Slot 0 · 2 CTAs",
-        "Slot 1 · 2 CTAs",
-        "Slot 2 · 2 CTAs",
-        "Slot 3 · 2 CTAs",
-    )
-    assert "4×16 concurrent warps folded; detail in Panel D" in panel_c.title
+    assert panel_c.folded_mode == "per_cta"
+    assert panel_c.y_label == "SM 0 CTA"
+    assert panel_c.rows == tuple(f"CTA {i}" for i in range(8))
+    assert "8 CTAs (peak 4 concurrent; 4×16 warps folded; detail in Panel D)" in panel_c.title
     assert "64 warps folded" not in panel_c.title
+    # Verify per-CTA metadata scope and strict non-merging across CTAs
+    meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "per_cta_summary"
+    assert meta["panel_c"]["folded"] is True
     # Panel D auto-unfolds all 16 warps and collapses 4+-role uniform slash chains cleanly
     assert len(panel_d.rows) == 16
     assert all("/" not in lbl for lbl in panel_d.rows)
@@ -2269,7 +2270,8 @@ def test_256_row_fold_40_same_name_regions_idle_sm_and_gpu_index(tmp_path):
     tl_256 = decode.timeline_of(make(segs_256, 16 * wpc, size_log2=6), wpc, plan)
     panels_256 = figure.layout(tl_256, spec, Selection((0,), (0,)), sm_count=4)
     assert len(panels_256) == 3
-    assert panels_256[1].folded is True and len(panels_256[1].rows) == 16
+    assert panels_256[1].folded is True and panels_256[1].folded_mode == "per_cta"
+    assert panels_256[1].rows == tuple(f"CTA {i}" for i in range(16))
     assert len(panels_256[2].rows) == 16
     info_256 = figure._draw(panels_256, tl_256, spec, None, tmp_path / "fold256.png")
     assert info_256["min_ytick_gap_px"] >= 2.0 and info_256["min_x0"] >= 2.0
@@ -3846,3 +3848,240 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
     assert "binned dominant stage" not in sp_xlabels["C"]
+
+
+def test_panel_c_packed_lanes_prevent_cross_cta_fusion_and_draw_separators(tmp_path):
+    """When folded Panel C exceeds PANEL_C_PER_CTA_MAX (16) CTAs:
+    - Packs into concurrent `Lane p · k CTAs` rows (`scope='per_lane_summary'`);
+    - Clips dominant-stage bars strictly per CTA so back-to-back zero-gap same-stage CTAs
+      never merge into one continuous bar;
+    - Draws foreground white-haloed vertical boundary cut lines above the bars."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    from matplotlib.collections import LineCollection
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "packed_24_ctas",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "compute", "file": "k.cu", "lines": [1, 4], "role": "gemm"}],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+
+    # 4 concurrent lanes x 6 back-to-back zero-gap waves = 24 CTAs (> 16), 16 warps/CTA
+    wpc = 16
+    wave_ns = 50_000
+    segs: dict[int, dict[str, Any]] = {}
+    recs = [(0, 1, 0), (wave_ns, 2 | END, 0)]
+    for w_idx in range(6):
+        t0 = w_idx * wave_ns
+        for lane in range(4):
+            cta = w_idx * 4 + lane
+            for w in range(wpc):
+                segs[cta * wpc + w] = {
+                    "t0": t0,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "end": wave_ns,
+                    "sm": 0,
+                    "records": recs,
+                }
+
+    tl = decode.timeline_of(make(segs, 24 * wpc, size_log2=6), wpc, plan)
+    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=2)
+    assert len(panels) == 3
+    panel_c, panel_d = panels[1], panels[2]
+    assert panel_c.folded is True
+    assert panel_c.folded_mode == "per_lane"
+    assert panel_c.y_label == "SM 0 lane"
+    assert panel_c.rows == (
+        "Lane 0 · 6 CTAs",
+        "Lane 1 · 6 CTAs",
+        "Lane 2 · 6 CTAs",
+        "Lane 3 · 6 CTAs",
+    )
+    assert "24 CTAs in 4 lanes" in panel_c.title
+    assert "vertical dividers mark CTA boundaries" in panel_c.x_label
+    assert len(panel_d.rows) == wpc
+
+    meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "per_lane_summary"
+    assert meta["panel_c"]["cta_count"] == 24
+
+    # Strict anti-fusion invariant: 6 separate bars per lane (never fused into 1 bar),
+    # and every bar lies strictly within one CTA's 50 us [t0, t1] envelope.
+    for lane in range(4):
+        lane_bars = panel_c.bars[panel_c.bars["row"] == lane]
+        assert len(lane_bars) == 6
+        starts = sorted(float(x) for x in lane_bars["start"])
+        ends = sorted(float(x) for x in lane_bars["end"])
+        for w_idx in range(6):
+            assert starts[w_idx] == pytest.approx(w_idx * 50.0, abs=1e-6)
+            assert ends[w_idx] == pytest.approx((w_idx + 1) * 50.0, abs=1e-6)
+
+    # Render and verify foreground white-halo + dark boundary divider coordinates & zorders
+    sep_info: list[tuple[float, list[float]]] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_title() or "").startswith("(C)"):
+                for col in ax.collections:
+                    if isinstance(col, LineCollection) and col.get_zorder() >= 3.6:
+                        xs = sorted(round(float(seg[0][0]), 3) for seg in col.get_segments())
+                        sep_info.append((float(col.get_zorder()), xs))
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        info = figure._draw(panels, tl, probe, None, tmp_path / "packed_lanes_24.png")
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    assert info["min_ytick_gap_px"] >= 2.0 and info["min_x0"] >= 2.0
+    expected_xs = sorted([50.0, 100.0, 150.0, 200.0, 250.0] * 4)
+    assert any(3.64 <= z < 3.70 and xs == expected_xs for z, xs in sep_info)
+    assert any(z >= 3.74 and xs == expected_xs for z, xs in sep_info)
+
+
+def test_panel_c_folded_lane_no_cross_cta_bin_contamination_and_narrow_separators(tmp_path):
+    """Regime 3 strict per-CTA aggregation invariants:
+    - Non-bin-aligned adjacent CTAs with different stages never contaminate each other's bin;
+    - An unobserved CTA sharing a bin with an observed neighbor emits zero stage bars;
+    - Narrow CTAs (< 10 px) automatically switch to slimmer resolution-aware dividers."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    from matplotlib.collections import LineCollection
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "non_aligned_20_ctas",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "load", "file": "k.cu", "lines": [1, 2]},
+                {"name": "compute", "file": "k.cu", "lines": [3, 4], "role": "gemm"},
+            ],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 2, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                3, "k.cu", 3, True, (Mark(SiteKind.REGION_BEGIN, "/regions/1", ""),), None, ()
+            ),
+            ProbeSite(
+                4, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/1", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+
+    # 4 concurrent lanes x 5 waves = 20 CTAs (> 16), 16 warps/CTA -> Regime 3 packed lanes.
+    # Span = 300 us, PANEL_B_IMG_W = 2000 -> bin_width = 0.15 us.
+    # Boundaries 50.080 us (in [49.95, 50.10)) & 100.120 us (in [100.05, 100.20)) split bins!
+    wpc = 16
+    lane0_spec = [
+        (0, 50_080, [(0, 1, 0), (50_080, 2 | END, 0)]),          # CTA A: load only
+        (50_080, 50_040, [(0, 3, 0), (50_040, 4 | END, 0)]),     # CTA B: [50.08, 100.12) compute
+        (100_120, 49_880, []),                                    # CTA C: [100.12, 150.0) unobs!
+        (150_000, 75_000, [(0, 1, 0), (75_000, 2 | END, 0)]),    # CTA D: load
+        (225_000, 75_000, [(0, 3, 0), (75_000, 4 | END, 0)]),    # CTA E: compute
+    ]
+    segs: dict[int, dict[str, Any]] = {}
+    cta_id = 0
+    for t0, dur, recs in lane0_spec:
+        for w in range(wpc):
+            segs[cta_id * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0, "records": recs,
+            }
+        cta_id += 1
+    for _lane in range(1, 4):
+        for w_idx in range(5):
+            t0 = w_idx * 60_000
+            recs = [(0, 1, 0), (60_000, 2 | END, 0)]
+            for w in range(wpc):
+                segs[cta_id * wpc + w] = {
+                    "t0": t0, "c0": 0, "rate": 1.0, "end": 60_000, "sm": 0, "records": recs,
+                }
+            cta_id += 1
+
+    tl = decode.timeline_of(make(segs, cta_id * wpc, size_log2=6), wpc, plan)
+    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=2)
+    panel_c = panels[1]
+    assert panel_c.folded_mode == "per_lane"
+
+    # Find lane 0 row (contains CTA 0)
+    lane0_row = next(r for r, cid, _, _ in panel_c.cta_envelopes if cid == 0)
+    l0_bars = panel_c.bars[panel_c.bars["row"] == lane0_row]
+    # CTA A [0, 50.08): strictly kind 0 (load)
+    bars_a = [b for b in l0_bars if float(b["end"]) <= 50.08 + 1e-6]
+    assert len(bars_a) == 1 and int(bars_a[0]["kind"]) == 0
+    # CTA B [50.08, 100.12): strictly kind 1 (compute) — ZERO load contamination from shared bin!
+    bars_b = [
+        b for b in l0_bars
+        if float(b["start"]) >= 50.08 - 1e-6 and float(b["end"]) <= 100.12 + 1e-6
+    ]
+    assert len(bars_b) == 1 and int(bars_b[0]["kind"]) == 1
+    assert float(bars_b[0]["start"]) == pytest.approx(50.08, abs=1e-6)
+    assert float(bars_b[0]["end"]) == pytest.approx(100.12, abs=1e-6)
+    # CTA C [100.12, 150.00): unobserved -> ZERO bars overlap (100.12, 150.00)!
+    bars_c = [
+        b for b in l0_bars
+        if float(b["end"]) > 100.12 + 1e-6 and float(b["start"]) < 150.0 - 1e-6
+    ]
+    assert bars_c == []
+
+    # Narrow-CTA resolution-aware divider check: 350 back-to-back CTAs on 2 lanes (~7.5 px each)
+    segs_n: dict[int, dict[str, Any]] = {}
+    n_waves = 350
+    w_dur = 1_000
+    cid = 0
+    for w_idx in range(n_waves):
+        for _lane in range(2):
+            for w in range(wpc):
+                segs_n[cid * wpc + w] = {
+                    "t0": w_idx * w_dur, "c0": 0, "rate": 1.0, "end": w_dur,
+                    "sm": 0, "records": [(0, 1, 0), (w_dur, 2 | END, 0)],
+                }
+            cid += 1
+    tl_n = decode.timeline_of(make(segs_n, cid * wpc, size_log2=5), wpc, plan)
+    panels_n = figure.layout(tl_n, probe, Selection((0,), (0,)), sm_count=1)
+    narrow_lws: list[float] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook_n(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_title() or "").startswith("(C)"):
+                for col in ax.collections:
+                    if isinstance(col, LineCollection) and col.get_zorder() >= 3.6:
+                        narrow_lws.extend(float(lw) for lw in col.get_linewidths())
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook_n  # type: ignore[method-assign]
+    try:
+        figure._draw(panels_n, tl_n, probe, None, tmp_path / "narrow_lanes.png")
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    # Slim narrow/dense dividers used (never full 2.0 pt wide white halos that swallow narrow bars)
+    assert narrow_lws and all(lw <= 1.15 for lw in narrow_lws)
