@@ -76,16 +76,16 @@ multi-GPU runs, hardware sampling defaults to the primary GPU at full rate
 
 - Identify the hot loop, active warp roles, and producer-consumer dependencies
   before choosing regions; declare `warp_roles` for warp-specialized kernels.
-- Start **fine-grained** inside hot loops: split data movement (`load` /
-  prefetch), waits/barriers (`"waiting": true` or `async.wait`), core compute
-  (`mma` / FMA / reduction), and `epilogue` / `store` (`references/inputs.md`).
-- Only step back on measured perturbation: if `overhead` (`|overhead_pct| > 10`)
-  fails or new spills appear, follow the reported `Problem` / exit code
-  (stop on `code == 2`); for `code == 1`, split passes first (`pitfalls.md` 12),
-  then selectively coarsen hot inner probes while keeping repeating stage work.
-- Never settle for shell probes that only wrap a warp-role branch or an entire
-  persistent loop (`pitfalls.md` item 13); check whether a region surrounds an
-  empty `if` branch or 0-trip loop for inactive warps.
+- Target **stage-level granularity** inside hot loops (~6-12 core regions is
+  enough): split `load` / prefetch, real waits (`"waiting": true` or `async`),
+  `mma` / compute, `sched`, and `epilogue` / `store` (`references/inputs.md`).
+- Avoid **both** extremes: never settle for outer-shell probes (`pitfalls.md`
+  13), and never micro-fragment one-shot setup/init (`setup_init_*`, prefetch)
+  or trivial pointer/state updates (`tile_advance`, `state_update`). Declare
+  `async` only for repeating hot-loop pipelines, not one-shot init/dealloc.
+- Step back on perturbation: if `overhead` (`|overhead_pct| > 10`) fails or
+  spills appear, honor exit codes (stop on `code == 2`); for `code == 1`, split
+  passes first (`pitfalls.md` 12), then coarsen only hot inner probes.
 - Preserve the requested workload and output contract: do not silently alter
   shape, input distribution, cache reuse, determinism, or omit validated
   outputs (disclose any required change explicitly).
