@@ -100,6 +100,13 @@ Warp role naming (recommended for warp-specialized kernels):
   you also want explicit labels for idle warps or custom divisions (pure
   presentation metadata; never affects instrumentation).
 
+Granularity (**fine-first, coarsen on perturbation**):
+- In hot loops (GEMM/attention/pipelines), start with sub-stage regions: `load`,
+  `wait`/`barrier` (`"waiting": true` or `async`), `mma`/compute, `epilogue`/`store`.
+- If `overhead` (`|overhead_pct| > 10`) fails or spills appear, respect the exit
+  code (`code == 2` stops); for `code == 1`, split passes (`pitfalls.md` item 12)
+  first or coarsen only hot inner probes to repeating outer stages and note loss.
+
 Placement rules:
 - Each region's `lines` (`[first, last]`, inclusive) must span whole consecutive
   statements inside one braced block, with no `return`/`break`/`continue`/`goto`
