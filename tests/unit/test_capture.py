@@ -1330,7 +1330,9 @@ def test_corrupted_launch_json_ino_still_reads_and_cleans_while_replacement_is_r
     # Replace directory on disk -> brand-new inode; plant forged OWNER_FILE + marker file.
     import shutil
 
-    shutil.rmtree(rec_rep.path)
+    # Keep the old directory alive under a sibling path so ext4 cannot recycle its inode.
+    old_holder_rep = tmp_path / "replaced_inode_holder"
+    os.rename(rec_rep.path, old_holder_rep)
     os.mkdir(rec_rep.path, 0o700)
     os.chmod(rec_rep.path, 0o700)
     new_st = os.lstat(rec_rep.path)
@@ -1353,6 +1355,7 @@ def test_corrupted_launch_json_ino_still_reads_and_cleans_while_replacement_is_r
     assert rec_rep.path.is_dir() and (rec_rep.path / "keep.txt").read_text() == "replaced dir"
     assert sudo_calls == []
     shutil.rmtree(rec_rep.path)
+    shutil.rmtree(old_holder_rep)
 
 
 def test_cleanup_collector_tmp_enforces_run_binding_symlinks_and_post_rmtree_identity(
@@ -1486,9 +1489,11 @@ def test_cleanup_collector_tmp_enforces_run_binding_symlinks_and_post_rmtree_ide
     )
     real_rmtree = capture.shutil.rmtree
 
+    swap_holder = tmp_path / "swap_inode_holder"
+
     def swap_during_rmtree(path, ignore_errors=False):
-        real_rmtree(path, ignore_errors=True)
-        os.mkdir(path, 0o700)  # recreated with a DIFFERENT inode
+        os.rename(path, swap_holder)  # keep original inode allocated so ext4 cannot recycle it
+        os.mkdir(path, 0o700)  # recreated with a guaranteed DIFFERENT inode
         os.chmod(path, 0o700)
 
     monkeypatch.setattr(capture.shutil, "rmtree", swap_during_rmtree)
@@ -1496,6 +1501,7 @@ def test_cleanup_collector_tmp_enforces_run_binding_symlinks_and_post_rmtree_ide
     assert sudo_calls == [] and swap_rec.path.is_dir()
     monkeypatch.setattr(capture.shutil, "rmtree", real_rmtree)
     real_rmtree(swap_rec.path)
+    real_rmtree(swap_holder)
 
     # 5. Verified run-bound dir with locked subdir: sudo_cleanup=False never calls sudo;
     # sudo_cleanup=True re-verifies (dev, ino, uid, 0o700) and calls `sudo -n rm -rf`.
