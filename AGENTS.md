@@ -91,6 +91,7 @@ CLI subcommands (`weaveprof --version`):
 - Keep pure data layout/validation separate from rendering and subprocess I/O so edge cases stay deterministically unit-testable.
 - Prefer explicit `Problem` objects with `who="agent"` or `who="user"` and concrete `measured` payloads over silent fallbacks or guessed defaults.
 - Run `uv run ruff check` and `tests/unit/test_layering.py` after every structural edit.
+- Keep pull requests small and single-purpose: CI (`pr-hygiene`) enforces `<= 10` changed files, `<= 500` non-test changed lines, `<= 800` total changed lines (excluding lockfiles and binary assets), and a descriptive PR title/body (`large-pr-approved` label overrides size caps for maintainer-approved refactors).
 
 ## Extension Guide & Subdirectory `AGENTS.md` Index
 
