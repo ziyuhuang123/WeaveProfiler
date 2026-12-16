@@ -22,8 +22,11 @@ L3 Capability package converting decoded `Timeline` and aligned `CaptureData` in
 
 - **Pure layout vs rendering**: keep `layout()` pure-data (tested without drawing) and `write()` at 200 DPI across four panels plus a bottom hardware summary card:
   - Panel A: aligned hardware utilization curves (never synthesize curves when hardware samples are absent or unaligned).
-  - Panel B: all-SM stage waterfall (`PANEL_B_IMG_W = 2400`).
-  - Panel C: representative SM all-warp timeline with role labels, async depth strips, and per-warp stats.
+  - Panel B: all-SM stage waterfall (`PANEL_B_IMG_W = 2000`).
+  - Panel C: representative SM timeline across three explicit regimes:
+    1. Unfolded per-warp rows when `places * warps_per_cta <= PANEL_C_FOLD_THRESHOLD` (`24`), with role labels and async depth strips.
+    2. Folded per-CTA staircase (`scope="per_cta_summary"`, `CTA {id}`, 1 CTA per row sorted by `(start, end, cta)`) when `places * warps_per_cta > 24` and `cta_count <= PANEL_C_PER_CTA_MAX` (`16`), making concurrent and trailing CTAs visually unmistakable without collapsing rows.
+    3. Folded concurrent lanes (`scope="per_lane_summary"`, `Lane {p} · {k} CTAs`) when `places * warps_per_cta > 24` and `cta_count > 16`: dominant stages are aggregated strictly per CTA (preventing cross-CTA bin contamination and unobserved-CTA color bleed) and clipped to each CTA's interval; visible CTA-to-CTA handoffs are marked with resolution-aware foreground dividers and capsule outlines.
   - Panel D: deterministic micro-zoom triggered either when dense (`ZOOM_TRIGGER_DELTA_PX = 28.0`) or via an explicit caller-supplied `zoom_window`.
 - **Panel D micro-zoom synchronization**: `Panel` stores `zoom_cta` and `zoom_reason`; `figure.write()` returns `{"zoom_cta": int, "zoom_reason": str | None}` when Panel D renders (or `{}` when omitted). `pipeline.py` writes `zoom_cta` into top-level `summary.json["shown_in_figure"]` and omits `zoom_reason` when empty/falsy (standard zoom paths produce a non-empty reason).
 - **Local per-(op, CTA) async depth strips**: while `decode.py` aggregates `in_flight` per consumer group, `figure.py`'s `_reconstruct_async_strips()` filters locally per `(op_ref, cta)` using the full-pairing criterion—omitting depth strips only for CTAs where waiting warps do not cover every issue of that operation while valid sibling CTAs continue rendering normally (suppressing the `d=0` rail/legend only when no valid strips remain).

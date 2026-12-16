@@ -3,7 +3,7 @@
 Responsible for: one static publication-grade multi-panel picture combining
 aligned hardware utilization curves (Panel A), an exact per-SM concurrency strip
 plus role-balanced dominant-stage waterfall (Panel B), a representative SM warp
-or folded-slot timeline (Panel C), and a deterministic micro-zoom view (Panel D),
+or folded CTA/lane timeline (Panel C), and a deterministic micro-zoom view (Panel D),
 plus a compact bottom hardware summary card.
 Not responsible for: choosing which SM and CTA to enlarge (the package) or
 defining hardware vendor details (passed in via duck-typed metadata).
@@ -53,7 +53,9 @@ PANEL_B_FLICKER_THRESHOLD = 0.14
 PANEL_B_UNOBSERVED_RGB = (232, 236, 241)  # #E8ECF1: active CTA with no probed regions
 PANEL_B_WAIT_RGB = (216, 192, 154)  # #D8C09A: calm low-saturation waiting tone
 UNOBSERVED_BG = "#EFEFEF"  # soft grey row backdrop for unobserved warps in Panels C/D
-PANEL_C_FOLD_THRESHOLD = 24  # fold Panel C into per-slot summaries when total warps > 24
+PANEL_C_FOLD_THRESHOLD = 24  # fold Panel C into CTA/lane summaries when total warps > 24
+PANEL_C_PER_CTA_MAX = 16  # when folded, dedicate 1 row per CTA up to 16 CTAs before lane packing
+_FOLDED_CTA_BATCH = 128  # chunk cap for exact per-CTA dominant-stage aggregation
 PANEL_C_DENSE_MIN_BARS = 120
 PANEL_C_DENSE_MAX_MED_PX = 3.6
 PANEL_C_DENSE_BINS = 180
@@ -203,6 +205,7 @@ class Panel:
     unobserved_rows: frozenset[int] = frozenset()
     idle_in_window_rows: frozenset[int] = frozenset()
     folded: bool = False
+    folded_mode: str = ""  # "" (unfolded) | "per_cta" | "per_lane"
     cta_envelopes: tuple[tuple[int, int, float, float], ...] = ()
     n_slots: int = 1
     slot_size: int = 0
@@ -256,7 +259,24 @@ def _measure_plot_width_px(
     places = int(place.max()) + 1
     n = timeline.warps_per_cta
     if places * n > PANEL_C_FOLD_THRESHOLD:
-        max_lbl = max(len(f"Slot {places - 1} · {len(on_sm)} CTAs"), 14)
+        if len(on_sm) <= PANEL_C_PER_CTA_MAX:
+            max_cta_id = int(on_sm["cta"].max())
+            max_lbl = max(len(f"CTA {max_cta_id}"), 10)
+        else:
+            lane_ctas: dict[int, list[int]] = {p: [] for p in range(places)}
+            for cid, p in zip(on_sm["cta"].tolist(), place.tolist(), strict=True):
+                lane_ctas[int(p)].append(int(cid))
+            max_lbl = max(
+                (
+                    len(
+                        f"Lane {p} · CTA {lane_ctas[p][0]}"
+                        if len(lane_ctas[p]) == 1
+                        else f"Lane {p} · {len(lane_ctas[p])} CTAs"
+                    )
+                    for p in range(places)
+                ),
+                default=14,
+            )
     else:
         explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=n)
         max_lbl = 8
@@ -315,7 +335,10 @@ def _build_figure_metadata(
         if panel_c.cta_count == 0:
             c_scope, c_cta = "idle_sm", None
         elif panel_c.folded:
-            c_scope = "per_slot_summary"
+            scope_by_mode = {"per_cta": "per_cta_summary", "per_lane": "per_lane_summary"}
+            if panel_c.folded_mode not in scope_by_mode:
+                raise ValueError(f"Unknown folded_mode on Panel C: {panel_c.folded_mode!r}")
+            c_scope = scope_by_mode[panel_c.folded_mode]
             c_cta = int(shown.ctas[0]) if shown.ctas else None
         elif panel_c.cta_count == 1:
             c_scope = "single_cta"
@@ -1872,54 +1895,80 @@ def _build_warp_rows(
     return rows_out, row_roles_out, unobs_out, uniq_roles
 
 
-def _build_folded_slot_bars(
+def _build_folded_cta_bars(
     timeline: Timeline,
     probe: ProbeSpec,
     on_sm: np.ndarray,
-    place: np.ndarray,
-    places: int,
+    row_of_cta: np.ndarray,
+    n_rows: int,
     window: tuple[float, float],
 ) -> tuple[np.ndarray, dict[int, int]]:
-    """Coalesce each concurrent CTA slot into a clean dominant-stage BAR track."""
+    """Aggregate dominant-stage BARs strictly per CTA (never contaminating across CTAs)."""
     wpc = max(1, timeline.warps_per_cta)
     row_of_seg = {
-        int(cta) * wpc + w: int(p)
-        for cta, p in zip(on_sm["cta"].tolist(), place.tolist(), strict=True)
+        int(cta) * wpc + w: int(r)
+        for cta, r in zip(on_sm["cta"].tolist(), row_of_cta.tolist(), strict=True)
         for w in range(wpc)
     }
-    if not places or window[1] <= window[0] or not row_of_seg:
+    if not n_rows or window[1] <= window[0] or not row_of_seg:
         return np.zeros(0, BAR), row_of_seg
 
-    max_seg = max(row_of_seg)
-    seg_to_slot = np.full(max_seg + 1, -1, dtype=np.int64)
-    for seg, slot_p in row_of_seg.items():
-        if seg >= 0:
-            seg_to_slot[seg] = slot_p
+    w0, w1 = window[0], window[1]
+    span = w1 - w0
+    bin_w = span / PANEL_B_IMG_W
+    eps = 1e-9 * max(1.0, span)
+    n_ctas = len(on_sm)
 
-    best_wk, best_wt, tot_wk, tot_wt = _aggregate_dominant_stages(
-        timeline, probe, seg_to_slot, places, window, PANEL_B_IMG_W, role_balanced=True
-    )
-    wait_dom = (tot_wt > 1e-12) & (tot_wt > tot_wk)
-    work_dom = (tot_wk > 1e-12) & (~wait_dom)
-    dom_kind = np.full((places, PANEL_B_IMG_W), -2, dtype=np.int32)
-    dom_kind[work_dom] = best_wk[work_dom]
-    dom_kind[wait_dom] = np.where(best_wt[wait_dom] >= 0, best_wt[wait_dom], WAIT)
-
-    w0, bin_w = window[0], (window[1] - window[0]) / PANEL_B_IMG_W
     runs: list[tuple[int, float, float, int]] = []
-    for p in range(places):
-        rk = dom_kind[p]
-        x = 0
-        while x < PANEL_B_IMG_W:
-            k = int(rk[x])
-            if k < -1:
-                x += 1
+    for b0 in range(0, n_ctas, _FOLDED_CTA_BATCH):
+        batch = on_sm[b0 : b0 + _FOLDED_CTA_BATCH]
+        batch_rows = row_of_cta[b0 : b0 + _FOLDED_CTA_BATCH]
+        n_batch = len(batch)
+        batch_ctas = batch["cta"].tolist()
+        max_seg = max(int(c) * wpc + (wpc - 1) for c in batch_ctas)
+        seg_to_local = np.full(max_seg + 1, -1, dtype=np.int64)
+        for local_i, cta in enumerate(batch_ctas):
+            base = int(cta) * wpc
+            if base >= 0:
+                seg_to_local[base : base + wpc] = local_i
+
+        best_wk, best_wt, tot_wk, tot_wt = _aggregate_dominant_stages(
+            timeline, probe, seg_to_local, n_batch, window, PANEL_B_IMG_W, role_balanced=True
+        )
+        wait_dom = (tot_wt > 1e-12) & (tot_wt > tot_wk)
+        work_dom = (tot_wk > 1e-12) & (~wait_dom)
+        dom_kind = np.full((n_batch, PANEL_B_IMG_W), -2, dtype=np.int32)
+        dom_kind[work_dom] = best_wk[work_dom]
+        dom_kind[wait_dom] = np.where(best_wt[wait_dom] >= 0, best_wt[wait_dom], WAIT)
+
+        for local_i, (r_i, s_ns, e_ns) in enumerate(
+            zip(
+                batch_rows.tolist(),
+                batch["start"].tolist(),
+                batch["end"].tolist(),
+                strict=True,
+            )
+        ):
+            a_cta, b_cta = max(w0, float(s_ns) / 1e3), min(w1, float(e_ns) / 1e3)
+            if b_cta - a_cta <= eps:
                 continue
-            xe = x + 1
-            while xe < PANEL_B_IMG_W and int(rk[xe]) == k:
-                xe += 1
-            runs.append((p, w0 + x * bin_w, w0 + xe * bin_w, k))
-            x = xe
+            rk = dom_kind[local_i]
+            bx0 = max(0, min(PANEL_B_IMG_W - 1, int(math.floor((a_cta - w0 + eps) / bin_w))))
+            bx1 = max(bx0 + 1, min(PANEL_B_IMG_W, int(math.ceil((b_cta - w0 - eps) / bin_w))))
+            x = bx0
+            while x < bx1:
+                k = int(rk[x])
+                if k < -1:
+                    x += 1
+                    continue
+                xe = x + 1
+                while xe < bx1 and int(rk[xe]) == k:
+                    xe += 1
+                bs = max(a_cta, w0 + x * bin_w)
+                be = min(b_cta, w0 + xe * bin_w)
+                if be - bs > eps:
+                    runs.append((int(r_i), bs, be, k))
+                x = xe
 
     bars = np.zeros(len(runs), BAR)
     if runs:
@@ -1950,7 +1999,7 @@ def _one_sm(
     zoom_cta: int | None = None,
     zoom_omitted_reason: str | None = None,
 ) -> Panel:
-    """Panel C: all warps on representative SM, or folded per-slot summaries when > 24 rows."""
+    """Panel C: all warps on representative SM, or folded per-CTA / per-lane summaries."""
     on_sm = ctas[ctas["sm"] == sm]
     place = _places(on_sm["start"], on_sm["end"])
     n = timeline.warps_per_cta
@@ -1959,40 +2008,94 @@ def _one_sm(
     folded = total_warp_rows > PANEL_C_FOLD_THRESHOLD
 
     if folded:
-        slot_ctas: dict[int, list[int]] = {p: [] for p in range(places)}
-        envelopes: list[tuple[int, int, float, float]] = []
-        for cid, p, s_ns, e_ns in zip(
-            on_sm["cta"].tolist(), place.tolist(),
-            on_sm["start"].tolist(), on_sm["end"].tolist(), strict=True,
-        ):
-            slot_ctas[int(p)].append(int(cid))
-            envelopes.append((int(p), int(cid), float(s_ns) / 1e3, float(e_ns) / 1e3))
-        rows = tuple(
-            f"Slot {p} · CTA {slot_ctas[p][0]}"
-            if len(slot_ctas[p]) == 1
-            else f"Slot {p} · {len(slot_ctas[p])} CTAs"
-            for p in range(places)
+        detail_note = "; detail in Panel D" if zoom_span is not None else ""
+        if len(on_sm) <= PANEL_C_PER_CTA_MAX:
+            order = sorted(
+                range(len(on_sm)),
+                key=lambda i: (
+                    float(on_sm["start"][i]),
+                    float(on_sm["end"][i]),
+                    int(on_sm["cta"][i]),
+                ),
+            )
+            on_sm_use = on_sm[order]
+            row_of_cta = np.arange(len(on_sm_use), dtype=np.int64)
+            n_folded_rows = len(on_sm_use)
+            folded_mode = "per_cta"
+            envelopes = [
+                (int(r_i), int(cid), float(s_ns) / 1e3, float(e_ns) / 1e3)
+                for r_i, (cid, s_ns, e_ns) in enumerate(
+                    zip(
+                        on_sm_use["cta"].tolist(),
+                        on_sm_use["start"].tolist(),
+                        on_sm_use["end"].tolist(),
+                        strict=True,
+                    )
+                )
+            ]
+            rows = tuple(f"CTA {int(cid)}" for cid in on_sm_use["cta"].tolist())
+            y_label = f"SM {sm} CTA"
+            if places < len(on_sm_use):
+                title = (
+                    f"(C) SM {sm} — {len(on_sm_use)} CTAs (peak {places} concurrent; "
+                    f"{places}×{n} warps folded{detail_note})"
+                )
+            else:
+                title = (
+                    f"(C) SM {sm} — {len(on_sm_use)} concurrent CTAs "
+                    f"({places}×{n} warps folded{detail_note})"
+                )
+            x_label = (
+                "Full-kernel time (µs) — 1 row per CTA; highlighted CTA unfolded in Panel (D)"
+                if zoom_span is not None
+                else "Full-kernel time (µs) — 1 row per CTA from first warp start"
+            )
+        else:
+            on_sm_use = on_sm
+            row_of_cta = place
+            n_folded_rows = places
+            folded_mode = "per_lane"
+            lane_ctas: dict[int, list[int]] = {p: [] for p in range(places)}
+            envelopes = []
+            for cid, p, s_ns, e_ns in zip(
+                on_sm_use["cta"].tolist(),
+                row_of_cta.tolist(),
+                on_sm_use["start"].tolist(),
+                on_sm_use["end"].tolist(),
+                strict=True,
+            ):
+                lane_ctas[int(p)].append(int(cid))
+                envelopes.append((int(p), int(cid), float(s_ns) / 1e3, float(e_ns) / 1e3))
+            rows = tuple(
+                f"Lane {p} · CTA {lane_ctas[p][0]}"
+                if len(lane_ctas[p]) == 1
+                else f"Lane {p} · {len(lane_ctas[p])} CTAs"
+                for p in range(places)
+            )
+            y_label = f"SM {sm} lane"
+            title = (
+                f"(C) SM {sm} — {len(on_sm_use)} CTAs in {places} lanes "
+                f"({places}×{n} concurrent warps folded{detail_note})"
+            )
+            x_label = (
+                "Full-kernel time (µs) — vertical dividers mark CTA boundaries; "
+                "highlighted CTA unfolded in Panel (D)"
+                if zoom_span is not None
+                else "Full-kernel time (µs) — vertical dividers mark CTA boundaries"
+            )
+
+        bars, row_of_seg = _build_folded_cta_bars(
+            timeline, probe, on_sm_use, row_of_cta, n_folded_rows, window
         )
-        bars, row_of_seg = _build_folded_slot_bars(timeline, probe, on_sm, place, places, window)
         _, ticks = _executions(timeline, probe, row_of_seg, outermost_only=False)
         main_rows = set(bars["row"][bars["kind"] >= 0].tolist()) if len(bars) else set()
         strips = _reconstruct_async_strips(timeline, row_of_seg, main_rows)
-        detail_note = "; detail in Panel D" if zoom_span is not None else ""
-        title = (
-            f"(C) SM {sm} — {len(on_sm)} CTAs in {places} slots "
-            f"({places}×{n} concurrent warps folded{detail_note})"
-        )
-        x_label = (
-            "Full-kernel time (µs) — highlighted box unfolded in Panel (D)"
-            if zoom_span is not None
-            else "Full-kernel time (µs) from first warp start"
-        )
         return Panel(
             title=title, rows=rows, bars=bars, ticks=ticks, span=window, kind="warps",
-            async_strips=strips, y_label=f"SM {sm} slot", x_label=x_label,
+            async_strips=strips, y_label=y_label, x_label=x_label,
             zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
-            folded=True, cta_envelopes=tuple(envelopes),
-            n_slots=places, slot_size=1, panel_sm=int(sm), cta_count=int(len(on_sm)),
+            folded=True, folded_mode=folded_mode, cta_envelopes=tuple(envelopes),
+            n_slots=n_folded_rows, slot_size=1, panel_sm=int(sm), cta_count=int(len(on_sm_use)),
             row_roles=tuple("" for _ in rows),
         )
 
@@ -3571,7 +3674,7 @@ def _draw_warp_panel(
     ax: Any, panel: Panel, probe: ProbeSpec, colours: list[tuple[float, float, float]],
     *, is_zoom: bool, yt_fs: float, plot_w_px: float,
 ) -> None:
-    """Shared renderer for Panel C (unfolded warps or folded slots) and Panel D (micro-zoom)."""
+    """Shared renderer for Panel C (unfolded warps or folded CTA/lane tracks) and Panel D."""
     from matplotlib.collections import LineCollection
     from matplotlib.patches import Rectangle
 
@@ -3607,14 +3710,14 @@ def _draw_warp_panel(
                 slot_idx * panel.slot_size - 0.5, color="#94A3B8", linewidth=0.95, zorder=1.2
             )
     if panel.folded and panel.cta_envelopes:
-        for slot_p, _cid, c_s, c_e in panel.cta_envelopes:
+        for row_r, _cid, c_s, c_e in panel.cta_envelopes:
             a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
             if b_c > a_c:
-                has_s = slot_p in strip_by_row and not strip_by_row[slot_p].pure_async
-                eh, ey = (0.54, slot_p - 0.14) if has_s else (0.74, float(slot_p))
+                has_s = row_r in strip_by_row and not strip_by_row[row_r].pure_async
+                eh, ey = (0.54, row_r - 0.14) if has_s else (0.74, float(row_r))
                 ax.broken_barh(
                     [(a_c, b_c - a_c)], (ey - eh / 2.0, eh),
-                    facecolors="#F1F5F9", edgecolors="#94A3B8", linewidth=0.6, zorder=1.1,
+                    facecolors="#F1F5F9", edgecolors="none", linewidth=0.0, zorder=1.1,
                 )
 
     # 1. Main region bars (zero `///` hatching) + async WAIT sub-bars
@@ -3735,6 +3838,70 @@ def _draw_warp_panel(
                     linewidth=0.0, alpha=0.88, zorder=3.0,
                 )
 
+    # 1b. Foreground CTA capsule outlines & anti-fusion wave separators on folded Panel C
+    if panel.folded and panel.cta_envelopes:
+        by_row_env: dict[int, list[tuple[float, float]]] = {}
+        capsule_segs_by_row: dict[int, list[tuple[float, float]]] = {}
+        for row_r, _cid, c_s, c_e in panel.cta_envelopes:
+            a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
+            if b_c <= a_c:
+                continue
+            by_row_env.setdefault(row_r, []).append((a_c, b_c))
+            if (b_c - a_c) * px_per_us >= 6.0:
+                capsule_segs_by_row.setdefault(row_r, []).append((a_c, b_c - a_c))
+
+        for row_r, segs_r in capsule_segs_by_row.items():
+            has_s = row_r in strip_by_row and not strip_by_row[row_r].pure_async
+            eh, ey = (0.54, row_r - 0.14) if has_s else (0.74, float(row_r))
+            ax.broken_barh(
+                segs_r, (ey - eh / 2.0, eh),
+                facecolors="none", edgecolors="#334155", linewidth=0.68, zorder=3.55,
+            )
+
+        sep_wide: list[list[tuple[float, float]]] = []
+        sep_narrow: list[list[tuple[float, float]]] = []
+        sep_dense: list[list[tuple[float, float]]] = []
+        for row_r, env_list in by_row_env.items():
+            if len(env_list) < 2:
+                continue
+            env_list.sort(key=lambda iv: (iv[0], iv[1]))
+            has_s = row_r in strip_by_row and not strip_by_row[row_r].pure_async
+            eh, ey = (0.54, row_r - 0.14) if has_s else (0.74, float(row_r))
+            y_lo, y_hi = ey - eh / 2.0 - 0.02, ey + eh / 2.0 + 0.02
+            last_x = -math.inf
+            for (prev_s, prev_e), (next_s, next_e) in zip(env_list, env_list[1:], strict=False):
+                if (next_s - prev_e) * px_per_us >= 6.0:
+                    continue
+                x_cut = min(max(0.5 * (prev_e + next_s), x0_ax), x1_ax)
+                local_px = min(prev_e - prev_s, next_e - next_s) * px_per_us
+                if local_px >= 10.0:
+                    min_gap_px, bucket = 6.0, sep_wide
+                elif local_px >= 4.5:
+                    min_gap_px, bucket = 4.0, sep_narrow
+                else:
+                    min_gap_px, bucket = 3.0, sep_dense
+                if (x_cut - last_x) * px_per_us >= min_gap_px:
+                    bucket.append([(x_cut, y_lo), (x_cut, y_hi)])
+                    last_x = x_cut
+        if sep_wide:
+            ax.add_collection(LineCollection(
+                sep_wide, colors="#FFFFFF", linewidths=2.0, zorder=3.65,
+            ))
+            ax.add_collection(LineCollection(
+                sep_wide, colors="#0F172A", linewidths=0.95, zorder=3.75,
+            ))
+        if sep_narrow:
+            ax.add_collection(LineCollection(
+                sep_narrow, colors="#FFFFFF", linewidths=1.1, zorder=3.65,
+            ))
+            ax.add_collection(LineCollection(
+                sep_narrow, colors="#0F172A", linewidths=0.65, zorder=3.75,
+            ))
+        if sep_dense:
+            ax.add_collection(LineCollection(
+                sep_dense, colors="#0F172A", linewidths=0.50, alpha=0.75, zorder=3.75,
+            ))
+
     # 2. Lower async depth strip + adaptive LOD green ▼ issue pins
     pin_stems, pin_x, pin_y, tick_segs = [], [], [], []
     min_pin_gap = x_span * ((10.5 if is_zoom else 26.0) / max(plot_w_px, 400.0))
@@ -3810,15 +3977,19 @@ def _draw_warp_panel(
         )
     if not is_zoom and panel.zoom_span is not None and n_rows > 0:
         z0, z1 = panel.zoom_span
-        sel_slot = next(
-            (sp for sp, cid, _, _ in panel.cta_envelopes if cid == panel.zoom_cta), None
+        sel_env = next(
+            ((sp, cs, ce) for sp, cid, cs, ce in panel.cta_envelopes if cid == panel.zoom_cta),
+            None,
         )
-        if panel.folded and sel_slot is not None:
+        if panel.folded and sel_env is not None:
+            sel_slot, sel_cs, sel_ce = sel_env
             for zv in (z0, z1):
                 ax.axvline(
                     zv, color=ZOOM_ACCENT, linestyle="--", linewidth=0.9, alpha=0.55, zorder=4.5
                 )
-            _draw_zoom_box(ax, z0, z1, sel_slot - 0.44, 0.88, lw=1.85, fill=True)
+            box_s, box_e = max(z0, sel_cs), min(z1, sel_ce)
+            if box_e > box_s:
+                _draw_zoom_box(ax, box_s, box_e, sel_slot - 0.44, 0.88, lw=1.85, fill=True)
         else:
             _draw_zoom_box(ax, z0, z1, -0.5, n_rows, lw=1.55, fill=False)
 
