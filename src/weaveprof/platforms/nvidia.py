@@ -39,7 +39,7 @@ HW_ENV_PREFIX = "WEAVEPROF_HW_"
 HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
 HW_DEVICES_ENV = "WEAVEPROF_HW_DEVICES"
 SMI = "nvidia-smi"
-ASK_TIMEOUT_S = 25
+ASK_TIMEOUT_S = 60  # 8-GPU servers can take 20-35s for nsys --gpu-metrics-devices=help
 VERSION = re.compile(r"\d+(?:\.\d+)+")
 TOOLS = (("compiler", "nvcc"), ("disassembler", "cuobjdump"), ("collector", "nsys"))
 WORDS = re.compile(r"[^0-9A-Za-z]+")
