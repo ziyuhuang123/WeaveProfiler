@@ -891,3 +891,8 @@ def test_export_select_ignores_unimodal_short_phases_continuous_ramps_and_trims_
     assert shown == Selection((1,), (1,))
     # Unknown explicit CTA without SM keeps sms=None rather than pairing with an unrelated SM.
     assert export.select([tl_out], Selection(None, (99,))) == Selection(None, (99,))
+
+
+def test_nvidia_ask_timeout_allows_multi_gpu_nsys_enumeration():
+    """8-GPU hosts can take >25s for `nsys profile --gpu-metrics-devices=help`."""
+    assert nvidia.ASK_TIMEOUT_S >= 60
