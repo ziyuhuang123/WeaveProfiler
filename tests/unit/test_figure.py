@@ -4127,3 +4127,322 @@ def test_panel_b_draws_per_sm_white_row_separators_for_148_sms(tmp_path):
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
     assert sorted(sep_ys) == [r + 0.5 for r in range(n_sms - 1)]
+
+
+def test_panel_d_auto_zooms_persistent_cta_when_repeated_subphases_are_crushed(tmp_path):
+    """A persistent single CTA with wide outer tile spacing (delta_px >= 32, <= 32 tiles)
+    still triggers a crisp steady-state 2-3 iter Panel D micro-zoom when repeated inner
+    sub-phases are crushed below ZOOM_SUBPHASE_CRUSH_PX (6 px)."""
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "persistent_umma_30tiles",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "clc_issue", "file": "k.cu", "lines": [1, 2], "role": "sched"},
+                {"name": "mma_loop", "file": "k.cu", "lines": [3, 4], "role": "mma"},
+            ],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 2, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                3, "k.cu", 3, True, (Mark(SiteKind.REGION_BEGIN, "/regions/1", ""),), None, ()
+            ),
+            ProbeSite(
+                4, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/1", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+    # 30 tiles x 30 us = 900 us total -> outer delta_px ~ 80 px (>= 32),
+    # while clc_issue is 0.4 us (~1.1 px < 6 px)!
+    tile_ns = 30_000
+    recs_w0 = []
+    recs_w1 = []
+    for i in range(30):
+        t0 = i * tile_ns
+        recs_w0.extend([(t0, 1, 0), (t0 + 400, 2 | END, 0)])
+        recs_w1.extend([(t0 + 500, 3, 0), (t0 + tile_ns - 200, 4 | END, 0)])
+    segs = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w0},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w1},
+    }
+    tl = decode.timeline_of(make(segs, 2, size_log2=8), 2, plan)
+    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=4)
+    assert len(panels) == 3
+    panel_c, panel_d = panels[1], panels[2]
+    assert panel_c.zoom_span is not None
+    z0, z1 = panel_d.span
+    # Slices ~3 steady-state tiles (~90 us out of 900 us) around the middle of the kernel
+    assert 60.0 <= (z1 - z0) <= 130.0
+    assert 300.0 <= z0 <= 500.0
+    assert "3-iter window" in (panel_d.zoom_reason or "")
+
+
+def test_panel_d_crushed_subphase_couples_window_to_triggering_warp_and_cta():
+    """Crushed-subphase zoom must stay coupled to the triggering CTA and sub-phase:
+    (1) When a crushed sub-phase runs only in early tiles (0..5) while another warp runs 30 tiles,
+        Panel D re-anchors so the triggering crushed events actually appear inside Panel D;
+    (2) On a multi-CTA SM where only one CTA has crushed sub-phases, Panel D zooms that CTA."""
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "crushed_coupling",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "early_sched", "file": "k.cu", "lines": [1, 2], "role": "sched"},
+                {"name": "mma_loop", "file": "k.cu", "lines": [3, 4], "role": "mma"},
+            ],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 2, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                3, "k.cu", 3, True, (Mark(SiteKind.REGION_BEGIN, "/regions/1", ""),), None, ()
+            ),
+            ProbeSite(
+                4, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/1", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+    tile_ns = 30_000
+    # Case 1: W00 has 30 MMA tiles (0..900 us); W01 has 6 crushed 0.4 us spans ONLY in 0..180 us.
+    recs_w0 = []
+    recs_w1 = []
+    for i in range(30):
+        t0 = i * tile_ns
+        recs_w0.extend([(t0 + 500, 3, 0), (t0 + tile_ns - 200, 4 | END, 0)])
+        if i < 6:
+            recs_w1.extend([(t0, 1, 0), (t0 + 400, 2 | END, 0)])
+    segs_early = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w0},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w1},
+    }
+    tl_early = decode.timeline_of(make(segs_early, 2, size_log2=8), 2, plan)
+    panels_early = figure.layout(tl_early, probe, Selection((0,), (0,)), sm_count=2)
+    assert len(panels_early) == 3
+    z0, z1 = panels_early[2].span
+    early_starts_us = [i * 30.0 for i in range(6)]
+    hits = sum(1 for s in early_starts_us if (s + 0.4) > z0 and s < z1)
+    assert hits >= 2
+
+    # Case 2: Mixed-width same region — W01 has 6 crushed 0.4 us spans at 0..180 us
+    # PLUS 3 wide 10 us spans at 420/450/480 us (~26.7 px, NOT crushed).
+    # Panel D MUST re-anchor onto the genuinely crushed 0.4 us spans (0..180 us), not 420..480!
+    recs_w1_mixed = list(recs_w1)
+    for t_mid in (420_000, 450_000, 480_000):
+        recs_w1_mixed.extend([(t_mid, 1, 0), (t_mid + 10_000, 2 | END, 0)])
+    segs_mixed = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w0},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w1_mixed},
+    }
+    tl_mixed = decode.timeline_of(make(segs_mixed, 2, size_log2=8), 2, plan)
+    panels_mixed = figure.layout(tl_mixed, probe, Selection((0,), (0,)), sm_count=2)
+    assert len(panels_mixed) == 3
+    zm0, zm1 = panels_mixed[2].span
+    assert sum(1 for s in early_starts_us if (s + 0.4) > zm0 and s < zm1) >= 2
+    assert "crushed-subphase" in (panels_mixed[2].zoom_reason or "")
+
+    # Case 3: Multi-CTA on SM 0 — CTA 0 has NO crushed sub-phase (30 wide tiles only),
+    # CTA 1 has crushed 0.4 us spans -> Panel D MUST zoom CTA 1 (not CTA 0).
+    segs_multi = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w0},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": []},
+        2: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w0},
+        3: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": recs_w1},
+    }
+    tl_multi = decode.timeline_of(make(segs_multi, 4, size_log2=8), 2, plan)
+    panels_multi = figure.layout(tl_multi, probe, Selection((0,), (0,)), sm_count=2)
+    assert len(panels_multi) == 3
+    assert panels_multi[2].zoom_cta == 1
+
+
+def test_panel_d_cap_to_iters_uses_exact_next_boundary_on_nonuniform_cadence():
+    """On non-uniform iteration starts [420, 450, 510, 540, 570], a 3-iter slice starting at 420
+    must end at the actual 4th-iter boundary (540 + tiny pad), not 510 + med_gap(60) = 570."""
+    its = (420.0, 450.0, 510.0, 540.0, 570.0)
+    cta_id, (z0, z1), reason, _sel = figure._cap_to_iters(
+        0,
+        600.0,
+        its,
+        (),
+        (0.0, 600.0),
+        identified_iters=True,
+        is_persistent=True,
+        max_iters=3,
+        prefer_steady=True,
+        anchor_time=450.0,
+    )
+    assert cta_id == 0
+    assert "3-iter window" in reason
+    assert 410.0 <= z0 <= 420.0
+    assert 540.0 <= z1 <= 548.0
+
+    # Symmetric left-pad clamp: tiny predecessor gaps [98, 99, 100] must NOT be swallowed
+    # into a 3-iter window anchored at [100, 200, 300] -> [100, 400].
+    its_left = (0.0, 98.0, 99.0, 100.0, 200.0, 300.0, 400.0, 500.0)
+    _cid2, (zl0, zl1), reason2, _sel2 = figure._cap_to_iters(
+        0,
+        600.0,
+        its_left,
+        (),
+        (0.0, 600.0),
+        identified_iters=True,
+        is_persistent=True,
+        max_iters=3,
+        prefer_steady=True,
+    )
+    assert "3-iter window" in reason2
+    assert zl0 >= 99.75
+    assert zl1 <= 425.0
+
+
+def test_panel_d_crushed_subphase_threshold_and_per_op_wait_isolation():
+    """Verify exact negative boundaries for crushed-subphase zoom:
+    (1) 5 repeats (< ZOOM_CRUSHED_MIN_ITERS=6) must not trigger Panel D;
+    (2) 6 repeats of 3.0 us over 900 us (~8 px >= 6 px) must not trigger Panel D;
+    (3) Distinct async wait op_refs each occurring 4 times (< 6) must not merge to trigger."""
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "crushed_neg",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "short_stage", "file": "k.cu", "lines": [1, 2], "role": "sched"},
+                {"name": "mma_loop", "file": "k.cu", "lines": [3, 4], "role": "mma"},
+            ],
+            "async_ops": [
+                {
+                    "name": "op_a",
+                    "issue": {"file": "k.cu", "line": 5},
+                    "wait": [{"file": "k.cu", "line": 6}],
+                },
+                {
+                    "name": "op_b",
+                    "issue": {"file": "k.cu", "line": 8},
+                    "wait": [{"file": "k.cu", "line": 9}],
+                },
+            ],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 2, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                3, "k.cu", 3, True, (Mark(SiteKind.REGION_BEGIN, "/regions/1", ""),), None, ()
+            ),
+            ProbeSite(
+                4, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/1", ""),), None, ()
+            ),
+            ProbeSite(
+                5, "k.cu", 6, True, (Mark(SiteKind.WAIT_BEGIN, "/async/0/wait/0", ""),), None, ()
+            ),
+            ProbeSite(
+                6, "k.cu", 7, False, (Mark(SiteKind.WAIT_END, "/async/0/wait/0", ""),), None, ()
+            ),
+            ProbeSite(
+                7, "k.cu", 9, True, (Mark(SiteKind.WAIT_BEGIN, "/async/1/wait/0", ""),), None, ()
+            ),
+            ProbeSite(
+                8, "k.cu", 10, False, (Mark(SiteKind.WAIT_END, "/async/1/wait/0", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+    tile_ns = 30_000
+    base_mma = [
+        rec
+        for i in range(30)
+        for rec in ((i * tile_ns + 500, 3, 0), ((i + 1) * tile_ns - 200, 4 | END, 0))
+    ]
+    base_seg = {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": base_mma}
+    # (1) Only 5 repeats of 0.4 us (< 6)
+    r5 = [rec for i in range(5) for rec in ((i * tile_ns, 1, 0), (i * tile_ns + 400, 2 | END, 0))]
+    tl_5 = decode.timeline_of(
+        make(
+            {
+                0: base_seg,
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 30 * tile_ns, "sm": 0, "records": r5},
+            },
+            2,
+            size_log2=8,
+        ),
+        2,
+        plan,
+    )
+    assert len(figure.layout(tl_5, probe, Selection((0,), (0,)), sm_count=2)) == 2
+
+    # (2) 6 repeats of 3.0 us over 900 us (~8 px >= 6 px)
+    r6_wide = [
+        rec for i in range(6) for rec in ((i * tile_ns, 1, 0), (i * tile_ns + 3_000, 2 | END, 0))
+    ]
+    tl_w = decode.timeline_of(
+        make(
+            {
+                0: base_seg,
+                1: {
+                    "t0": 0,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "end": 30 * tile_ns,
+                    "sm": 0,
+                    "records": r6_wide,
+                },
+            },
+            2,
+            size_log2=8,
+        ),
+        2,
+        plan,
+    )
+    assert len(figure.layout(tl_w, probe, Selection((0,), (0,)), sm_count=2)) == 2
+
+    # (3) 4 waits on op_a + 4 waits on op_b (8 total on W01, but < 6 per op_ref)
+    r_split_waits = []
+    for i in range(4):
+        t_a = i * 2 * tile_ns
+        t_b = (i * 2 + 1) * tile_ns
+        r_split_waits.extend([(t_a, 5, 0), (t_a + 300, 6 | END, 0)])
+        r_split_waits.extend([(t_b, 7, 0), (t_b + 300, 8 | END, 0)])
+    tl_sw = decode.timeline_of(
+        make(
+            {
+                0: base_seg,
+                1: {
+                    "t0": 0,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "end": 30 * tile_ns,
+                    "sm": 0,
+                    "records": r_split_waits,
+                },
+            },
+            2,
+            size_log2=8,
+        ),
+        2,
+        plan,
+    )
+    assert len(figure.layout(tl_sw, probe, Selection((0,), (0,)), sm_count=2)) == 2
