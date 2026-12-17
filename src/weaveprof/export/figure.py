@@ -77,6 +77,10 @@ ZOOM_SINGLE_CTA_CAP_THRESHOLD = 48
 ZOOM_ACCENT = "#B81D56"  # crisp publication crimson-magenta for synchronized zoom highlight
 ZOOM_FILL = "#FCE7F0"
 
+LEGEND_FILTER_MIN_REGIONS = 6  # <= 6 declared regions are already compact; keep every swatch
+LEGEND_MIN_VISIBLE_SHARE = 0.015  # collapse <1.5% minor stages into one muted chip when >6 regions
+_LEGEND_SHARE_EPS = 1e-9  # IEEE-754 guard so exact 0.815 - 0.800 (1.5%) passes >= threshold
+
 ASYNC_PIN_COLOR = "#4338CA"
 ASYNC_RAIL_BG = "#F4F6F8"
 ASYNC_RAIL_EDGE = "#CBD5E1"
@@ -217,6 +221,7 @@ class Panel:
     cta_count: int = 0
     row_roles: tuple[str, ...] = ()
     async_rail_spans: tuple[tuple[int, float, float], ...] = ()
+    stage_shares: tuple[tuple[int, float], ...] = ()
 
 
 def _format_duration_us(dur_us: float) -> str:
@@ -1322,8 +1327,12 @@ def _every_sm(
             if sm_count
             else f"{len(ran)} SMs ran a CTA (the SM count of the GPU not given)"
         )
+    panel_b_shares: dict[int, float] | None = (
+        {} if len(probe.regions) > LEGEND_FILTER_MIN_REGIONS else None
+    )
     raster, mean_conc, max_conc = _build_panel_b_raster(
-        timeline, probe, ctas, sm_to_row, len(rows), window, region_hex
+        timeline, probe, ctas, sm_to_row, len(rows), window, region_hex,
+        out_stage_shares=panel_b_shares,
     )
     return Panel(
         title=f"(B) {of} — per-SM role-balanced dominant stage & CTA concurrency",
@@ -1339,6 +1348,7 @@ def _every_sm(
         y_label=f"Physical SM ({len(rows)})" if rows else "Physical SM",
         x_label="",
         zoom_span=zoom_span,
+        stage_shares=tuple(sorted(panel_b_shares.items())) if panel_b_shares else (),
     )
 
 
@@ -1507,6 +1517,8 @@ def _build_panel_b_raster(
     n_sms: int,
     window: tuple[float, float],
     region_hex: Sequence[str],
+    *,
+    out_stage_shares: dict[int, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Build solid `(max(1, n_sms * n_lanes), PANEL_B_IMG_W, 3)` RGB bitmap + `(W,)` mean CTAs/SM.
 
@@ -1609,6 +1621,24 @@ def _build_panel_b_raster(
             wait_fallback,
         )
         img[ys, xs] = base
+    if out_stage_shares is not None:
+        out_stage_shares.clear()
+        painted = work_dom | wait_dom
+        colored_px = int(painted.sum())
+        if colored_px > 0:
+            counts: Counter[int] = Counter()
+            work_only = work_dom & (~wait_dom) & (best_work_kind >= 0)
+            if work_only.any():
+                vals, cnts = np.unique(best_work_kind[work_only], return_counts=True)
+                for kv, cv in zip(vals.tolist(), cnts.tolist(), strict=True):
+                    counts[int(kv)] += int(cv)
+            wait_only = wait_dom & (best_wait_kind >= 0)
+            if wait_only.any():
+                vals, cnts = np.unique(best_wait_kind[wait_only], return_counts=True)
+                for kv, cv in zip(vals.tolist(), cnts.tolist(), strict=True):
+                    counts[int(kv)] += int(cv)
+            for kv, cv in counts.items():
+                out_stage_shares[kv] = float(cv) / float(colored_px)
     return img, mean_conc, float(max_cta_per_sm)
 
 
@@ -3541,6 +3571,100 @@ def _format_gpu_scope(gpu_index: int, n_gpus: int) -> str:
     return f"GPU {gpu_index} ({n_gpus} GPUs)"
 
 
+def _select_legend_regions(
+    panels: Sequence[Panel],
+    timeline: Timeline,
+    probe: ProbeSpec,
+    flagged: frozenset[int],
+) -> tuple[tuple[int, ...], int]:
+    """Return `(kept_region_indices, omitted_minor_count)` for a clean top stage legend.
+
+    Keeps all regions when `<= LEGEND_FILTER_MIN_REGIONS` are declared. Above that, keeps
+    any flagged region and any region occupying `>= LEGEND_MIN_VISIBLE_SHARE` of Panel B
+    painted pixels or any displayed Panel C/D row, collapsing >=2 minor executed stages into
+    a single muted summary count (and hiding unexecuted 0-event regions).
+    """
+    n_reg = len(probe.regions)
+    if n_reg <= LEGEND_FILTER_MIN_REGIONS:
+        return tuple(range(n_reg)), 0
+
+    visible_share: dict[int, float] = {}
+    share_sum: dict[int, float] = {}
+    for p in panels:
+        if p.kind == "sm_waterfall":
+            for k, sh in p.stage_shares:
+                if 0 <= k < n_reg and sh > 0.0:
+                    fsh = float(sh)
+                    visible_share[k] = max(visible_share.get(k, 0.0), fsh)
+                    share_sum[k] = share_sum.get(k, 0.0) + fsh
+            continue
+        t0, t1 = float(p.span[0]), float(p.span[1])
+        span_us = t1 - t0
+        if span_us <= 0.0 or not len(p.bars):
+            continue
+        by_rk: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        for row_i, kind_i, s_us, e_us in zip(
+            p.bars["row"].tolist(),
+            p.bars["kind"].tolist(),
+            p.bars["start"].tolist(),
+            p.bars["end"].tolist(),
+            strict=True,
+        ):
+            if 0 <= kind_i < n_reg:
+                cs, ce = max(t0, float(s_us)), min(t1, float(e_us))
+                if ce > cs:
+                    by_rk.setdefault((int(row_i), int(kind_i)), []).append((cs, ce))
+        for (_row_i, kind_i), ivs in by_rk.items():
+            merged_dur = sum(e - s for s, e in _merged_intervals_us(ivs))
+            if merged_dur > 0.0:
+                row_sh = merged_dur / span_us
+                visible_share[kind_i] = max(visible_share.get(kind_i, 0.0), row_sh)
+                share_sum[kind_i] = share_sum.get(kind_i, 0.0) + row_sh
+
+    executed_on_gpu: set[int] = set()
+    if len(timeline.nested):
+        pos_mask = timeline.nested["end"] > timeline.nested["start"]
+        for ref_i in np.unique(timeline.nested["ref"][pos_mask]).tolist():
+            if 0 <= ref_i < len(timeline.refs):
+                ref = timeline.refs[ref_i]
+                if ref.startswith("/regions/") and ref.rsplit("/", 1)[1].isdigit():
+                    r_idx = int(ref.rsplit("/", 1)[1])
+                    if 0 <= r_idx < n_reg:
+                        executed_on_gpu.add(r_idx)
+
+    kept = [
+        i
+        for i in range(n_reg)
+        if i in flagged
+        or (visible_share.get(i, 0.0) + _LEGEND_SHARE_EPS) >= LEGEND_MIN_VISIBLE_SHARE
+    ]
+    if not kept:
+        executed_all = [
+            i for i in range(n_reg) if share_sum.get(i, 0.0) > 0.0 or i in executed_on_gpu
+        ]
+        if not executed_all:
+            return (), 0
+        limit = LEGEND_FILTER_MIN_REGIONS
+        if len(executed_all) == limit + 1:
+            limit -= 1
+        top = sorted(
+            executed_all,
+            key=lambda i: (-visible_share.get(i, 0.0), -share_sum.get(i, 0.0), i),
+        )[:limit]
+        kept = sorted(top)
+
+    kept_set = set(kept)
+    minor_exec = [
+        i
+        for i in range(n_reg)
+        if i not in kept_set and (share_sum.get(i, 0.0) > 0.0 or i in executed_on_gpu)
+    ]
+    if len(minor_exec) == 1:
+        kept = sorted([*kept, minor_exec[0]])
+        minor_exec = []
+    return tuple(kept), len(minor_exec)
+
+
 def _draw(
     panels: list[Panel], timeline: Timeline, probe: ProbeSpec, capture: CaptureData | None,
     path: Path, notes: Sequence[str] = (), hardware: np.ndarray | None = None,
@@ -3576,15 +3700,25 @@ def _draw(
     colours = _region_colours(probe.regions)
     name_counts = Counter(r.name for r in probe.regions)
     dup_names = frozenset(name for name, cnt in name_counts.items() if cnt > 1)
+    kept_regions, omitted_minor = _select_legend_regions(panels, timeline, probe, flagged)
 
     handles: list[Any] = [
         Patch(
-            facecolor=colours[i], edgecolor="#9C7A4C" if r.waiting else "#475569",
-            linewidth=0.85 if r.waiting else 0.40,
-            label=_label(r, dup_names) + (FLAGGED if i in flagged else ""),
+            facecolor=colours[i], edgecolor="#9C7A4C" if probe.regions[i].waiting else "#475569",
+            linewidth=0.85 if probe.regions[i].waiting else 0.40,
+            label=_label(probe.regions[i], dup_names) + (FLAGGED if i in flagged else ""),
         )
-        for i, r in enumerate(probe.regions)
+        for i in kept_regions
     ]
+    if omitted_minor > 0:
+        pct_str = f"{LEGEND_MIN_VISIBLE_SHARE * 100.0:.1f}".rstrip("0").rstrip(".")
+        handles.append(
+            Line2D(
+                [0], [0], linestyle="none", marker="o", markersize=3.2,
+                markerfacecolor="#94A3B8", markeredgecolor="none",
+                label=f"+{omitted_minor} minor (<{pct_str}%)",
+            )
+        )
     if has_async_waits:
         handles.append(
             Patch(facecolor="#475569", edgecolor="#1E293B", linewidth=0.45, label="async wait")

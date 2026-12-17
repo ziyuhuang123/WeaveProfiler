@@ -5061,3 +5061,210 @@ def test_panel_b_high_concurrency_rendered_png_sublanes_visible(tmp_path):
             assert not np.all(rgb >= 245), (
                 f"SM {sm} lane {lane} (y={y_px}) occluded by white separator: rgb={rgb.tolist()}"
             )
+
+
+def test_top_legend_collapses_minor_stages_keeps_flagged_and_preserves_compact_probes(tmp_path):
+    """When > LEGEND_FILTER_MIN_REGIONS (6) regions are declared:
+    - Regions >= 1.5% on any Panel C/D row (or Panel B pixels) stay in the legend;
+    - Flagged regions always stay with `*` even if tiny;
+    - Unexecuted 0-event regions are hidden without inflating the minor count;
+    - >= 2 executed <1.5% regions collapse into one `+N minor (<1.5%)` swatch;
+    - Only 1 executed minor region is kept directly (never replaced with `+1 minor`)."""
+    pytest.importorskip("matplotlib")
+
+    # 9 regions: 4 major (>=5%), 3 tiny executed (<0.5%), 1 tiny flagged (<0.5%), 1 dead (0 exec)
+    names = [
+        "load_main",
+        "mma_core",
+        "epi_store",
+        "load_prol",
+        "tiny_a",
+        "tiny_b",
+        "tiny_c",
+        "tiny_flagged",
+        "dead_branch",
+    ]
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "legend_filter_9reg",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": nm, "file": "k.cu", "lines": [2 * i + 1, 2 * i + 2], "role": "worker"}
+                for i, nm in enumerate(names)
+            ],
+        }
+    )
+    sites = tuple(
+        s
+        for i in range(len(names))
+        for s in (
+            ProbeSite(
+                2 * i + 1,
+                "k.cu",
+                2 * i + 1,
+                True,
+                (Mark(SiteKind.REGION_BEGIN, f"/regions/{i}", ""),),
+                None,
+                (),
+            ),
+            ProbeSite(
+                2 * i + 2,
+                "k.cu",
+                2 * i + 2,
+                False,
+                (Mark(SiteKind.REGION_END, f"/regions/{i}", ""),),
+                None,
+                (),
+            ),
+        )
+    )
+    plan = InjectionPlan("cu", sites, (), {})
+
+    # 100 us kernel: load_main 40us, mma_core 35us, epi_store 15us, load_prol 5us;
+    # tiny_a/b/c/flagged each 0.2us (0.2% < 1.5%); dead_branch 0 events.
+    recs_w0 = [
+        (0, 1, 0), (40_000, 2 | END, 0),           # load_main (40%)
+        (40_000, 3, 0), (75_000, 4 | END, 0),      # mma_core (35%)
+        (75_000, 5, 0), (90_000, 6 | END, 0),      # epi_store (15%)
+        (90_000, 7, 0), (95_000, 8 | END, 0),      # load_prol (5%)
+        (95_000, 9, 0), (95_200, 10 | END, 0),     # tiny_a (0.2%)
+        (95_500, 11, 0), (95_700, 12 | END, 0),    # tiny_b (0.2%)
+        (96_000, 13, 0), (96_200, 14 | END, 0),    # tiny_c (0.2%)
+        (96_500, 15, 0), (96_700, 16 | END, 0),    # tiny_flagged (0.2%)
+    ]
+    tl = decode.timeline_of(
+        make(
+            {0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_w0}},
+            1,
+            size_log2=6,
+        ),
+        1,
+        plan,
+    )
+    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=2)
+    info = figure._draw(
+        panels, tl, probe, None, tmp_path / "legend_collapsed.png", flagged=frozenset({7})
+    )
+    labels = info["legend1_labels"]
+    for major in ("load_main", "mma_core", "epi_store", "load_prol"):
+        assert major in labels
+    assert "tiny_flagged *" in labels
+    assert "+3 minor (<1.5%)" in labels
+    for hidden in ("tiny_a", "tiny_b", "tiny_c", "dead_branch"):
+        assert hidden not in labels
+
+    # Only 1 executed minor region (tiny_a) + 3 dead -> keep tiny_a directly, no "+1 minor"
+    recs_one_minor = [
+        (0, 1, 0), (40_000, 2 | END, 0),
+        (40_000, 3, 0), (75_000, 4 | END, 0),
+        (75_000, 5, 0), (90_000, 6 | END, 0),
+        (90_000, 7, 0), (95_000, 8 | END, 0),
+        (95_000, 9, 0), (95_200, 10 | END, 0),
+    ]
+    tl_one = decode.timeline_of(
+        make(
+            {
+                0: {
+                    "t0": 0,
+                    "c0": 0,
+                    "rate": 1.0,
+                    "end": 100_000,
+                    "sm": 0,
+                    "records": recs_one_minor,
+                }
+            },
+            1,
+            size_log2=6,
+        ),
+        1,
+        plan,
+    )
+    panels_one = figure.layout(tl_one, probe, Selection((0,), (0,)), sm_count=2)
+    kept_one, omitted_one = figure._select_legend_regions(panels_one, tl_one, probe, frozenset())
+    assert omitted_one == 0
+    assert kept_one == (0, 1, 2, 3, 4)
+
+    # Controlled all-minor fallback tests (Panel B stage_shares empty so fallback actually runs!)
+    def _bar_arr(rows_kinds_spans: list[tuple[int, int, float, float]]) -> np.ndarray:
+        arr = np.zeros(len(rows_kinds_spans), figure.BAR)
+        for idx, (r, k, s, e) in enumerate(rows_kinds_spans):
+            arr["row"][idx], arr["kind"][idx] = r, k
+            arr["start"][idx], arr["end"][idx] = s, e
+        return arr
+
+    empty_tl = decode.timeline_of(
+        make({0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []}}, 1, 6),
+        1,
+        plan,
+    )
+    panel_b_empty = figure.Panel(
+        title="(B)", rows=("SM 0",), bars=_bar_arr([]), ticks=figure._no_ticks(),
+        span=(0.0, 1.0), kind="sm_waterfall", stage_shares=(),
+    )
+
+    # (a) 9 declared, 0 executed -> returns (), 0 (never resurrects dead branches)
+    panel_c_zero = figure.Panel(
+        title="(C)", rows=("W00",), bars=_bar_arr([]), ticks=figure._no_ticks(),
+        span=(0.0, 1.0), kind="warps",
+    )
+    assert figure._select_legend_regions(
+        [panel_b_empty, panel_c_zero], empty_tl, probe, frozenset()
+    ) == ((), 0)
+
+    # (b) 7 executed minor stages (<1.5%) -> keeps top 5 + collapses 2 (respects <=6 AND no +1)
+    bars_7 = _bar_arr([(0, i, i * 0.05, i * 0.05 + (0.010 - i * 0.001)) for i in range(7)])
+    panel_c_7 = figure.Panel(
+        title="(C)", rows=("W00",), bars=bars_7, ticks=figure._no_ticks(),
+        span=(0.0, 1.0), kind="warps",
+    )
+    assert figure._select_legend_regions(
+        [panel_b_empty, panel_c_7], empty_tl, probe, frozenset()
+    ) == ((0, 1, 2, 3, 4), 2)
+
+    # (c) 8 executed minor stages -> keeps top 6 + collapses 2
+    bars_8 = _bar_arr([(0, i, i * 0.05, i * 0.05 + (0.012 - i * 0.001)) for i in range(8)])
+    panel_c_8 = figure.Panel(
+        title="(C)", rows=("W00",), bars=bars_8, ticks=figure._no_ticks(),
+        span=(0.0, 1.0), kind="warps",
+    )
+    assert figure._select_legend_regions(
+        [panel_b_empty, panel_c_8], empty_tl, probe, frozenset()
+    ) == ((0, 1, 2, 3, 4, 5), 2)
+
+    # (d) IEEE-754 exact 1.5% boundary: 0.815 - 0.800 = 0.014999999999999902 MUST be kept,
+    #     while 0.0149 MUST be collapsed as minor; Panel B-only & Panel D-only >=1.5% kept!
+    bars_ieee = _bar_arr([
+        (0, 0, 0.800, 0.815),      # exact 1.5% (IEEE-754 slightly < 0.015) -> KEPT
+        (0, 1, 0.100, 0.1149),     # 1.49% -> minor
+        (0, 2, 0.200, 0.205),      # 0.5% -> minor
+    ])
+    panel_b_only3 = figure.Panel(
+        title="(B)", rows=("SM 0",), bars=_bar_arr([]), ticks=figure._no_ticks(),
+        span=(0.0, 1.0), kind="sm_waterfall", stage_shares=((3, 0.02),),
+    )
+    panel_c_ieee = figure.Panel(
+        title="(C)", rows=("W00",), bars=bars_ieee, ticks=figure._no_ticks(),
+        span=(0.0, 1.0), kind="warps",
+    )
+    panel_d_only4 = figure.Panel(
+        title="(D)", rows=("W00",), bars=_bar_arr([(0, 4, 0.0, 0.002)]),
+        ticks=figure._no_ticks(), span=(0.0, 0.1), kind="zoom",  # 0.002 / 0.1 = 2.0% in Panel D!
+    )
+    assert figure._select_legend_regions(
+        [panel_b_only3, panel_c_ieee, panel_d_only4], empty_tl, probe, frozenset()
+    ) == ((0, 3, 4), 2)
+
+    # (e) <= 6 declared regions (compact probe, even with dead branches) -> all 6 kept
+    probe_6 = ProbeSpec.model_validate(
+        {
+            "kernel": "compact_6",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": f"r{i}", "file": "k.cu", "lines": [2 * i + 1, 2 * i + 2]}
+                for i in range(6)
+            ],
+        }
+    )
+    assert figure._select_legend_regions(
+        [panel_b_empty, panel_c_zero], empty_tl, probe_6, frozenset()
+    ) == ((0, 1, 2, 3, 4, 5), 0)
