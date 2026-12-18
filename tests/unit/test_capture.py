@@ -802,8 +802,8 @@ def test_frequency_budget_overrides_and_device_selection(tmp_path, tools, monkey
     cmd_b300_1 = nv.collector_command(HardwareMode.DIRECT, False, {}, tmp_path, b300, one)
     cmd_b200_1 = nv.collector_command(HardwareMode.DIRECT, False, {}, tmp_path, b200, one)
     assert "--gpu-metrics-frequency=200000" in cmd_h20_1
-    assert "--gpu-metrics-frequency=100000" in cmd_b300_1
-    assert "--gpu-metrics-frequency=100000" in cmd_b200_1
+    assert "--gpu-metrics-frequency=200000" in cmd_b300_1
+    assert "--gpu-metrics-frequency=200000" in cmd_b200_1
     assert "--gpu-metrics-set=gb10x" in cmd_b200_1
     assert "--gpu-metrics-set=gb11x" in cmd_b300_1
 
@@ -818,21 +818,24 @@ def test_frequency_budget_overrides_and_device_selection(tmp_path, tools, monkey
             HardwareMode.DIRECT, False, env_default, tmp_path, b200, eight
         )
         assert "--gpu-metrics-devices=0" in cmd_def_b200
-        assert "--gpu-metrics-frequency=100000" in cmd_def_b200
+        assert "--gpu-metrics-frequency=200000" in cmd_def_b200
 
     # 2. Explicit WEAVEPROF_HW_DEVICES=all: multi-GPU budget max(secondary, primary // n).
     all_env = {"WEAVEPROF_HW_DEVICES": "all"}
     assert "--gpu-metrics-frequency=50000" in nv.collector_command(
         HardwareMode.DIRECT, False, all_env, tmp_path, H20, four
     )
-    assert "--gpu-metrics-frequency=25000" in nv.collector_command(
+    assert "--gpu-metrics-frequency=50000" in nv.collector_command(
         HardwareMode.DIRECT, False, all_env, tmp_path, b300, four
     )
     assert "--gpu-metrics-frequency=25000" in nv.collector_command(
         HardwareMode.DIRECT, False, all_env, tmp_path, H20, eight
     )
-    assert "--gpu-metrics-frequency=20000" in nv.collector_command(
+    assert "--gpu-metrics-frequency=25000" in nv.collector_command(
         HardwareMode.DIRECT, False, all_env, tmp_path, b300, eight
+    )
+    assert "--gpu-metrics-frequency=20000" in nv.collector_command(
+        HardwareMode.DIRECT, False, all_env, tmp_path, b300, sixteen
     )
     assert "--gpu-metrics-frequency=20000" in nv.collector_command(
         HardwareMode.DIRECT, False, all_env, tmp_path, H20, sixteen
@@ -882,7 +885,7 @@ def test_frequency_budget_overrides_and_device_selection(tmp_path, tools, monkey
         HardwareMode.DIRECT, False, {"WEAVEPROF_HW_DEVICES": "first"}, tmp_path, b300, four
     )
     assert "--gpu-metrics-devices=0" in cmd_first_b300
-    assert "--gpu-metrics-frequency=100000" in cmd_first_b300
+    assert "--gpu-metrics-frequency=200000" in cmd_first_b300
 
     # hardware_devices() defaults to first and honors explicit all consistently with launch.json.
     assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "2,0"}) == [(2, "GPU-1ccc0000-3333")]

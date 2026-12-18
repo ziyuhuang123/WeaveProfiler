@@ -12,7 +12,7 @@
   "sync_instructions": ["SYNCS", "BAR", "UTCBAR", "UCGABAR_ARV", "UCGABAR_WAIT"],
   "stack_instructions": ["LDL", "STL"],
   "metric_set": "gb11x",
-  "metric_frequency_hz": 100000,
+  "metric_frequency_hz": 200000,
   "metric_frequency_secondary_hz": 20000,
   "curves": [
     {

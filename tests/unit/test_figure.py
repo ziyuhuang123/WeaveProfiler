@@ -1527,24 +1527,27 @@ def test_panel_b_concurrent_cta_aggregation_occupancy_and_unobserved():
     tl = decode.timeline_of(make(segs, 6, size_log2=10), 1, plan)
     panel_b = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=4)[0]
     assert panel_b.raster is not None
-    assert panel_b.raster.shape == (4, figure.PANEL_B_IMG_W, 3)
+    # max_cta_per_sm == 4 -> 4 SMs x 4 stacked solid CTA sub-lanes = 16 rows
+    assert panel_b.raster.shape == (16, figure.PANEL_B_IMG_W, 3)
 
     hexes = figure._region_hex_colours(probe.regions)
     load_rgb = np.array(figure._hex_to_rgb_u8(hexes[0]), dtype=np.uint8)
+    epi_rgb = np.array(figure._hex_to_rgb_u8(hexes[3]), dtype=np.uint8)
     unobs_rgb = np.array(figure.PANEL_B_UNOBSERVED_RGB, dtype=np.uint8)
 
     mid = slice(400, 1600)
-    # SM 0: load_a wins 3:1 at full occupancy (exact base load_rgb)
-    assert np.all(panel_b.raster[0, mid, :] == load_rgb)
-    # SM 1: same green-dominant hue, strictly lighter (higher mean RGB) due to 0.25x occupancy
-    sm0_lum = float(panel_b.raster[0, mid, :].mean())
-    sm1_lum = float(panel_b.raster[1, mid, :].mean())
-    assert sm1_lum > sm0_lum + 15.0
-    assert np.all(panel_b.raster[1, mid, 1] > panel_b.raster[1, mid, 0])
-    # SM 2: active unprobed CTA -> soft unobserved grey (not white)
-    assert np.all(panel_b.raster[2, mid, :] == unobs_rgb)
-    # SM 3: idle SM -> pure white
-    assert np.all(panel_b.raster[3, :, :] == 255)
+    # SM 0 (rows 0..3): 3 solid load_a sub-lanes + 1 solid epilogue_store sub-lane
+    sm0_rows = [panel_b.raster[r, mid, :] for r in range(4)]
+    assert sum(bool(np.all(arr == load_rgb)) for arr in sm0_rows) == 3
+    assert sum(bool(np.all(arr == epi_rgb)) for arr in sm0_rows) == 1
+    # SM 1 (rows 4..7): 1 solid load_a sub-lane + 3 pure white vacant sub-lanes (no alpha fade!)
+    assert np.all(panel_b.raster[4, mid, :] == load_rgb)
+    assert np.all(panel_b.raster[5:8, :, :] == 255)
+    # SM 2 (rows 8..11): 1 active unprobed sub-lane (#E8ECF1) + 3 pure white vacant sub-lanes
+    assert np.all(panel_b.raster[8, mid, :] == unobs_rgb)
+    assert np.all(panel_b.raster[9:12, :, :] == 255)
+    # SM 3 (rows 12..15): idle SM -> all pure white
+    assert np.all(panel_b.raster[12:16, :, :] == 255)
 
 
 def test_panel_c_64_row_high_concurrency_slot_folding_and_zero_collision(tmp_path):
@@ -2397,16 +2400,20 @@ def test_panel_b_depth_strictly_encodes_concurrent_cta_count():
     tl = decode.timeline_of(make(segs, 4 * wpc, size_log2=8), wpc, plan)
     pb = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=2)[0]
     assert pb.raster is not None
+    assert pb.raster.shape == (4, figure.PANEL_B_IMG_W, 3)  # 2 SMs x 2 stacked CTA sub-lanes
     assert "role-balanced dominant stage" in pb.title
+    load_hex = figure._region_hex_colours(probe.regions)[0]
+    load_rgb = np.array(figure._hex_to_rgb_u8(load_hex), dtype=np.uint8)
 
     # Bins for [50..250], [350..550], [650..850] us out of 900 us (2000 bins)
-    w1_rgb = pb.raster[0, 150:500, :]
-    w2_rgb = pb.raster[0, 820:1170, :]
-    w3_rgb = pb.raster[0, 1480:1830, :]
-    # 1 CTA with 4 warps == 1 CTA with 1 warp (bit-for-bit identical)
-    assert np.array_equal(w2_rgb, w3_rgb)
-    # 2 CTAs/SM is strictly darker (lower RGB luminance) than 1 CTA/SM
-    assert float(w2_rgb.mean()) > float(w1_rgb.mean()) + 20.0
+    # Window 1 (2 concurrent CTAs): BOTH sub-lanes of SM 0 are solid load_rgb
+    assert np.all(pb.raster[0, 150:500, :] == load_rgb)
+    assert np.all(pb.raster[1, 150:500, :] == load_rgb)
+    # Window 2 (1 CTA, 4 warps) & Window 3 (1 CTA, 1 warp): sub-lane 0 solid, sub-lane 1 pure white
+    assert np.all(pb.raster[0, 820:1170, :] == load_rgb)
+    assert np.all(pb.raster[1, 820:1170, :] == 255)
+    assert np.all(pb.raster[0, 1480:1830, :] == load_rgb)
+    assert np.all(pb.raster[1, 1480:1830, :] == 255)
 
     # Single-CTA max (max_cta == 1): full base saturation even when active warp count drops
     segs_1: dict[int, dict[str, Any]] = {}
@@ -2715,18 +2722,25 @@ def test_panel_b_exact_half_open_sweep_line_narrow_overlap_and_exact_handoff():
     assert pb_in.max_concurrency == pytest.approx(2.0)
     assert pc_in.n_slots == 2
     assert pb_in.raster is not None
+    assert pb_in.raster.shape == (2, figure.PANEL_B_IMG_W, 3)
     assert np.array_equal(pb_in.raster[0, 1000, :], load_rgb)
-    assert float(pb_in.raster[0, 400, :].mean()) > float(pb_in.raster[0, 1000, :].mean()) + 20.0
-    assert np.array_equal(pb_in.raster[0, 400, :], pb_in.raster[0, 1600, :])
+    assert np.array_equal(pb_in.raster[1, 1000, :], load_rgb)
+    assert np.array_equal(pb_in.raster[0, 400, :], load_rgb)
+    assert np.all(pb_in.raster[1, 400, :] == 255)
+    assert np.all(pb_in.raster[0, 1600, :] == 255)
+    assert np.array_equal(pb_in.raster[1, 1600, :], load_rgb)
 
     # 2. Narrow 100 ns overlap straddling bin 999 / 1000 boundary: [0, 500_050) + [499_950, 1e6)
     p_str = _two_cta_panels(500_050, 499_950)
     pb_str = p_str[0]
     assert pb_str.max_concurrency == pytest.approx(2.0)
     assert pb_str.raster is not None
+    assert pb_str.raster.shape == (2, figure.PANEL_B_IMG_W, 3)
     assert np.array_equal(pb_str.raster[0, 999, :], load_rgb)
+    assert np.array_equal(pb_str.raster[1, 999, :], load_rgb)
     assert np.array_equal(pb_str.raster[0, 1000, :], load_rgb)
-    assert float(pb_str.raster[0, 400, :].mean()) > float(pb_str.raster[0, 999, :].mean()) + 20.0
+    assert np.array_equal(pb_str.raster[1, 1000, :], load_rgb)
+    assert np.all(pb_str.raster[1, 400, :] == 255)
 
     # 3. Exact boundary handoff [0, 500_000) + [500_000, 1_000_000): max_cta=1, 1 slot
     p_eq = _two_cta_panels(500_000, 500_000)
@@ -3466,17 +3480,20 @@ def test_panel_b_adaptive_anti_flicker_preserves_edges_unobserved_and_concurrenc
         tl, probe, ctas, {0: 0, 1: 1}, 2, (0.0, 500.0), reg_hex
     )
     assert max_c == 2.0
-    # 1. Unobserved active gap on SM 0 ([210, 250] us -> x in [840, 1000]) stays exact #E8ECF1
+    assert img.shape == (4, figure.PANEL_B_IMG_W, 3)  # 2 SMs x 2 stacked solid CTA sub-lanes
+    # 1. Unobserved active gap on SM 0 lane 0 ([210, 250] us -> x in [840, 1000]) stays #E8ECF1
     unobs_slice = img[0, 860:980]
     assert np.all(unobs_slice == np.array(figure.PANEL_B_UNOBSERVED_RGB, dtype=np.uint8))
-    # 2. Inactive tail on SM 1 ([260, 500] us -> x in [1040, 2000]) stays pure white
-    assert np.all(img[1, 1060:1990] == 255)
-    # 3. Smoothed steady-state on SM 0 ([30, 180] us -> x in [120, 720]) has near-zero color flips
+    assert np.all(img[1, :, :] == 255)  # SM 0 ran 1 CTA -> lane 1 pure white
+    # 2. Inactive tail on SM 1 ([260, 500] us -> x in [1040, 2000]) stays pure white on both lanes
+    assert np.all(img[2:4, 1060:1990] == 255)
+    # 3. Smoothed steady-state on SM 0 lane 0 ([30, 180] us -> x in [120, 720]) has near-zero flips
     ss = img[0, 120:720]
     flips = int(np.any(ss[1:] != ss[:-1], axis=1).sum())
     assert flips / max(1, len(ss) - 1) < 0.02
-    # 4. Full-res concurrency shading on SM 1: 2-CTA band strictly darker than 1-CTA band
-    assert float(img[1, 100:400].mean()) < float(img[1, 550:850].mean()) - 15.0
+    # 4. Stacked solid lanes on SM 1: both solid in [0..120] us, lane 1 white in [120..240] us
+    assert np.all(img[2, 100:400] != 255) and np.all(img[3, 100:400] != 255)
+    assert np.all(img[2, 550:850] != 255) and np.all(img[3, 550:850] == 255)
 
     # 5. Low-flicker clean kernel: exact 2-phase split at t=250 us (x=1000) stays untouched
     segs_clean = {
@@ -3658,30 +3675,31 @@ def test_panel_b_per_sm_contiguous_smoothing_isolated_from_sparse_sms_and_gaps()
         tl, probe, ctas, {0: 0, 1: 1, 2: 2, 3: 3}, 4, (0.0, 1000.0), reg_hex
     )
     assert max_c == 2.0
+    assert img.shape == (8, figure.PANEL_B_IMG_W, 3)  # 4 SMs x 2 stacked solid CTA sub-lanes
 
-    # Expected RGB colors under 2-CTA peak scaling (alpha=1.0 for 2 CTAs, alpha=0.71 for 1 CTA)
-    load_rgb = np.array(figure._hex_to_rgb_u8(reg_hex[0]), dtype=np.float64)
-    wait_rgb = np.array(figure._hex_to_rgb_u8(reg_hex[2]), dtype=np.float64)
-    wait_2cta = np.clip(np.rint(wait_rgb), 0, 255).astype(np.uint8)
-    wait_1cta = np.clip(np.rint(255.0 * 0.29 + wait_rgb * 0.71), 0, 255).astype(np.uint8)
-    load_1cta = np.clip(np.rint(255.0 * 0.29 + load_rgb * 0.71), 0, 255).astype(np.uint8)
+    # Active sub-lanes paint 100% solid stage RGB; vacant sub-lanes remain pure white (255)
+    load_rgb = np.array(figure._hex_to_rgb_u8(reg_hex[0]), dtype=np.uint8)
+    wait_rgb = np.array(figure._hex_to_rgb_u8(reg_hex[2]), dtype=np.uint8)
     unobs_rgb = np.array(figure.PANEL_B_UNOBSERVED_RGB, dtype=np.uint8)
 
-    # 1. SM 1 bin 12 strictly keeps wait color (never PANEL_B_UNOBSERVED_RGB)
-    assert np.array_equal(img[1, 12], wait_2cta)
-    assert not np.array_equal(img[1, 12], unobs_rgb)
+    # 1. SM 1 (sub-rows 2 & 3) bin 12 (2 overlapping CTAs): BOTH lanes show solid wait_rgb
+    assert np.array_equal(img[2, 12], wait_rgb)
+    assert np.array_equal(img[3, 12], wait_rgb)
+    assert not np.array_equal(img[2, 12], unobs_rgb)
 
-    # 2. SM 2 bin 8 stays uncolored (#E8ECF1 inside active CTA), bins 9..11 keep wait (never load)
-    assert np.array_equal(img[2, 8], unobs_rgb)
+    # 2. SM 2 (sub-rows 4 & 5, 1 CTA): lane 0 keeps gap/wait, lane 1 stays pure white
+    assert np.array_equal(img[4, 8], unobs_rgb)
     for b_idx in (9, 10, 11):
-        assert np.array_equal(img[2, b_idx], wait_1cta)
-        assert not np.array_equal(img[2, b_idx], load_1cta)
+        assert np.array_equal(img[4, b_idx], wait_rgb)
+        assert not np.array_equal(img[4, b_idx], load_rgb)
+    assert np.all(img[5, :, :] == 255)
 
-    # 3. Even noisy SM 3 never bleeds across bin 8 gap, while its noisy tail [20..2000) is smoothed
-    assert np.array_equal(img[3, 8], unobs_rgb)
+    # 3. Noisy SM 3 (sub-rows 6 & 7, 1 CTA): never bleeds across bin 8, tail smoothed, lane 1 white
+    assert np.array_equal(img[6, 8], unobs_rgb)
     for b_idx in (9, 10, 11):
-        assert np.array_equal(img[3, b_idx], wait_1cta)
-    tail = img[3, 40:1960]
+        assert np.array_equal(img[6, b_idx], wait_rgb)
+    assert np.all(img[7, :, :] == 255)
+    tail = img[6, 40:1960]
     tail_flips = int(np.any(tail[1:] != tail[:-1], axis=1).sum())
     assert tail_flips / max(1, len(tail) - 1) < 0.05
 
@@ -4809,3 +4827,237 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
                     d_tops.append(ymn)
     assert w_bots and d_tops and max(w_bots) < min(d_tops) - 0.01
     assert sep_bots and all(sb < min(d_tops) - 1e-3 for sb in sep_bots)
+
+
+def test_panel_b_wait_dominance_keeps_active_warp_specialized_compute_visible():
+    """Panel B stays on active compute when specialized roles wait while another computes
+    (total_wait <= 3x total_work), and still shows wait when >75% of role weight stalls."""
+    # Three specialized roles: mma (1.0 work) vs sched (1.0 wait) + epilogue (1.0 wait)
+    # -> total_wait = 2.0 > total_work = 1.0 (old code turned 100% sand), yet 2.0 <= 3.0 * 1.0.
+    probe_ws = PROBE.model_copy(
+        update={"warp_roles": {"0": "mma", "1": "sched", "2-4": "epilogue"}}
+    )
+    recs_w0 = [(0, B, 0), (80_000, B_, 0), (80_000, C, 0), (100_000, C_, 0)]
+    recs_wait = [(0, C, 0), (100_000, C_, 0)]
+    segs = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_w0},
+        **{
+            w: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_wait}
+            for w in range(1, 5)
+        },
+    }
+    tl = decode.timeline_of(make(segs, 5, size_log2=10), 5, PLAN)
+    pb = figure.layout(tl, probe_ws, Selection((0,), (0,)), sm_count=2)[0]
+    assert pb.raster is not None
+    hexes = figure._region_hex_colours(probe_ws.regions)
+    math_rgb = np.array(figure._hex_to_rgb_u8(hexes[1]), dtype=np.uint8)
+    wait_rgb = np.array(figure._hex_to_rgb_u8(hexes[2]), dtype=np.uint8)
+    # Steady-state mainloop bins [100..1500]: math stays 100% visible despite 2 waiting roles
+    assert np.all(pb.raster[0, 100:1500, :] == math_rgb)
+    # Tail stall bins [1650..1950]: all roles waiting -> wait color dominates
+    assert np.all(pb.raster[0, 1650:1950, :] == wait_rgb)
+
+
+def test_async_legend_compact_omits_discrete_depth_buckets(tmp_path):
+    """When async depth is present, the top legend keeps compact `Async Issue` + `async in-flight`
+    without the redundant `d=0..d=7+` swatches or a boxed second legend."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+
+    iss, w_beg, w_end = 7, 8, 9 | END
+    tl = decode.timeline_of(
+        make(
+            {
+                0: {
+                    "t0": 0, "c0": 0, "rate": 1.0, "end": 2_000, "sm": 0,
+                    "records": [(100, iss, 0), (500, iss, 0)],
+                },
+                1: {
+                    "t0": 0, "c0": 0, "rate": 1.0, "end": 2_000, "sm": 0,
+                    "records": [
+                        (100, A, 0), (200, w_beg, 0), (350, w_end, 0),
+                        (600, w_beg, 0), (800, w_end, 0), (1_800, A_, 0),
+                    ],
+                },
+            },
+            2,
+        ),
+        2,
+        PLAN,
+    )
+    panels = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)
+    legend_labels: list[str] = []
+    boxed_legends: int = 0
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal boxed_legends
+        for leg in self_fig.legends:
+            if leg.get_frame_on():
+                boxed_legends += 1
+            legend_labels.extend(t.get_text() for t in leg.get_texts())
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, PROBE, None, tmp_path / "compact_async_legend.png")
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    assert "Async Issue" in legend_labels
+    assert "async in-flight" in legend_labels
+    assert boxed_legends == 0
+    for lbl, _ in figure.ASYNC_DEPTH_STOPS:
+        assert lbl not in legend_labels
+
+
+def test_panel_b_wait_dominance_exact_3x_boundary():
+    """Verify the strict `total_wait > 3.0 * total_work` boundary:
+    exact 3:1 wait:work stays on active compute, while 4:1 switches to wait."""
+    # Exact 3:1 (1 compute role vs 3 waiting roles) -> must keep compute color
+    probe_3to1 = PROBE.model_copy(
+        update={"warp_roles": {"0": "mma", "1": "w1", "2": "w2", "3": "w3"}}
+    )
+    recs_b = [(0, B, 0), (100_000, B_, 0)]
+    recs_c = [(0, C, 0), (100_000, C_, 0)]
+    segs_3to1 = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_b},
+        **{
+            w: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_c}
+            for w in range(1, 4)
+        },
+    }
+    tl_3to1 = decode.timeline_of(make(segs_3to1, 4, size_log2=10), 4, PLAN)
+    pb_3to1 = figure.layout(tl_3to1, probe_3to1, Selection((0,), (0,)), sm_count=1)[0]
+    hexes = figure._region_hex_colours(probe_3to1.regions)
+    math_rgb = np.array(figure._hex_to_rgb_u8(hexes[1]), dtype=np.uint8)
+    wait_rgb = np.array(figure._hex_to_rgb_u8(hexes[2]), dtype=np.uint8)
+    assert pb_3to1.raster is not None
+    assert np.all(pb_3to1.raster[0, 200:1800, :] == math_rgb)
+
+    # Strictly above 3:1 (1 compute role vs 4 waiting roles -> 4 > 3) -> must show wait color
+    probe_4to1 = PROBE.model_copy(
+        update={"warp_roles": {"0": "mma", "1": "w1", "2": "w2", "3": "w3", "4": "w4"}}
+    )
+    segs_4to1 = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_b},
+        **{
+            w: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_c}
+            for w in range(1, 5)
+        },
+    }
+    tl_4to1 = decode.timeline_of(make(segs_4to1, 5, size_log2=10), 5, PLAN)
+    pb_4to1 = figure.layout(tl_4to1, probe_4to1, Selection((0,), (0,)), sm_count=1)[0]
+    assert pb_4to1.raster is not None
+    assert np.all(pb_4to1.raster[0, 200:1800, :] == wait_rgb)
+
+
+def test_panel_b_overflow_9_ctas_uses_dedicated_overflow_lane_no_collision(tmp_path):
+    """When peak concurrency exceeds PANEL_B_MAX_SUBLANES (8), lanes 0..6 stay collision-free
+    and lanes >= 7 aggregate into the dedicated bottom overflow lane (never wrapping to lane 0)."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+
+    # CTA 0: [0, 100us) load (A); CTAs 1..7: [0, 10us) math (B); CTA 8: [1us, 100us) math (B)
+    recs_a = [(0, A, 0), (100_000, A_, 0)]
+    segs: dict[int, dict[str, Any]] = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0, "records": recs_a},
+    }
+    for c in range(1, 8):
+        segs[c] = {
+            "t0": 0, "c0": 0, "rate": 1.0, "end": 10_000, "sm": 0,
+            "records": [(0, B, 0), (10_000, B_, 0)],
+        }
+    segs[8] = {
+        "t0": 1_000, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0,
+        "records": [(0, B, 0), (99_000, B_, 0)],
+    }
+    tl = decode.timeline_of(make(segs, 9, size_log2=6), 1, PLAN)
+    panels = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)
+    pb = panels[0]
+    assert pb.max_concurrency == 9.0
+    assert pb.raster is not None and pb.raster.shape == (8, figure.PANEL_B_IMG_W, 3)
+
+    hexes = figure._region_hex_colours(PROBE.regions)
+    a_rgb = np.array(figure._hex_to_rgb_u8(hexes[0]), dtype=np.uint8)
+    b_rgb = np.array(figure._hex_to_rgb_u8(hexes[1]), dtype=np.uint8)
+    # In tail [30..90] us (x in [600..1800]): CTA 0 stays pure on lane 0, lanes 1..6 pure white,
+    # and overflow CTA 8 appears cleanly on dedicated overflow lane 7 (NO collision with lane 0!).
+    assert np.all(pb.raster[0, 600:1800, :] == a_rgb)
+    assert np.all(pb.raster[1:7, 600:1800, :] == 255)
+    assert np.all(pb.raster[7, 600:1800, :] == b_rgb)
+
+    texts: list[str] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            texts.extend(t.get_text() for t in ax.texts)
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, PROBE, None, tmp_path / "overflow_9cta.png")
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+    assert any("7 CTA lanes + overflow (9 max)" in t for t in texts)
+
+
+def test_panel_b_high_concurrency_rendered_png_sublanes_visible(tmp_path):
+    """Rendered 200 DPI PNG at 148 SMs × 8 concurrent CTAs/SM scales Panel B height and caps
+    white SM separators so all 8 sub-lanes (including edge lanes 0 & 7 across a major SM divider)
+    remain distinctly visible as solid stage pixels."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    import matplotlib.image as mpimg
+
+    # Place 8 concurrent CTAs on SM 15 and SM 16 (straddling the major white divider at SM 16)
+    segs: dict[int, dict[str, Any]] = {}
+    seg_id = 0
+    for sm in (15, 16):
+        for lane in range(8):
+            beg, end = (A, A_) if (lane % 2 == 0) else (B, B_)
+            segs[seg_id] = {
+                "t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": sm,
+                "records": [(0, beg, 0), (100_000, end, 0)],
+            }
+            seg_id += 1
+    tl = decode.timeline_of(make(segs, seg_id, size_log2=6), 1, PLAN)
+    panels = figure.layout(tl, PROBE, Selection((15,), (0,)), sm_count=148)
+    pb = panels[0]
+    assert pb.raster is not None and pb.raster.shape == (148 * 8, figure.PANEL_B_IMG_W, 3)
+
+    bbox_px: dict[str, Any] = {}
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        # Panel B heatmap is the axes whose y-limits span (147.5, -0.5)
+        for ax in self_fig.axes:
+            y0, y1 = ax.get_ylim()
+            if abs(y0 - 147.5) < 0.1 and abs(y1 + 0.5) < 0.1:
+                bb = ax.get_window_extent()
+                bbox_px["x0"] = int(round(bb.x0))
+                bbox_px["x1"] = int(round(bb.x1))
+                bbox_px["y_top"] = int(round(self_fig.bbox.height - bb.y1))
+                bbox_px["y_bot"] = int(round(self_fig.bbox.height - bb.y0))
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    out_png = tmp_path / "panel_b_148sm_8cta.png"
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, PROBE, None, out_png)
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    arr = (mpimg.imread(out_png)[:, :, :3] * 255.0).round().astype(np.uint8)
+    x_mid = (bbox_px["x0"] + bbox_px["x1"]) // 2
+    hm_h = bbox_px["y_bot"] - bbox_px["y_top"]
+    # Verify every single sub-lane 0..7 on BOTH SM 15 and SM 16 has solid non-white pixels
+    for sm in (15, 16):
+        for lane in range(8):
+            frac_c = (sm + (lane + 0.5) / 8.0) / 148.0
+            y_px = bbox_px["y_top"] + int(round(frac_c * hm_h))
+            rgb = arr[y_px, x_mid]
+            assert not np.all(rgb >= 245), (
+                f"SM {sm} lane {lane} (y={y_px}) occluded by white separator: rgb={rgb.tolist()}"
+            )

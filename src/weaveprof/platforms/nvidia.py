@@ -128,7 +128,7 @@ _BW_ARCHS = ("sm_100a", "sm_100f", "sm_100")
 
 def _blackwell(name: str, archs: tuple[str, ...], metric_set: str = "gb10x") -> Platform:
     return _template(
-        name, archs, 148, _BLACKWELL_MAIN, _BLACKWELL_SYNC, metric_set, 100000, 2048, 32, 233472
+        name, archs, 148, _BLACKWELL_MAIN, _BLACKWELL_SYNC, metric_set, 200000, 2048, 32, 233472
     )
 
 
@@ -146,7 +146,7 @@ _GENERIC_ARCHS: dict[str, Platform] = {
         "SM89", ("sm_89",), 142, _ADA_MAIN, _STD_SYNC, "ad10x", 100000, 1536, 24, 102400
     ),
     "9.0": _template(
-        "SM90", ("sm_90a", "sm_90"), 132, _HOPPER_MAIN, _STD_SYNC, "gh100", 100000, 2048, 32, 233472
+        "SM90", ("sm_90a", "sm_90"), 132, _HOPPER_MAIN, _STD_SYNC, "gh100", 200000, 2048, 32, 233472
     ),
     "10.0": _blackwell("SM100", _BW_ARCHS),
     "10.1": _blackwell("SM101", _BW_ARCHS),

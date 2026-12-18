@@ -50,6 +50,8 @@ FLAGGED = " *"
 PANEL_B_IMG_W = 2000
 PANEL_B_COARSE_BINS = 160
 PANEL_B_FLICKER_THRESHOLD = 0.14
+PANEL_B_WAIT_DOM_RATIO = 3.0  # wait overrides active work only when wait > 3x work (>75%)
+PANEL_B_MAX_SUBLANES = 8  # stack per-SM concurrent CTA sub-lanes up to 8 solid rows/SM
 PANEL_B_UNOBSERVED_RGB = (232, 236, 241)  # #E8ECF1: active CTA with no probed regions
 PANEL_B_WAIT_RGB = (216, 192, 154)  # #D8C09A: calm low-saturation waiting tone
 UNOBSERVED_BG = "#EFEFEF"  # soft grey row backdrop for unobserved warps in Panels C/D
@@ -1416,7 +1418,9 @@ def _smooth_panel_b_noisy_sms(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Per-SM adaptive anti-flicker smoothing strictly inside contiguous colored runs."""
     n_sms, width = best_work_kind.shape
-    fine_wait = sm_is_active & (total_wait > 1e-12) & (total_wait > total_work)
+    fine_wait = (
+        sm_is_active & (total_wait > 1e-12) & (total_wait > PANEL_B_WAIT_DOM_RATIO * total_work)
+    )
     fine_work = sm_is_active & (total_work > 1e-12) & (~fine_wait) & (best_work_kind >= 0)
     dom_kind = np.full((n_sms, width), -2, dtype=np.int32)
     dom_kind[fine_work] = best_work_kind[fine_work]
@@ -1460,7 +1464,7 @@ def _smooth_panel_b_noisy_sms(
                 twk_sl = total_work[sm_i, ws:we]
                 twt_sl = total_wait[sm_i, ws:we]
                 sum_wk, sum_wt = float(twk_sl.sum()), float(twt_sl.sum())
-                if sum_wt > 1e-12 and sum_wt > sum_wk:
+                if sum_wt > 1e-12 and sum_wt > PANEL_B_WAIT_DOM_RATIO * sum_wk:
                     weights_wt: dict[int, float] = {}
                     for kv, wv in zip(
                         best_wait_kind[sm_i, ws:we].tolist(), twt_sl.tolist(), strict=True
@@ -1504,52 +1508,90 @@ def _build_panel_b_raster(
     window: tuple[float, float],
     region_hex: Sequence[str],
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Build exact `(max(1, n_sms), PANEL_B_IMG_W, 3)` RGB bitmap + `(W,)` mean CTAs/SM."""
-    img = np.full((max(1, n_sms), PANEL_B_IMG_W, 3), 255, dtype=np.uint8)
+    """Build solid `(max(1, n_sms * n_lanes), PANEL_B_IMG_W, 3)` RGB bitmap + `(W,)` mean CTAs/SM.
+
+    When multiple CTAs run concurrently on an SM (`max_cta_per_sm > 1`), each SM row is subdivided
+    vertically into `min(max_cta_per_sm, PANEL_B_MAX_SUBLANES)` stacked CTA sub-lanes painted in
+    100% solid stage RGB (vacant sub-lanes remain pure white — never alpha-faded).
+    """
     mean_conc = np.zeros(PANEL_B_IMG_W, dtype=np.float64)
     x_span = window[1] - window[0]
     warps = timeline.warps
     if not n_sms or x_span <= 0.0 or not len(ctas) or not len(warps):
-        return img, mean_conc, 1.0
+        return np.full((max(1, n_sms), PANEL_B_IMG_W, 3), 255, dtype=np.uint8), mean_conc, 1.0
 
-    max_seg = int(warps["segment"].max())
-    seg_to_sm = np.full(max_seg + 1, -1, dtype=np.int64)
-    warp_sms = np.array([sm_to_row.get(int(s), -1) for s in warps["sm"].tolist()], dtype=np.int64)
-    seg_to_sm[warps["segment"]] = warp_sms
-
-    active_warp_dur = np.zeros((n_sms, PANEL_B_IMG_W), dtype=np.float64)
-    _accumulate_intervals(
-        active_warp_dur, warp_sms, warps["start"] / 1e3, warps["end"] / 1e3, window[0], x_span
-    )
     cta_rows = np.array([sm_to_row.get(int(s), -1) for s in ctas["sm"].tolist()], dtype=np.int64)
     cta_active = np.zeros((n_sms, PANEL_B_IMG_W), dtype=np.float64)
     _accumulate_intervals(
         cta_active, cta_rows, ctas["start"] / 1e3, ctas["end"] / 1e3, window[0], x_span
     )
     bin_w = x_span / PANEL_B_IMG_W
-    cta_conc = cta_active / max(bin_w, 1e-12)
-    mean_conc = cta_conc.mean(axis=0)
-    sm_is_active = (active_warp_dur > 1e-12) | (cta_active > 1e-12)
+    mean_conc = (cta_active / max(bin_w, 1e-12)).mean(axis=0)
+
+    _, max_cta_per_sm = _sweep_sm_cta_peaks(ctas, sm_to_row, n_sms, window, PANEL_B_IMG_W)
+    n_lanes = min(max(1, max_cta_per_sm), PANEL_B_MAX_SUBLANES)
+    n_sub = n_sms * n_lanes
+    img = np.full((n_sub, PANEL_B_IMG_W, 3), 255, dtype=np.uint8)
+
+    cta_to_sub: dict[int, int] = {}
+    if n_lanes == 1:
+        for cta_id, row_i in zip(ctas["cta"].tolist(), cta_rows.tolist(), strict=True):
+            if row_i >= 0:
+                cta_to_sub[int(cta_id)] = row_i
+    else:
+        by_sm: dict[int, list[tuple[int, int, int]]] = {}
+        for cta_id, row_i, s_ns, e_ns in zip(
+            ctas["cta"].tolist(), cta_rows.tolist(),
+            ctas["start"].tolist(), ctas["end"].tolist(), strict=True,
+        ):
+            if row_i >= 0:
+                by_sm.setdefault(row_i, []).append((int(s_ns), int(e_ns), int(cta_id)))
+        for row_i, items in by_sm.items():
+            # Place longer CTAs in top sub-lanes on start-time ties so tails drop cleanly
+            items.sort(key=lambda it: (it[0], -it[1], it[2]))
+            lanes = _places(
+                np.array([it[0] for it in items], dtype=np.float64),
+                np.array([it[1] for it in items], dtype=np.float64),
+            )
+            for (_, _, cta_id), lane in zip(items, lanes.tolist(), strict=True):
+                cta_to_sub[cta_id] = row_i * n_lanes + min(int(lane), n_lanes - 1)
+
+    max_seg = int(warps["segment"].max())
+    seg_to_sub = np.full(max_seg + 1, -1, dtype=np.int64)
+    warp_sub = np.array(
+        [
+            cta_to_sub.get(int(c), sm_to_row[int(s)] * n_lanes)
+            if int(s) in sm_to_row
+            else -1
+            for c, s in zip(warps["cta"].tolist(), warps["sm"].tolist(), strict=True)
+        ],
+        dtype=np.int64,
+    )
+    seg_to_sub[warps["segment"]] = warp_sub
+
+    active_warp_dur = np.zeros((n_sub, PANEL_B_IMG_W), dtype=np.float64)
+    _accumulate_intervals(
+        active_warp_dur, warp_sub, warps["start"] / 1e3, warps["end"] / 1e3, window[0], x_span
+    )
+    cta_sub_rows = np.array(
+        [cta_to_sub.get(int(c), -1) for c in ctas["cta"].tolist()], dtype=np.int64
+    )
+    cta_sub_active = np.zeros((n_sub, PANEL_B_IMG_W), dtype=np.float64)
+    _accumulate_intervals(
+        cta_sub_active, cta_sub_rows, ctas["start"] / 1e3, ctas["end"] / 1e3, window[0], x_span
+    )
+    sub_is_active = (active_warp_dur > 1e-12) | (cta_sub_active > 1e-12)
 
     best_work_kind, best_wait_kind, total_work, total_wait = _aggregate_dominant_stages(
-        timeline, probe, seg_to_sm, n_sms, window, PANEL_B_IMG_W, role_balanced=True
+        timeline, probe, seg_to_sub, n_sub, window, PANEL_B_IMG_W, role_balanced=True
     )
 
-    bin_peak_cta, max_cta_per_sm = _sweep_sm_cta_peaks(
-        ctas, sm_to_row, n_sms, window, PANEL_B_IMG_W
-    )
-    if max_cta_per_sm <= 1:
-        alpha = np.ones((n_sms, PANEL_B_IMG_W), dtype=np.float64)
-    else:
-        bin_cta_count = np.clip(bin_peak_cta, 1, max_cta_per_sm).astype(np.float64)
-        alpha = 0.42 + 0.58 * (bin_cta_count / float(max_cta_per_sm))
-
-    img[sm_is_active] = PANEL_B_UNOBSERVED_RGB
-    rgb_lut = np.array([_hex_to_rgb_u8(h) for h in region_hex], dtype=np.float64)
-    wait_fallback = np.array(PANEL_B_WAIT_RGB, dtype=np.float64)
+    img[sub_is_active] = PANEL_B_UNOBSERVED_RGB
+    rgb_lut = np.array([_hex_to_rgb_u8(h) for h in region_hex], dtype=np.uint8)
+    wait_fallback = np.array(PANEL_B_WAIT_RGB, dtype=np.uint8)
 
     work_dom, wait_dom, best_work_kind, best_wait_kind = _smooth_panel_b_noisy_sms(
-        best_work_kind, best_wait_kind, total_work, total_wait, sm_is_active
+        best_work_kind, best_wait_kind, total_work, total_wait, sub_is_active
     )
 
     if work_dom.any() and len(rgb_lut):
@@ -1557,11 +1599,7 @@ def _build_panel_b_raster(
         wk = best_work_kind[ys, xs]
         ok = wk >= 0
         if ok.any():
-            ys, xs, wk = ys[ok], xs[ok], wk[ok]
-            a_w = alpha[ys, xs][:, None]
-            img[ys, xs] = np.clip(np.rint(255.0 * (1.0 - a_w) + rgb_lut[wk] * a_w), 0, 255).astype(
-                np.uint8
-            )
+            img[ys[ok], xs[ok]] = rgb_lut[wk[ok]]
     if wait_dom.any():
         ys, xs = np.nonzero(wait_dom)
         wk = best_wait_kind[ys, xs]
@@ -1570,8 +1608,7 @@ def _build_panel_b_raster(
             rgb_lut[np.maximum(wk, 0)] if len(rgb_lut) else wait_fallback,
             wait_fallback,
         )
-        a_w = alpha[ys, xs][:, None]
-        img[ys, xs] = np.clip(np.rint(255.0 * (1.0 - a_w) + base * a_w), 0, 255).astype(np.uint8)
+        img[ys, xs] = base
     return img, mean_conc, float(max_cta_per_sm)
 
 
@@ -2141,7 +2178,7 @@ def _build_folded_cta_bars(
         best_wk, best_wt, tot_wk, tot_wt = _aggregate_dominant_stages(
             timeline, probe, seg_to_local, n_batch, window, PANEL_B_IMG_W, role_balanced=True
         )
-        wait_dom = (tot_wt > 1e-12) & (tot_wt > tot_wk)
+        wait_dom = (tot_wt > 1e-12) & (tot_wt > PANEL_B_WAIT_DOM_RATIO * tot_wk)
         work_dom = (tot_wk > 1e-12) & (~wait_dom)
         dom_kind = np.full((n_batch, PANEL_B_IMG_W), -2, dtype=np.int32)
         dom_kind[work_dom] = best_wk[work_dom]
@@ -3528,7 +3565,6 @@ def _draw(
         d > 0 for p in panels for s in p.async_strips for _, _, d in s.segments
     ) or any(bool(p.async_rail_spans) for p in panels)
     has_async_pins = any(bool(s.issues) for p in panels for s in p.async_strips)
-    has_async_legend = has_async_depth or has_async_pins
     has_async_waits = any(
         len(p.bars) and bool((p.bars["kind"] == WAIT).any())
         for p in panels
@@ -3552,6 +3588,18 @@ def _draw(
     if has_async_waits:
         handles.append(
             Patch(facecolor="#475569", edgecolor="#1E293B", linewidth=0.45, label="async wait")
+        )
+    if has_async_pins:
+        handles.append(
+            Line2D(
+                [0], [0], marker="v", color=ASYNC_PIN_COLOR, markerfacecolor=ASYNC_PIN_COLOR,
+                markeredgecolor="#FFFFFF", markeredgewidth=0.5, markersize=6.5, linewidth=0.8,
+                label="Async Issue",
+            )
+        )
+    if has_async_depth:
+        handles.append(
+            Patch(facecolor="#5B5FE8", edgecolor="#312E81", linewidth=0.5, label="async in-flight")
         )
     if has_unobserved:
         handles.append(
@@ -3593,13 +3641,21 @@ def _draw(
             )
 
     header_in = 0.80 + (0.22 * len(notes) + 0.06 if (has_hw and notes) else 0.0)
-    header_in += 0.27 * len(leg1_rows) + 0.14 + (0.40 if has_async_legend else 0.0)
+    header_in += 0.27 * len(leg1_rows) + 0.14
     header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
 
     panel_heights: list[float] = [2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))]
     for p in panels:
         if p.kind == "sm_waterfall":
-            panel_heights.append(max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40)))
+            base_h = max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40))
+            n_sub = (
+                p.raster.shape[0]
+                if p.raster is not None and p.raster.ndim >= 2
+                else max(1, len(p.rows))
+            )
+            n_lanes = max(1, n_sub // max(len(p.rows), 1))
+            min_sub_h = (n_sub * 2.5 / DPI + 0.42) if n_lanes > 1 else 0.0
+            panel_heights.append(max(base_h, min(15.5, min_sub_h)))
         else:
             n_r = max(1, len(p.rows))
             if p.folded:
@@ -3692,25 +3748,6 @@ def _draw(
         region_legends.append(leg_row)
         cursor_in += 0.27
     cursor_in += 0.08
-
-    if has_async_legend:
-        h2: list[Any] = []
-        if has_async_pins:
-            h2.append(Line2D(
-                [0], [0], marker="v", color=ASYNC_PIN_COLOR, markerfacecolor=ASYNC_PIN_COLOR,
-                markeredgecolor="#FFFFFF", markeredgewidth=0.5, markersize=6.5, linewidth=0.8,
-                label="Async Issue",
-            ))
-        if has_async_depth:
-            h2.extend(
-                Patch(facecolor=col, edgecolor="#64748B", linewidth=0.5, label=lbl)
-                for lbl, col in ASYNC_DEPTH_STOPS
-            )
-        figure.legend(
-            handles=h2, loc="upper center", bbox_to_anchor=(0.5, 1.0 - cursor_in / fig_h),
-            ncol=len(h2), frameon=True, facecolor="#F8FAFC", edgecolor="#E2E8F0",
-            fontsize=8.0, handlelength=1.25, handletextpad=0.4, columnspacing=0.95,
-        )
 
     # --- Panel A ---
     panel_a_texts: list[Any] = []
@@ -3857,6 +3894,17 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
             sep_lw, major_lw = 0.65, 1.05
         else:
             sep_lw, major_lw = 0.45, 0.80
+        n_lanes = (
+            max(1, panel.raster.shape[0] // n_rows)
+            if panel.raster is not None and panel.raster.ndim >= 2
+            else 1
+        )
+        ax_h_px = ax.get_position().height * ax.figure.get_figheight() * ax.figure.dpi
+        lane_px = ax_h_px / max(n_rows * n_lanes, 1)
+        max_sep_pt = max(0.25, 0.30 * lane_px * 72.0 / ax.figure.dpi)
+        max_major_pt = max(0.35, 0.45 * lane_px * 72.0 / ax.figure.dpi)
+        sep_lw = min(sep_lw, max_sep_pt)
+        major_lw = min(major_lw, max_major_pt)
         step = _nice_sm_tick_step(n_rows)
         major_ys = {tick - 0.5 for tick in range(step, n_rows, step)}
         minor_seps: list[list[tuple[float, float]]] = []
@@ -3908,13 +3956,14 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
             and panel.span[1] > panel.span[0]
         ):
             t_edges = np.linspace(
-                panel.span[0], panel.span[1], len(panel.concurrency), endpoint=False
+                panel.span[0], panel.span[1], len(panel.concurrency) + 1
             )
+            conc_ext = np.append(panel.concurrency, panel.concurrency[-1])
             conc_ax.fill_between(
-                t_edges, 0.0, panel.concurrency, step="post", color="#64748B", alpha=0.26, zorder=2
+                t_edges, 0.0, conc_ext, step="post", color="#64748B", alpha=0.26, zorder=2
             )
             conc_ax.step(
-                t_edges, panel.concurrency, where="post", color="#334155", linewidth=0.95, zorder=3
+                t_edges, conc_ext, where="post", color="#334155", linewidth=0.95, zorder=3
             )
         if panel.zoom_span is not None:
             _draw_zoom_box(
@@ -3930,11 +3979,15 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
             conc_ax.spines[s].set_color("#E2E8F0")
         for s in ("left", "bottom"):
             conc_ax.spines[s].set_color("#94A3B8")
-        cue = (
-            "Hue = stage · 1 CTA/SM max"
-            if top_tick <= 1
-            else f"Hue = stage · Depth = 1–{top_tick} CTAs/SM"
-        )
+        if top_tick <= 1:
+            cue = "Hue = stage · 1 CTA/SM max"
+        elif top_tick <= PANEL_B_MAX_SUBLANES:
+            cue = f"Hue = stage · {top_tick} stacked CTA lanes/SM"
+        else:
+            cue = (
+                f"Hue = stage · {PANEL_B_MAX_SUBLANES - 1} CTA lanes"
+                f" + overflow ({top_tick} max)"
+            )
         conc_ax.text(
             1.0, 1.08, cue, transform=conc_ax.transAxes,
             ha="right", va="bottom", fontsize=7.6, color="#475569",
