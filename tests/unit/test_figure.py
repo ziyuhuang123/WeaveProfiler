@@ -57,7 +57,7 @@ def test_ctas_at_the_same_time_on_one_sm_get_rows_of_their_own():
     place = figure._places(np.array([0.0, 0.0, 300.0]), np.array([300.0, 100.0, 500.0]))
     assert list(place) == [0, 1, 0]
     panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[1]
-    assert panel.rows == ("Slot 0 · W00 · unobserved", "Slot 1 · W00 · unobserved")
+    assert panel.rows == ("CTA 1+ · W00 · unobserved", "CTA 2 · W00 · unobserved")
     assert panel.unobserved_rows == frozenset({0, 1})
 
 
@@ -1075,7 +1075,7 @@ def test_panel_c_and_d_match_per_cta_roles_on_heterogeneous_ctas():
         PLAN,
     )
     panels_c = figure.layout(tl_same_sm, PROBE, Selection((0,), (0,)), zoom_window=(0.0, 0.05))
-    assert panels_c[1].rows == ("Slot 0 · W00 · producer", "Slot 1 · W00 · consumer")
+    assert panels_c[1].rows == ("CTA 0 · W00 · producer", "CTA 1 · W00 · consumer")
     assert panels_c[2].rows == ("W00 · producer",)
 
 
@@ -4446,3 +4446,28 @@ def test_panel_d_crushed_subphase_threshold_and_per_op_wait_isolation():
         plan,
     )
     assert len(figure.layout(tl_sw, probe, Selection((0,), (0,)), sm_count=2)) == 2
+
+
+def test_multi_cta_unfolded_uses_real_cta_ids_without_slot_terminology():
+    """Multi-CTA unfolded Panel C prefixes rows with chronological real CTA IDs and never 'Slot'."""
+    tl = decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+                2: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+                3: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+            },
+            4,
+        ),
+        2,
+        PLAN,
+    )
+    pc = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=2)[1]
+    assert not pc.folded
+    assert all("Slot" not in r for r in pc.rows)
+    assert "slot" not in pc.title.lower()
+    assert "2 concurrent CTAs (2 × 2 warps)" in pc.title
+    assert pc.rows[0].startswith("CTA 0 · W00") and pc.rows[2].startswith("CTA 1 · W00")
+    assert len(pc.cta_envelopes) == 2
+    assert figure._format_binned_row_ranges([0, 1, 2], pc.rows) == "CTA 0 W00–W01, CTA 1 W00"

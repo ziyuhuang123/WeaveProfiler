@@ -141,8 +141,8 @@ _CATEGORY_ALIASES: dict[str, str] = {
     "reduce": "reduce", "reduction": "reduce", "softmax": "reduce",
 }
 
-_LABEL_PREFIX_RE = re.compile(r"^(?:Slot\s+\d+\s*·\s*)?W\d+(?:\s*·\s*)")
-_WARP_TOKEN_RE = re.compile(r"^(?:Slot\s+(\d+)\s*·\s*)?(W(\d+))\b")
+_LABEL_PREFIX_RE = re.compile(r"^(?:(?:CTA\s+\S+|Slot\s+\d+)\s*·\s*)?W\d+(?:\s*·\s*)")
+_WARP_TOKEN_RE = re.compile(r"^(?:(CTA\s+\S+|Slot\s+\d+)\s*·\s*)?(W(\d+))\b")
 _COMPUTE_PREFIX_RE = re.compile(r"^compute\s*(?:—|-|:)\s*", re.IGNORECASE)
 _SCALE_MULT_RE = re.compile(
     r"(?<![A-Za-z0-9_])[x×]\d+(?:\.\d+)?(?![A-Za-z0-9_])", re.IGNORECASE
@@ -283,11 +283,11 @@ def _measure_plot_width_px(
         explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=n)
         max_lbl = 8
         for p in range(places):
-            slot_ctas = [int(c) for c, pl in zip(on_sm["cta"], place, strict=True) if int(pl) == p]
+            slot_ctas = _ordered_slot_ctas(on_sm, place, p)
+            cta_prefix = _format_cta_prefix(slot_ctas, places)
             roles = _resolve_display_roles(timeline, probe, slot_ctas, explicit)
             for w in range(n):
-                lbl = _format_warp_row(w, roles.get(w, ""), slot=None if places <= 1 else p)
-                max_lbl = max(max_lbl, len(lbl))
+                max_lbl = max(max_lbl, len(_format_warp_row(w, roles.get(w, ""), cta_prefix)))
     return _estimate_plot_width_px(_estimate_left_margin(max_lbl))
 
 
@@ -1854,9 +1854,26 @@ def _resolve_display_roles(
     return resolved
 
 
-def _format_warp_row(w: int, role: str, slot: int | None = None) -> str:
+def _ordered_slot_ctas(on_sm: np.ndarray, place: np.ndarray, p: int) -> list[int]:
+    rows_p = [
+        (float(s), float(e), int(c)) for c, pl, s, e in zip(
+            on_sm["cta"].tolist(), place.tolist(),
+            on_sm["start"].tolist(), on_sm["end"].tolist(), strict=True,
+        ) if int(pl) == p
+    ]
+    return [c for _, _, c in sorted(rows_p)]
+
+
+def _format_cta_prefix(slot_ctas: Sequence[int], places: int) -> str | None:
+    if places <= 1:
+        return None
+    seen = list(dict.fromkeys(int(c) for c in slot_ctas))
+    return f"CTA {seen[0]}" if len(seen) == 1 else (f"CTA {seen[0]}+" if seen else None)
+
+
+def _format_warp_row(w: int, role: str, cta_prefix: str | None = None) -> str:
     base = f"W{w:02d} · {role}" if role else f"W{w:02d}"
-    return f"Slot {slot} · {base}" if slot is not None else base
+    return f"{cta_prefix} · {base}" if cta_prefix else base
 
 
 def _build_warp_rows(
@@ -1868,7 +1885,7 @@ def _build_warp_rows(
     strips: Sequence[AsyncStrip],
     *,
     row_offset: int = 0,
-    slot_prefix: int | None = None,
+    cta_prefix: str | None = None,
     active_rows: set[int] | None = None,
 ) -> tuple[list[str], list[str], set[int], list[str]]:
     """Shared warp-row / unobserved / role-summary builder for Panels C & D."""
@@ -1885,7 +1902,7 @@ def _build_warp_rows(
     for w in range(n):
         r_idx = row_offset + w
         role = roles.get(w, "")
-        rows_out.append(_format_warp_row(w, role, slot=slot_prefix))
+        rows_out.append(_format_warp_row(w, role, cta_prefix=cta_prefix))
         row_roles_out.append(role)
         exp_idle = w in explicit and _is_explicit_idle(explicit[w])
         if not exp_idle and (
@@ -2115,11 +2132,19 @@ def _one_sm(
     row_roles_list: list[str] = []
     unique_roles: list[str] = []
     unobs_all: set[int] = set()
+    unfolded_envelopes = [
+        (int(p), int(cid), float(s_ns) / 1e3, float(e_ns) / 1e3)
+        for cid, p, s_ns, e_ns in zip(
+            on_sm["cta"].tolist(), place.tolist(),
+            on_sm["start"].tolist(), on_sm["end"].tolist(), strict=True,
+        )
+    ] if places >= 2 else []
     for p in range(places):
-        slot_ctas_p = [int(c) for c, pl in zip(on_sm["cta"], place, strict=True) if int(pl) == p]
+        slot_ctas_p = _ordered_slot_ctas(on_sm, place, p)
+        cta_prefix = _format_cta_prefix(slot_ctas_p, places)
         r_p, rr_p, u_p, ur_p = _build_warp_rows(
             timeline, probe, slot_ctas_p, explicit, bars, strips,
-            row_offset=p * n, slot_prefix=None if places <= 1 else p,
+            row_offset=p * n, cta_prefix=cta_prefix,
         )
         rows_list.extend(r_p)
         row_roles_list.extend(rr_p)
@@ -2134,7 +2159,10 @@ def _one_sm(
     elif len(on_sm) == 1:
         title = f"(C) SM {sm} · CTA {int(on_sm['cta'][0])} — {n} warps{role_summary}"
     elif places >= 2:
-        title = f"(C) SM {sm} — {len(on_sm)} CTAs ({places} slots × {n} warps){role_summary}"
+        desc = f"{len(on_sm)} concurrent CTAs" if len(on_sm) == places else (
+            f"{len(on_sm)} CTAs (peak {places} concurrent)"
+        )
+        title = f"(C) SM {sm} — {desc} ({places} × {n} warps){role_summary}"
     else:
         title = f"(C) SM {sm} — {len(on_sm)} CTAs, {n} warps{role_summary}"
     if any(d > 0 for s in strips for _, _, d in s.segments):
@@ -2152,6 +2180,7 @@ def _one_sm(
         async_strips=strips, y_label=f"SM {sm} warp", x_label=x_label,
         zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
         unobserved_rows=frozenset(unobs_all), n_slots=max(1, places),
+        cta_envelopes=tuple(unfolded_envelopes) if places >= 2 else (),
         slot_size=n if places >= 2 else 0, panel_sm=int(sm), cta_count=int(len(on_sm)),
         row_roles=tuple(row_roles_list),
     )
@@ -2192,7 +2221,7 @@ def _one_cta_zoom(
     explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=n)
     rows_list, row_roles_list, unobs_set, _ = _build_warp_rows(
         timeline, probe, [cta], explicit, bars, strips,
-        row_offset=0, slot_prefix=None, active_rows=cta_active_rows,
+        row_offset=0, cta_prefix=None, active_rows=cta_active_rows,
     )
     window_drawn_rows: set[int] = set(bars["row"].tolist()) if len(bars) else set()
     window_drawn_rows.update(
@@ -3847,7 +3876,12 @@ def _format_binned_row_ranges(row_ids: Sequence[int], row_labels: Sequence[str])
             ):
                 j += 1
         tok_e = parsed[j][2]
-        prefix = f"S{slot_s} " if slot_s is not None else ""
+        if slot_s is None:
+            prefix = ""
+        elif slot_s.startswith("Slot "):
+            prefix = f"S{slot_s.split()[1]} "
+        else:
+            prefix = f"{slot_s} "
         ranges.append(f"{prefix}{tok_s}" if i == j else f"{prefix}{tok_s}–{tok_e}")
         i = j + 1
     if len(ranges) > 4:
@@ -4175,6 +4209,16 @@ def _draw_warp_panel(
             box_s, box_e = max(z0, sel_cs), min(z1, sel_ce)
             if box_e > box_s:
                 _draw_zoom_box(ax, box_s, box_e, sel_slot - 0.44, 0.88, lw=1.85, fill=True)
+        elif not panel.folded and panel.n_slots >= 2 and panel.slot_size > 0 and sel_env:
+            sel_slot, sel_cs, sel_ce = sel_env
+            for zv in (z0, z1):
+                ax.axvline(zv, color=ZOOM_ACCENT, ls="--", lw=0.85, alpha=0.45, zorder=4.5)
+            box_s, box_e = max(z0, sel_cs), min(z1, sel_ce)
+            if box_e > box_s:
+                _draw_zoom_box(
+                    ax, box_s, box_e, sel_slot * panel.slot_size - 0.46, panel.slot_size - 0.08,
+                    lw=1.75, fill=False,
+                )
         else:
             _draw_zoom_box(ax, z0, z1, -0.5, n_rows, lw=1.55, fill=False)
 
