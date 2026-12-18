@@ -34,7 +34,7 @@ import numpy as np
 from weaveprof.export import Selection, cta_spans, warp_roles_of
 from weaveprof.formats import paths
 from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
-from weaveprof.model import RATE_OTHERS, CaptureData, Timeline
+from weaveprof.model import RATE_OTHERS, CaptureData, Timeline, local_async_ctas
 
 BAR = np.dtype(
     [("row", "<i8"), ("start", "<f8"), ("end", "<f8"), ("kind", "<i8"), ("level", "<i8")]
@@ -1685,6 +1685,7 @@ class _AsyncAnalysis:
     invalid_local_by_cta: Mapping[int, frozenset[int]]
     valid_all_ctas: frozenset[int]
     invalid_any_ctas: frozenset[int]
+    local_op_ctas: frozenset[tuple[str, int]] = frozenset()
 
     def xwarp_ops_for(
         self, ctas: set[int]
@@ -1725,6 +1726,7 @@ def _analyze_async_ops(
     invalid_local: dict[int, set[int]] = {}
     valid_any: set[int] = set()
     invalid_any: set[int] = set()
+    local_op_ctas_all: set[tuple[str, int]] = set()
 
     for op_ref in op_order:
         iss_arr = timeline.issues.get(op_ref)
@@ -1760,12 +1762,14 @@ def _analyze_async_ops(
         for seg, t_ns, slot in zip(
             sub_i["segment"].tolist(), sub_i["time"].tolist(), sub_i["slot"].tolist(), strict=True
         ):
-            t_us, cta, slot_i = float(t_ns) / 1e3, int(seg) // wpc, int(slot)
-            issues_by_cs.setdefault((cta, slot_i), []).append((int(seg), t_us))
+            t_us, seg_i, cta, slot_i = float(t_ns) / 1e3, int(seg), int(seg) // wpc, int(slot)
+            issues_by_cs.setdefault((cta, slot_i), []).append((seg_i, t_us))
             sc_i = issue_slots_by_cta.setdefault(cta, {})
             sc_i[slot_i] = sc_i.get(slot_i, 0) + 1
 
         cons_info: dict[tuple[int, int, int], tuple[float, bool, set[int]]] = {}
+        cons_local: dict[tuple[int, int, int, int], float] = {}
+        local_ctas: frozenset[int] = frozenset()
         if keep_w.any():
             sub_w = waits_all[keep_w]
             sub_w = sub_w[np.lexsort((sub_w["start"], sub_w["segment"]))]
@@ -1781,29 +1785,40 @@ def _analyze_async_ops(
                 )
                 ws_map = wait_slots_by_cta_seg.setdefault(cta, {}).setdefault(seg_i, {})
                 ws_map[slot_i] = ws_map.get(slot_i, 0) + 1
+            # Mode 1: per-warp private async queues (shared L4 predicate with decode.py).
+            local_ctas = local_async_ctas(sub_w, sub_i, wpc)
+            local_op_ctas_all.update((op_ref, c_l) for c_l in local_ctas)
+            # Mode 2: CTA-shared / cross-warp async pairing (single producer or broadcast).
             valid_ctas = {
                 cta
                 for cta, seg_slots in wait_slots_by_cta_seg.items()
-                if seg_slots
+                if cta not in local_ctas
+                and seg_slots
                 and (i_slots := issue_slots_by_cta.get(cta))
                 and all(ws_map == i_slots for ws_map in seg_slots.values())
             }
             causal_bad: set[int] = set()
-            for (cta, _wseg, slot), wlist in waits_by_cws.items():
+            for (cta, wseg, slot), wlist in waits_by_cws.items():
                 if cta not in valid_ctas or (cta, slot) not in issues_by_cs:
                     continue
                 ilist = issues_by_cs[(cta, slot)]
-                for k, (_ws, we) in enumerate(wlist):
-                    if k >= len(ilist) or we <= ilist[k][1]:
+                for k, (ws, we) in enumerate(wlist):
+                    if k >= len(ilist) or we <= ilist[k][1] or (
+                        wseg == ilist[k][0] and ilist[k][1] > ws
+                    ):
                         causal_bad.add(cta)
                         break
             valid_ctas -= causal_bad
             for bad_c, seg_slots in wait_slots_by_cta_seg.items():
-                if bad_c not in valid_ctas:
+                if bad_c not in valid_ctas and bad_c not in local_ctas:
                     invalid_any.add(bad_c)
                     for bad_seg in seg_slots:
                         invalid_local.setdefault(bad_c, set()).add(bad_seg % wpc)
             for (cta, wseg, slot), wlist in waits_by_cws.items():
+                if cta in local_ctas:
+                    for k, (_ws, we) in enumerate(wlist):
+                        cons_local[(cta, wseg, slot, k)] = we
+                    continue
                 if cta not in valid_ctas or (cta, slot) not in issues_by_cs:
                     continue
                 ilist = issues_by_cs[(cta, slot)]
@@ -1816,10 +1831,18 @@ def _analyze_async_ops(
                         prev[2].add(wseg % wpc)
                         cons_info[key] = (max(prev[0], we), prev[1] or is_cross, prev[2])
 
+        loc_rank: dict[tuple[int, int, int], int] = {}
         for (cta, slot), ilist in issues_by_cs.items():
+            is_loc = cta in local_ctas
             for k, (pseg, i_t) in enumerate(ilist):
-                info = cons_info.get((cta, slot, k))
                 pw = pseg % wpc
+                if is_loc:
+                    kl = loc_rank.get((cta, pseg, slot), 0)
+                    loc_rank[(cta, pseg, slot)] = kl + 1
+                    we_l = cons_local.get((cta, pseg, slot, kl))
+                    info = (we_l, False, {pw}) if we_l is not None else None
+                else:
+                    info = cons_info.get((cta, slot, k))
                 if info is not None:
                     valid_any.add(cta)
                     if info[1]:
@@ -1853,6 +1876,7 @@ def _analyze_async_ops(
         {k: frozenset(v) for k, v in invalid_local.items()},
         frozenset(valid_any - invalid_any),
         frozenset(invalid_any),
+        frozenset(local_op_ctas_all),
     )
 
 
@@ -1886,7 +1910,7 @@ def _reconstruct_async_strips(
         analysis = _analyze_async_ops(timeline, p_ref, target_ctas)
     row_issues: dict[int, list[float]] = {}
     row_ops: dict[int, int] = {}
-    row_cta_ivs: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    row_cta_ivs: dict[tuple[int, int, int], list[tuple[float, float]]] = {}
     invalid_row_ctas: set[tuple[int, int]] = set()
     for cta_b, ws_b in analysis.invalid_local_by_cta.items():
         if cta_b in target_ctas:
@@ -1905,10 +1929,11 @@ def _reconstruct_async_strips(
         if iss.max_we is None:
             invalid_row_ctas.add((r, iss.cta))
         elif iss.max_we > iss.t_us:
-            row_cta_ivs.setdefault((r, iss.cta), []).append((iss.t_us, iss.max_we))
+            scope_id = iss.pseg if (iss.op_ref, iss.cta) in analysis.local_op_ctas else -1
+            row_cta_ivs.setdefault((r, iss.cta, scope_id), []).append((iss.t_us, iss.max_we))
 
     row_cta_segs: dict[int, list[list[tuple[float, float, int]]]] = {}
-    for (r, cta), ivs in row_cta_ivs.items():
+    for (r, cta, _scope), ivs in row_cta_ivs.items():
         if (r, cta) in invalid_row_ctas or cta in invalid_ctas:
             continue
         segs_r, _, _ = _compute_depth_segments(ivs)
@@ -4156,7 +4181,7 @@ def _draw_warp_panel(
             a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
             if b_c > a_c:
                 has_s = _has_sub_strip(row_r)
-                eh, ey = (0.54, row_r - 0.14) if has_s else (0.74, float(row_r))
+                eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
                 ax.broken_barh(
                     [(a_c, b_c - a_c)], (ey - eh / 2.0, eh),
                     facecolors="#F1F5F9", edgecolors="none", linewidth=0.0, zorder=1.1,
@@ -4216,7 +4241,7 @@ def _draw_warp_panel(
                     sub = these[these["row"] == row_id]
                     has_s = _has_sub_strip(row_id)
                     if panel.folded:
-                        h, yc = (0.44, row_id - 0.14) if has_s else (0.64, float(row_id))
+                        h, yc = (0.42, row_id - 0.16) if has_s else (0.64, float(row_id))
                     elif has_s:
                         h, yc = max(0.16, 0.42 - 0.08 * int(level)), row_id - 0.18
                     else:
@@ -4269,7 +4294,7 @@ def _draw_warp_panel(
                 sub = waits[waits["row"] == row_id]
                 has_s = _has_sub_strip(row_id)
                 if panel.folded:
-                    wh, wy = (0.44, row_id - 0.14) if has_s else (0.64, float(row_id))
+                    wh, wy = (0.42, row_id - 0.16) if has_s else (0.64, float(row_id))
                 elif has_s:
                     wh, wy = 0.42, row_id - 0.18
                 else:
@@ -4294,7 +4319,7 @@ def _draw_warp_panel(
 
         for row_r, segs_r in capsule_segs_by_row.items():
             has_s = _has_sub_strip(row_r)
-            eh, ey = (0.54, row_r - 0.14) if has_s else (0.74, float(row_r))
+            eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
             ax.broken_barh(
                 segs_r, (ey - eh / 2.0, eh),
                 facecolors="none", edgecolors="#334155", linewidth=0.68, zorder=3.55,
@@ -4308,8 +4333,8 @@ def _draw_warp_panel(
                 continue
             env_list.sort(key=lambda iv: (iv[0], iv[1]))
             has_s = _has_sub_strip(row_r)
-            eh, ey = (0.54, row_r - 0.14) if has_s else (0.74, float(row_r))
-            y_lo, y_hi = ey - eh / 2.0 - 0.02, ey + eh / 2.0 + 0.02
+            eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
+            y_lo, y_hi = ey - eh / 2.0 - 0.02, ey + eh / 2.0 + (0.005 if has_s else 0.02)
             last_x = -math.inf
             for (prev_s, prev_e), (next_s, next_e) in zip(env_list, env_list[1:], strict=False):
                 if (next_s - prev_e) * px_per_us >= 6.0:

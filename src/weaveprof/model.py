@@ -253,3 +253,61 @@ def warp_anchor_sets(warps: Any) -> tuple[set[int], set[int]]:
     observed = {int(w) for w in np.unique(lanes).tolist()}
     reliable = {int(w) for w in np.unique(lanes[warps["rate_from"] < RATE_OTHERS]).tolist()}
     return observed, observed - reliable
+
+
+def local_async_ctas(waits: Any, issue: Any, warps_per_cta: int) -> frozenset[int]:
+    """Return CTAs whose async op uses per-warp private queues (2+ issuing warps/CTA).
+
+    A CTA qualifies iff >= 2 warps issue on it, the waiting warp segments equal the issuing
+    warp segments with identical per-(segment, slot) counts, and every paired same-warp
+    `(issue_time, wait_start, wait_end)` satisfies strict causality (`issue_time <= wait_start`
+    and `wait_end > issue_time`, with zero jitter slack).
+    """
+    if not len(waits) or not len(issue):
+        return frozenset()
+    wpc = max(1, int(warps_per_cta))
+    i_ord = np.lexsort((issue["time"], issue["slot"], issue["segment"]))
+    w_ord = np.lexsort((waits["start"], waits["slot"], waits["segment"]))
+
+    i_times: dict[tuple[int, int, int], list[float]] = {}
+    i_slots: dict[int, dict[int, dict[int, int]]] = {}
+    for seg, sl, t in zip(
+        issue["segment"][i_ord].tolist(),
+        issue["slot"][i_ord].tolist(),
+        issue["time"][i_ord].tolist(),
+        strict=True,
+    ):
+        s_i, sl_i, c_i = int(seg), int(sl), int(seg) // wpc
+        i_times.setdefault((c_i, s_i, sl_i), []).append(float(t))
+        sm = i_slots.setdefault(c_i, {}).setdefault(s_i, {})
+        sm[sl_i] = sm.get(sl_i, 0) + 1
+
+    w_spans: dict[tuple[int, int, int], list[tuple[float, float]]] = {}
+    w_slots: dict[int, dict[int, dict[int, int]]] = {}
+    for seg, sl, ws, we in zip(
+        waits["segment"][w_ord].tolist(),
+        waits["slot"][w_ord].tolist(),
+        waits["start"][w_ord].tolist(),
+        waits["end"][w_ord].tolist(),
+        strict=True,
+    ):
+        s_i, sl_i, c_i = int(seg), int(sl), int(seg) // wpc
+        w_spans.setdefault((c_i, s_i, sl_i), []).append((float(ws), float(we)))
+        sm = w_slots.setdefault(c_i, {}).setdefault(s_i, {})
+        sm[sl_i] = sm.get(sl_i, 0) + 1
+
+    cands = {
+        c
+        for c, ws_map in w_slots.items()
+        if (is_map := i_slots.get(c)) and len(is_map) >= 2 and ws_map == is_map
+    }
+    bad: set[int] = set()
+    for (c_i, s_i, sl_i), wlist in w_spans.items():
+        if c_i not in cands:
+            continue
+        ilist = i_times.get((c_i, s_i, sl_i), ())
+        if len(ilist) != len(wlist) or any(
+            it > ws or we <= it for it, (ws, we) in zip(ilist, wlist, strict=True)
+        ):
+            bad.add(c_i)
+    return frozenset(cands - bad)

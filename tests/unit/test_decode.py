@@ -2082,3 +2082,92 @@ def test_diagnostic_quality_per_role_self_pct_nested_union_and_wrong_slot_depth(
     assert inf_slot["mean_depth_while_active"] is None
     assert inf_slot["mean_depth_over_full_window"] is None
     assert "depth_note" not in inf_slot
+
+
+def test_per_warp_multi_issuer_async_in_flight_depth():
+    """Per-CTA warp-local async pairing: unequal warp lengths, mixed local+shared CTAs,
+    crossed-slot rejection, and same-warp issue-inside-wait causal rejection."""
+    # 1. Unequal per-warp private queues (W0: 3 ops, W1: 2 ops) -> both pair 1:1 locally
+    segs_uneq = {
+        0: {
+            "t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [
+                (100, ISSUE, 0), (200, ISSUE, 0), (250, WAIT, 0), (350, WAIT_, 0),
+                (400, ISSUE, 0), (450, WAIT, 0), (550, WAIT_, 0),
+                (650, WAIT, 0), (750, WAIT_, 0),
+            ],
+        },
+        1: {
+            "t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [
+                (110, ISSUE, 0), (210, ISSUE, 0), (260, WAIT, 0), (360, WAIT_, 0),
+                (460, WAIT, 0), (560, WAIT_, 0),
+            ],
+        },
+    }
+    s_u = decode.summarize(decode.timeline_of(make(segs_uneq, 2), 2, PLAN), PLAN, PROBE, None)
+    cons_u = s_u["async"][0]["consumers"][0]
+    assert cons_u["waits"] == 5 and cons_u["unpaired"] == 0
+    assert cons_u["in_flight"] is not None and cons_u["in_flight"]["max"] == 2
+    assert cons_u["in_flight"]["mean_depth_while_active"] > 1.0
+
+    # 2. Mixed CTA A (warp-local: W0 & W1 self-issue+wait) + CTA B (shared: W0 issue -> W1 wait)
+    segs_mix = {
+        0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [(100, ISSUE, 0), (150, WAIT, 0), (250, WAIT_, 0)]},
+        1: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [(110, ISSUE, 0), (160, WAIT, 0), (260, WAIT_, 0)]},
+        2: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [(100, ISSUE, 0)]},
+        3: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [(150, WAIT, 0), (250, WAIT_, 0)]},
+    }
+    s_m = decode.summarize(decode.timeline_of(make(segs_mix, 4), 2, PLAN), PLAN, PROBE, None)
+    assert all(
+        c["in_flight"] is not None and c["in_flight"]["max"] == 1 and c["unpaired"] == 0
+        for c in s_m["async"][0]["consumers"]
+    )
+
+    # 3. Equal totals with crossed slots (W0 issue 0 / wait 1; W1 issue 1 / wait 0) -> rejected
+    segs_xslot = {
+        0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [(100, ISSUE, 0), (200, WAIT, 1), (300, WAIT_, 1)]},
+        1: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+            "records": [(100, ISSUE, 1), (200, WAIT, 0), (300, WAIT_, 0)]},
+    }
+    s_x = decode.summarize(decode.timeline_of(make(segs_xslot, 2), 2, PLAN), PLAN, PROBE, None)
+    assert all(c["in_flight"] is None for c in s_x["async"][0]["consumers"])
+
+    # 4. Same-warp issue inside [wait_start, wait_end] (100 < 150 < 200) -> causal rejection
+    for segs_c in (
+        {
+            0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+                "records": [(100, WAIT, 0), (150, ISSUE, 0), (200, WAIT_, 0)]},
+            1: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+                "records": [(100, ISSUE, 0), (150, WAIT, 0), (200, WAIT_, 0)]},
+        },
+        {
+            0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+                "records": [(100, WAIT, 0), (150, ISSUE, 0), (200, WAIT_, 0)]},
+        },
+        # Compound slot-mismatch + same-warp causal violation: must NOT bypass via early return
+        {
+            0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1_000,
+                "records": [
+                    (50, ISSUE, 1), (100, WAIT, 0), (150, ISSUE, 0),
+                    (200, WAIT_, 0), (250, WAIT, 0), (300, WAIT_, 0),
+                ]},
+        },
+        # Cross-warp causal violation beyond 64 ns jitter: W0 issues 100 & 8000, W1 waits end <=600
+        {
+            0: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 10_000,
+                "records": [(100, ISSUE, 0), (8000, ISSUE, 0)]},
+            1: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 10_000,
+                "records": [(200, WAIT, 0), (300, WAIT_, 0), (500, WAIT, 0), (600, WAIT_, 0)]},
+        },
+    ):
+        wpc_c = len(segs_c)
+        s_c = decode.summarize(
+            decode.timeline_of(make(segs_c, wpc_c), wpc_c, PLAN), PLAN, PROBE, None
+        )
+        assert all(c["in_flight"] is None for c in s_c["async"][0]["consumers"])

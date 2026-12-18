@@ -1277,7 +1277,8 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
     per-warp issue/wait or pingpong consumers — matching `decode._consumer()` `in_flight: null`),
     no cross-warp depth segments are drawn, while main-track `WAIT` bars stay intact and valid
     sibling CTAs on the same row are unaffected."""
-    # 1. Independent per-warp async: W0 issues 4x & waits 4x, W1 issues 4x & waits 4x (total 8 > 4)
+    # 1. Independent per-warp 1:1 async (W0 4x & W1 4x): paired locally per warp in both
+    #    decode.summarize() and figure.layout() (no longer collapsed into CTA-wide 8 > 4)
     recs_w0 = []
     recs_w1 = []
     for k in range(4):
@@ -1296,14 +1297,17 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
         PLAN,
     )
     summary_indep = decode.summarize(indep_tl, PLAN, PROBE, None)
-    assert all(c["in_flight"] is None for c in summary_indep["async"][0]["consumers"])
+    assert all(
+        c["in_flight"] is not None and c["in_flight"]["max"] == 1
+        for c in summary_indep["async"][0]["consumers"]
+    )
 
     panel_c_indep = figure.layout(indep_tl, PROBE, Selection((0,), (0,)))[1]
-    assert all(s.segments == () and s.max_depth == 0 for s in panel_c_indep.async_strips)
+    assert len(panel_c_indep.async_strips) == 2
+    assert all(s.max_depth == 1 for s in panel_c_indep.async_strips)
     assert (panel_c_indep.bars["kind"] == figure.WAIT).sum() == 8
     assert not hasattr(panel_c_indep, "right_stats")
 
-    # Drawing still succeeds cleanly without emitting depth legend entries or zoom_cta
     pytest.importorskip("matplotlib")
     out_indep = tmp_path / "indep.png"
     meta_indep = figure.write([indep_tl], PROBE, None, Selection((0,), (0,)), out_indep)
@@ -1372,14 +1376,14 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "sm": 0,
                     "records": [(200, 8, 0), (250, 9 | END, 0), (400, 8, 0), (450, 9 | END, 0)],
                 },
-                # CTA 1 (sequential on SM 0 -> shares rows 0, 1): independent per-warp (invalid)
+                # CTA 1 (sequential on SM 0 -> shares rows 0, 1): unbalanced waits (invalid)
                 2: {
                     "t0": 5000,
                     "c0": 0,
                     "rate": 1.0,
                     "end": 6000,
                     "sm": 0,
-                    "records": [(5100, 7, 0), (5200, 8, 0), (5300, 9 | END, 0)],
+                    "records": [(5100, 7, 0), (5300, 7, 0)],
                 },
                 3: {
                     "t0": 5000,
@@ -1387,7 +1391,7 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "rate": 1.0,
                     "end": 6000,
                     "sm": 0,
-                    "records": [(5150, 7, 0), (5250, 8, 0), (5350, 9 | END, 0)],
+                    "records": [(5150, 8, 0), (5250, 9 | END, 0)],
                 },
             },
             4,
@@ -2946,19 +2950,18 @@ def test_async_legend_hides_unused_depth_stops_and_panel_d_keeps_issue_only_pins
     import matplotlib.figure as mpl_fig
     from matplotlib.collections import PathCollection
 
-    iss, w_beg, w_end = 7, 8, 9 | END
+    iss = 7
     # Single persistent CTA (272 us, 2 warps): dense work iterations so Panel D triggers, plus
-    # independent per-warp async (in_flight=None, zero depth segments) issuing at 9 us & 265 us.
+    # issue-only async (in_flight=None, zero depth segments) issuing at 9 us & 265 us.
     recs_w0: list[tuple[int, int, int]] = []
     recs_w1: list[tuple[int, int, int]] = []
     for k in range(60):
         t0 = 1_000 + k * 4_400
         recs_w0.extend([(t0, A, 0), (t0 + 3_800, A_, 0)])
         recs_w1.extend([(t0, B, 0), (t0 + 3_800, B_, 0)])
-    # Issue-only/independent async on both warps -> valid_ctas is empty -> segments == ()
-    recs_w0.extend([(9_000, iss, 0), (9_200, w_beg, 0), (9_500, w_end, 0)])
-    recs_w0.extend([(265_000, iss, 0), (265_200, w_beg, 0), (265_500, w_end, 0)])
-    recs_w1.extend([(9_050, iss, 0), (9_250, w_beg, 0), (9_550, w_end, 0)])
+    # Issue-only async on both warps (no matching waits) -> valid_ctas is empty -> segments == ()
+    recs_w0.extend([(9_000, iss, 0), (265_000, iss, 0)])
+    recs_w1.append((9_050, iss, 0))
     recs_w0.sort(key=lambda r: r[0])
     recs_w1.sort(key=lambda r: r[0])
 
@@ -4684,3 +4687,125 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
             depth_hs.extend(hs)
     assert wait_hs and all(abs(h - 0.72) < 1e-6 for h in wait_hs)
     assert depth_hs and all(abs(h - 0.72) < 1e-6 for h in depth_hs)
+
+
+def test_per_warp_multi_issuer_async_renders_split_depth_strips():
+    """Mixed warps each running compute regions plus per-warp async (2+ warps/CTA) reconstruct
+    per-warp depth strips, handle mixed local+shared CTAs, reject crossed slots & same-warp
+    issue-inside-wait causality bugs, and leave zero overlap in folded mixed mode."""
+    iss, w_beg, w_end = 7, 8, 9 | END
+    segs_ok = {
+        0: {
+            "t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [
+                (100, A, 0), (150, iss, 0), (200, iss, 0),
+                (250, w_beg, 0), (350, w_end, 0), (400, iss, 0),
+                (450, w_beg, 0), (550, w_end, 0), (650, w_beg, 0),
+                (750, w_end, 0), (850, A_, 0),
+            ],
+        },
+        1: {
+            "t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [
+                (100, A, 0), (160, iss, 0), (210, iss, 0),
+                (260, w_beg, 0), (360, w_end, 0), (460, w_beg, 0),
+                (560, w_end, 0), (850, A_, 0),
+            ],
+        },
+    }
+    tl_ok = decode.timeline_of(make(segs_ok, 2), 2, PLAN)
+    pc_ok = figure.layout(tl_ok, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    by_r = {s.row: s for s in pc_ok.async_strips}
+    assert set(by_r) == {0, 1}
+    assert all(not by_r[w].pure_async and by_r[w].max_depth == 2 for w in (0, 1))
+    assert pc_ok.async_rail_spans == ((0, 0.0, 1.0), (1, 0.0, 1.0))
+
+    # Mixed CTA 0 (warp-local: W0 & W1) + CTA 1 (CTA-shared: W0 -> W1) in the same figure
+    segs_mix = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [(100, iss, 0), (150, w_beg, 0), (250, w_end, 0)]},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [(110, iss, 0), (160, w_beg, 0), (260, w_end, 0)]},
+        2: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [(100, iss, 0)]},
+        3: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [(150, w_beg, 0), (250, w_end, 0)]},
+    }
+    tl_mix = decode.timeline_of(make(segs_mix, 4), 2, PLAN)
+    pc_mix = figure.layout(tl_mix, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert {s.row: s.max_depth for s in pc_mix.async_strips} == {0: 1, 1: 1}
+    assert pc_mix.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0), (1, 0.0, 1.0))
+
+    # Crossed-slot mismatch & same-warp issue inside [wait_start, wait_end] both rejected cleanly
+    for bad_segs in (
+        {
+            0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                "records": [(100, iss, 0), (200, w_beg, 1), (300, w_end, 1)]},
+            1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                "records": [(100, iss, 1), (200, w_beg, 0), (300, w_end, 0)]},
+        },
+        {
+            0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                "records": [(100, w_beg, 0), (150, iss, 0), (200, w_end, 0)]},
+            1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                "records": [(100, iss, 0), (150, w_beg, 0), (200, w_end, 0)]},
+        },
+        # Cross-warp causal violation: W0 issues 100 & 8000, W1 waits end at 300 & 600
+        {
+            0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 10_000, "sm": 0,
+                "records": [(100, iss, 0), (8000, iss, 0)]},
+            1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 10_000, "sm": 0,
+                "records": [(200, w_beg, 0), (300, w_end, 0), (500, w_beg, 0), (600, w_end, 0)]},
+        },
+    ):
+        tl_b = decode.timeline_of(make(bad_segs, 2), 2, PLAN)
+        pc_b = figure.layout(tl_b, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+        assert pc_b.async_rail_spans == ()
+        assert all(s.segments == () for s in pc_b.async_strips)
+
+    # Folded mixed geometry: WAIT (0.05) and wave separators (0.065) stay above depth strip (0.07)
+    pytest.importorskip("matplotlib")
+    from matplotlib.collections import LineCollection, PolyCollection
+    from matplotlib.colors import to_rgba
+    from matplotlib.figure import Figure
+
+    wpc_f = 16
+    segs_f = {
+        cta * wpc_f + w: {
+            "t0": (cta // 2) * 1000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "records": [(50, A, 0), (100, iss, 0), (200, w_beg, 0), (400, w_end, 0), (800, A_, 0)],
+        }
+        for cta in range(18)
+        for w in range(wpc_f)
+    }
+    tl_f = decode.timeline_of(make(segs_f, 18 * wpc_f, size_log2=8), wpc_f, PLAN)
+    pc_f = figure.layout(tl_f, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_f.folded and pc_f.async_strips
+    assert all(s.max_depth == 1 for s in pc_f.async_strips)
+    fig_f = Figure(figsize=(8, 3), dpi=100)
+    ax_f = fig_f.add_subplot(111)
+    figure._draw_warp_panel(
+        ax_f, pc_f, PROBE, figure._region_colours(PROBE.regions),
+        is_zoom=False, yt_fs=8.0, plot_w_px=800.0,
+    )
+    exp_w = np.asarray(to_rgba("#475569"), dtype=np.float64)
+    exp_d = np.asarray(to_rgba(figure._depth_color(1)), dtype=np.float64)
+    w_bots, d_tops, sep_bots = [], [], []
+    for coll in ax_f.collections:
+        if isinstance(coll, LineCollection) and abs(float(coll.get_zorder()) - 3.75) < 0.05:
+            for seg_xy in coll.get_segments():
+                if float(seg_xy[:, 1].min()) < 0.5:
+                    sep_bots.append(float(seg_xy[:, 1].max()))
+            continue
+        if not isinstance(coll, PolyCollection) or not len(coll.get_facecolors()):
+            continue
+        fc0 = np.asarray(coll.get_facecolors()[0], dtype=np.float64)
+        for pth in coll.get_paths():
+            ymn, ymx = float(pth.vertices[:, 1].min()), float(pth.vertices[:, 1].max())
+            if ymn < 0.5:  # row 0
+                if np.allclose(fc0, exp_w, atol=1e-3):
+                    w_bots.append(ymx)
+                elif np.allclose(fc0, exp_d, atol=1e-3):
+                    d_tops.append(ymn)
+    assert w_bots and d_tops and max(w_bots) < min(d_tops) - 0.01
+    assert sep_bots and all(sb < min(d_tops) - 1e-3 for sb in sep_bots)
