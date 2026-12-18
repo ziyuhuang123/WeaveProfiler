@@ -4471,3 +4471,216 @@ def test_multi_cta_unfolded_uses_real_cta_ids_without_slot_terminology():
     assert pc.rows[0].startswith("CTA 0 · W00") and pc.rows[2].startswith("CTA 1 · W00")
     assert len(pc.cta_envelopes) == 2
     assert figure._format_binned_row_ranges([0, 1, 2], pc.rows) == "CTA 0 W00–W01, CTA 1 W00"
+
+
+def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
+    """Verify strict per-(op, CTA) causality, 1x multi-consumer dedup to last wait_end,
+    valid-only rail spans across intra-warp/folded/zoom paths, and mixed-op unknown gating."""
+    pytest.importorskip("matplotlib")
+    iss, wb, we = 7, 8, 9 | END
+
+    # 1. Multi-consumer distinct wait_end: single deduped depth interval ends at LAST wait_end
+    tl_mc = decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(100, iss, 0)]},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(150, wb, 0), (400, we, 0)]},
+                2: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(150, wb, 0), (750, we, 0)]},
+            },
+            3,
+        ),
+        3,
+        PLAN,
+    )
+    pc_mc = figure.layout(tl_mc, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_mc.async_strips[0].segments == ((0.1, 0.75, 1),)
+
+    # 2. Causal violation (issue [100, 300], wait_end [200, 250]) rejects entire CTA (keeps pins)
+    tl_caus = decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(100, iss, 0), (300, iss, 0)]},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(120, wb, 0), (200, we, 0), (210, wb, 0), (250, we, 0)]},
+            },
+            2,
+        ),
+        2,
+        PLAN,
+    )
+    pc_caus = figure.layout(tl_caus, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_caus.async_rail_spans == ()
+    caus_by_row = {s.row: s for s in pc_caus.async_strips}
+    assert set(caus_by_row) == {0}
+    assert caus_by_row[0].segments == () and caus_by_row[0].issues == (0.1, 0.3)
+
+    # 3. Intra-warp & folded per-lane sequential valid/invalid/valid CTAs exclude [1, 2] rail
+    tl_intra = decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(100, iss, 0), (150, wb, 0), (400, we, 0)]},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+                2: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(100, iss, 0), (300, iss, 0), (150, wb, 0), (250, we, 0)]},
+                3: {"t0": 1000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+                4: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(100, iss, 0), (150, wb, 0), (400, we, 0)]},
+                5: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+            },
+            6,
+        ),
+        2,
+        PLAN,
+    )
+    pc_intra = figure.layout(tl_intra, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_intra.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
+
+    segs_lane: dict[int, dict[str, Any]] = {}
+    for c in range(17):
+        for w in range(32):
+            recs: list[tuple[int, int, int]] = []
+            if c in (0, 2) and w == 0:
+                recs = [(100, iss, 0)]
+            elif c in (0, 2) and w == 1:
+                recs = [(150, wb, 0), (400, we, 0)]
+            elif c == 1 and w == 0:
+                recs = [(100, iss, 0), (300, iss, 0)]
+            elif c == 1 and w == 1:
+                recs = [(150, wb, 0), (250, we, 0)]
+            segs_lane[c * 32 + w] = {
+                "t0": c * 1000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": recs
+            }
+    tl_lane = decode.timeline_of(make(segs_lane, 17 * 32), 32, PLAN)
+    pc_lane = figure.layout(tl_lane, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_lane.folded and pc_lane.folded_mode == "per_lane"
+    assert pc_lane.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
+
+    from matplotlib.collections import PolyCollection
+    from matplotlib.colors import to_rgba
+    from matplotlib.figure import Figure
+
+    cols = figure._region_colours(PROBE.regions)
+    exp_d1 = np.asarray(to_rgba(figure._depth_color(1)), dtype=np.float64)
+    for pnl in (pc_intra, pc_lane):
+        fig = Figure(figsize=(8, 3), dpi=100)
+        ax = fig.add_subplot(111)
+        figure._draw_warp_panel(ax, pnl, PROBE, cols, is_zoom=False, yt_fs=8.0, plot_w_px=800.0)
+        z15_xs, z25_ivs, z25_fcs = [], [], []
+        for col in ax.collections:
+            if not isinstance(col, PolyCollection):
+                continue
+            z, fcs = float(col.get_zorder()), col.get_facecolors()
+            for idx_p, pth in enumerate(col.get_paths()):
+                xs = pth.vertices[:, 0]
+                iv = (round(float(xs.min()), 4), round(float(xs.max()), 4))
+                if abs(z - 1.5) < 0.05:
+                    z15_xs.append(iv)
+                elif abs(z - 2.5) < 0.05:
+                    z25_ivs.append(iv)
+                    z25_fcs.append(np.asarray(fcs[idx_p] if len(fcs) > idx_p else fcs[0]))
+        assert z15_xs and sorted(z25_ivs) == [(0.1, 0.4), (2.1, 2.4)]
+        assert all(np.allclose(fc, exp_d1, atol=1e-3) for fc in z25_fcs)
+        assert all(min(b, 2.0) <= max(a, 1.0) + 1e-6 for a, b in z15_xs)
+
+    # 4. Panel D d=0 window retains known rail; orphan wait-only 2nd op suppresses partial depth
+    pd_z0 = figure.layout(
+        tl_intra, PROBE, Selection((0,), (0,)), sm_count=1, zoom_window=(0.5, 0.9)
+    )[2]
+    assert pd_z0.async_rail_spans == ((0, 0.5, 0.9),) and 0 not in pd_z0.idle_in_window_rows
+    probe_2op = ProbeSpec.model_validate(
+        {
+            "kernel": "two_ops",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "work", "file": "k.cu", "lines": [10, 12], "category": "compute"}],
+            "async": [
+                {"name": "op_a", "issue": {"file": "k.cu", "line": 14},
+                 "wait": [{"file": "k.cu", "line": 15}]},
+                {"name": "op_b", "issue": {"file": "k.cu", "line": 16},
+                 "wait": [{"file": "k.cu", "line": 17}]},
+            ],
+        }
+    )
+    plan_2op = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(1, "k.cu", 14, True, (Mark(SiteKind.ISSUE, "/async/0/issue", ""),), None, ()),
+            ProbeSite(2, "k.cu", 15, True,
+                      (Mark(SiteKind.WAIT_BEGIN, "/async/0/wait/0", ""),), None, ()),
+            ProbeSite(3, "k.cu", 15, False,
+                      (Mark(SiteKind.WAIT_END, "/async/0/wait/0", ""),), None, ()),
+            ProbeSite(4, "k.cu", 16, True, (Mark(SiteKind.ISSUE, "/async/1/issue", ""),), None, ()),
+            ProbeSite(5, "k.cu", 17, True,
+                      (Mark(SiteKind.WAIT_BEGIN, "/async/1/wait/0", ""),), None, ()),
+            ProbeSite(6, "k.cu", 17, False,
+                      (Mark(SiteKind.WAIT_END, "/async/1/wait/0", ""),), None, ()),
+        ),
+        (),
+        {},
+    )
+    tl_2w = decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [
+                        (100, 1, 0), (150, 2, 0), (400, 3 | END, 0),
+                        (550, 5, 0), (600, 6 | END, 0),
+                    ]},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []},
+            },
+            2,
+        ),
+        2,
+        plan_2op,
+    )
+    p_2w = figure.layout(
+        tl_2w, probe_2op, Selection((0,), (0,)), sm_count=1, zoom_window=(0.0, 1.0)
+    )
+    assert p_2w[1].async_rail_spans == () and p_2w[2].async_rail_spans == ()
+    for pnl_w in (p_2w[1], p_2w[2]):
+        st_w = {s.row: s for s in pnl_w.async_strips}
+        assert set(st_w) == {0} and st_w[0].segments == () and st_w[0].issues == (0.1,)
+
+    # 5. WAIT bars and pure_async depth bars share the exact same 0.72/0.42 bar heights as stages
+    tl_eq = decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [(100, 1, 0), (200, 1, 0)]},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+                    "records": [
+                        (120, 2, 0), (350, 3 | END, 0), (400, 2, 0), (650, 3 | END, 0),
+                    ]},
+            },
+            2,
+        ),
+        2,
+        plan_2op,
+    )
+    pc_eq = figure.layout(tl_eq, probe_2op, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_eq.async_strips[0].pure_async
+    fig_eq = Figure(figsize=(8, 3), dpi=100)
+    ax_eq = fig_eq.add_subplot(111)
+    figure._draw_warp_panel(
+        ax_eq, pc_eq, probe_2op, ["#3B83B8"], is_zoom=False, yt_fs=8.0, plot_w_px=800.0,
+    )
+    wait_hs, depth_hs = [], []
+    exp_wait = np.asarray(to_rgba("#475569"), dtype=np.float64)
+    for coll in ax_eq.collections:
+        if not isinstance(coll, PolyCollection):
+            continue
+        fcs = coll.get_facecolors()
+        if len(fcs) == 0:
+            continue
+        fc0 = np.asarray(fcs[0], dtype=np.float64)
+        hs = [float(p.vertices[:, 1].max() - p.vertices[:, 1].min()) for p in coll.get_paths()]
+        if np.allclose(fc0, exp_wait, atol=1e-3):
+            wait_hs.extend(hs)
+        elif np.allclose(fc0, exp_d1, atol=1e-3):
+            depth_hs.extend(hs)
+    assert wait_hs and all(abs(h - 0.72) < 1e-6 for h in wait_hs)
+    assert depth_hs and all(abs(h - 0.72) < 1e-6 for h in depth_hs)
