@@ -33,7 +33,7 @@ def test_builtin_device_descriptions_load_and_name_their_vendor():
         desc = platforms.load(stem)
         assert (desc.name, desc.vendor) == (expected_name, "nvidia")
         assert desc.metric_set == expected_set
-        assert desc.metric_frequency_hz == 100000 and desc.metric_frequency_secondary_hz == 20000
+        assert desc.metric_frequency_hz == 200000 and desc.metric_frequency_secondary_hz == 20000
         assert {"UTCQMMA", "UTMALDG", "UTMASTG", "UBLKCP", "UTCCP"} <= set(desc.main_instructions)
         tensor = next(c for c in desc.curves if c.name == "tensor_active_pct")
         assert tensor.scale == 1.0
@@ -48,7 +48,7 @@ def test_nvidia_platforms_and_generic_archs_have_high_rate_defaults_and_semantic
         if platforms.load(stem).vendor == "nvidia"
     }
     assert {"h20", "b200", "b300"} <= set(builtins)
-    expected_primary = {"h20": 200000, "b200": 100000, "b300": 100000}
+    expected_primary = {"h20": 200000, "b200": 200000, "b300": 200000}
     expected_shorts = {
         "tensor_active_pct": "Tensor Active",
         "sm_active_pct": "Active SMs",
@@ -76,7 +76,8 @@ def test_nvidia_platforms_and_generic_archs_have_high_rate_defaults_and_semantic
 
     assert set(nvidia._GENERIC_ARCHS) >= {"8.0", "8.6", "8.7", "8.9", "9.0", "10.0", "10.1", "10.3"}
     for cap, template in nvidia._GENERIC_ARCHS.items():
-        assert template.metric_frequency_hz == 100000, (
+        expected_hz = 200000 if int(cap.split(".")[0]) >= 9 else 100000
+        assert template.metric_frequency_hz == expected_hz, (
             f"cap {cap} uses {template.metric_frequency_hz}"
         )
         assert template.metric_frequency_secondary_hz == 20000
