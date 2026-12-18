@@ -65,6 +65,7 @@ from weaveprof.model import (
     CaptureData,
     Timeline,
     bimodal_empty_stats,
+    local_async_ctas,
     warp_anchor_sets,
 )
 
@@ -369,7 +370,8 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     waits_without_issue, back_to_back = {}, {}
     for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
         waits, issue = _waits_of(spans, op), issues.get(op, np.zeros(0, ISSUE))
-        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta).sum())
+        loc_ctas = local_async_ctas(waits, issue, warps_per_cta)
+        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta, loc_ctas).sum())
         back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
     return Timeline(
         warps_per_cta,
@@ -398,12 +400,28 @@ def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
     return waits[np.lexsort((waits["start"], waits["segment"]))]
 
 
-def _beyond_issues(waits: np.ndarray, issue: np.ndarray, warps_per_cta: int) -> np.ndarray:
+def _async_scope(
+    segments: np.ndarray, warps_per_cta: int, local_ctas: frozenset[int]
+) -> np.ndarray:
+    """Encode pairing scope: odd `(seg << 1) | 1` for warp-local CTAs, even `cta << 1` for CTA."""
+    ctas = segments // warps_per_cta
+    if not local_ctas:
+        return ctas << 1
+    is_loc = np.isin(ctas, list(local_ctas))
+    return np.where(is_loc, (segments << 1) | 1, ctas << 1)
+
+
+def _beyond_issues(
+    waits: np.ndarray,
+    issue: np.ndarray,
+    warps_per_cta: int,
+    local_ctas: frozenset[int] = frozenset(),
+) -> np.ndarray:
     """Which waits have no issue to pair with: a warp's k-th wait on slot s, when its
-    CTA issued fewer than k on s. `waits` in time order within each warp."""
+    pairing scope issued fewer than k on s. `waits` in time order within each warp."""
     issued = _counts(
-        _key(issue["segment"] // warps_per_cta, issue["slot"]),
-        _key(waits["segment"] // warps_per_cta, waits["slot"]),
+        _key(_async_scope(issue["segment"], warps_per_cta, local_ctas), issue["slot"]),
+        _key(_async_scope(waits["segment"], warps_per_cta, local_ctas), waits["slot"]),
     )
     return _rank_within(_key(waits["segment"], waits["slot"])) >= issued
 
@@ -1211,6 +1229,8 @@ def _async_rows(facts: _Facts) -> list[dict]:
                     consumers.setdefault(group, []).append(
                         span[span["segment"] % t.warps_per_cta == warp]
                     )
+        all_waits = _waits_of(t.spans, ref)
+        local_ctas = local_async_ctas(all_waits, issue, t.warps_per_cta)
         rows.append(
             {
                 "name": op.name,
@@ -1218,7 +1238,7 @@ def _async_rows(facts: _Facts) -> list[dict]:
                 or None,
                 "issued": int(len(issue)),
                 "consumers": [
-                    _consumer(facts, group, np.concatenate(spans), issue, ref)
+                    _consumer(facts, group, np.concatenate(spans), issue, ref, local_ctas)
                     for group, spans in consumers.items()
                 ],
             }
@@ -1226,26 +1246,34 @@ def _async_rows(facts: _Facts) -> list[dict]:
     return rows
 
 
-def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, ref: str) -> dict:
+def _consumer(
+    facts: _Facts,
+    group: str,
+    waits: np.ndarray,
+    issue: np.ndarray,
+    ref: str,
+    local_ctas: frozenset[int] = frozenset(),
+) -> dict:
     """Waits of one group on one operation. A wait pairs with the issue of the
     same slot (all slots are 0 when none is given, which is pairing by order)
-    in the same CTA: the k-th wait of a warp on slot s with the k-th issue on s."""
+    in its pairing scope: per-warp for CTAs in `local_ctas`, per-CTA otherwise."""
     t = facts.timeline
     waits = waits[np.lexsort((waits["start"], waits["segment"]))]
-    cta = waits["segment"] // t.warps_per_cta
-    issue_cta = issue["segment"] // t.warps_per_cta
-    unpaired = int(_beyond_issues(waits, issue, t.warps_per_cta).sum())
-    # In flight at a wait: issues in its CTA so far, minus waits before it in this warp.
+    scope_i = _async_scope(issue["segment"], t.warps_per_cta, local_ctas)
+    scope_w = _async_scope(waits["segment"], t.warps_per_cta, local_ctas)
+    unpaired = int(_beyond_issues(waits, issue, t.warps_per_cta, local_ctas).sum())
+    # In flight at a wait: issues so far in its scope, minus prior waits in this warp.
     rank = _rank_within(waits["segment"])
-    so_far = _count_before(issue_cta, issue["time"], cta, waits["start"])
+    so_far = _count_before(scope_i, issue["time"], scope_w, waits["start"])
     in_flight = so_far - rank
-    # It means something only if each waiting warp waits for every issue of its CTA; when
+    # It means something only if each waiting warp waits for every issue of its scope; when
     # warps take turns (pingpong) it would grow without end, so it is left out.
-    per_warp = np.bincount(np.unique(waits["segment"], return_inverse=True)[1].ravel())
-    issues_of = _counts(issue_cta, np.unique(waits["segment"]) // t.warps_per_cta)
+    uniq_w_segs, inv_w = np.unique(waits["segment"], return_inverse=True)
+    per_warp = np.bincount(inv_w.ravel())
+    issues_of = _counts(scope_i, _async_scope(uniq_w_segs, t.warps_per_cta, local_ctas))
     every = bool(len(waits)) and bool((per_warp >= issues_of).all())
     duration = waits["end"] - waits["start"]
-    total = _time_of(facts, np.unique(waits["segment"]))
+    total = _time_of(facts, uniq_w_segs)
     # One warp's waits on one operation do not overlap each other.
     _at_most(duration.sum(), total, "a group waited on one operation longer than it ran", group)
     in_flight_block: dict[str, Any] | None = None
@@ -1259,14 +1287,14 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
             # receive zero jitter slack; only cross-warp issues (`issue["segment"] !=
             # waits["segment"]`) are allowed within `_CROSS_WARP_JITTER_NS`.
             waits_plus = waits["start"] + _CROSS_WARP_JITTER_NS
-            cta_with_jitter = _count_before(issue_cta, issue["time"], cta, waits_plus)
+            scope_with_jitter = _count_before(scope_i, issue["time"], scope_w, waits_plus)
             same_exact = _count_before(
                 issue["segment"], issue["time"], waits["segment"], waits["start"]
             )
             same_with_jitter = _count_before(
                 issue["segment"], issue["time"], waits["segment"], waits_plus
             )
-            in_flight_jitter = (cta_with_jitter - (same_with_jitter - same_exact)) - rank
+            in_flight_jitter = (scope_with_jitter - (same_with_jitter - same_exact)) - rank
             _at_least(
                 in_flight_jitter.min(),
                 0,
@@ -1276,27 +1304,36 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
             clamped = int(neg.sum())
             in_flight = np.maximum(in_flight, 0)
         mean_at_wait = round(float(in_flight.mean()), 2)
-        depth = _reconstructed_depth_stats(waits, issue, t.warps_per_cta, total, group)
-        in_flight_block = {
-            "mean": mean_at_wait,
-            "max": int(in_flight.max()),
-            "mean_in_flight_at_wait_begin": mean_at_wait,
-            "mean_depth_while_active": depth[0] if depth is not None else None,
-            "mean_depth_over_full_window": depth[1] if depth is not None else None,
-        }
-        if depth is not None:
-            in_flight_block["depth_note"] = (
-                "reconstructed from issue-to-wait_end software probe timestamps; "
-                "reflects observed spans, not hardware completion time"
-            )
-        if clamped:
-            verb = "was" if clamped == 1 else "were"
-            in_flight_block["clamped_waits"] = clamped
-            in_flight_block["calibration_note"] = (
-                f"{_many(clamped, 'wait')} had a slight negative in-flight count within the "
-                f"{int(_CROSS_WARP_JITTER_NS)} ns cross-warp global timer quantization window "
-                f"and {verb} clamped to 0"
-            )
+        depth, causal_ok = _reconstructed_depth_stats(
+            waits,
+            issue,
+            t.warps_per_cta,
+            total,
+            group,
+            local_ctas=local_ctas,
+            clamped=clamped,
+        )
+        if causal_ok:
+            in_flight_block = {
+                "mean": mean_at_wait,
+                "max": int(in_flight.max()),
+                "mean_in_flight_at_wait_begin": mean_at_wait,
+                "mean_depth_while_active": depth[0] if depth is not None else None,
+                "mean_depth_over_full_window": depth[1] if depth is not None else None,
+            }
+            if depth is not None:
+                in_flight_block["depth_note"] = (
+                    "reconstructed from issue-to-wait_end software probe timestamps; "
+                    "reflects observed spans, not hardware completion time"
+                )
+            if clamped:
+                verb = "was" if clamped == 1 else "were"
+                in_flight_block["clamped_waits"] = clamped
+                in_flight_block["calibration_note"] = (
+                    f"{_many(clamped, 'wait')} had a slight negative in-flight count within the "
+                    f"{int(_CROSS_WARP_JITTER_NS)} ns cross-warp global timer quantization window "
+                    f"and {verb} clamped to 0"
+                )
     return {
         "group": group,
         "waits": int(len(waits)),
@@ -1316,47 +1353,62 @@ def _reconstructed_depth_stats(
     warps_per_cta: int,
     total_warp_ns: float,
     group: str,
-) -> tuple[float, float] | None:
+    *,
+    local_ctas: frozenset[int] = frozenset(),
+    clamped: int = 0,
+) -> tuple[tuple[float, float] | None, bool]:
     """Time-weighted reconstructed in-flight depth while active and over the full warp window.
 
-    Pairs each consumer warp's k-th wait on `(cta, slot)` with the k-th issue on `(cta, slot)`
-    to form observed `(issue_time, wait_end)` spans. Returns None unless every consumer warp
-    pairs 1-to-1 with every issue across all slots of its CTA (preventing misleading depths
-    when waits have wrong-slot or unpaired entries).
+    Returns `(stats_or_None, same_warp_causal_ok)`. Pairs each consumer warp's k-th wait on
+    `(scope, slot)` with the k-th issue on `(scope, slot)` where `scope` is per-warp for CTAs
+    in `local_ctas` and per-CTA otherwise. Returns `(None, False)` on same-warp causal violation
+    (`issue_time > wait_start` or `wait_end <= issue_time`), and `(None, True)` on non-bijective
+    slot pairing.
     """
     if not len(waits) or not len(issue):
-        return None
-    issue_cta = issue["segment"] // warps_per_cta
-    issue_order = np.lexsort((issue["time"], issue["slot"], issue_cta))
-    i_cta = issue_cta[issue_order]
+        return None, True
+    i_major_raw = _async_scope(issue["segment"], warps_per_cta, local_ctas)
+    issue_order = np.lexsort((issue["time"], issue["slot"], i_major_raw))
+    i_major = i_major_raw[issue_order]
     i_slot = issue["slot"][issue_order]
     i_time = issue["time"][issue_order]
-    i_rank = _rank_within(_key(i_cta, i_slot))
+    i_seg = issue["segment"][issue_order]
+    i_rank = _rank_within(_key(i_major, i_slot))
 
     i_keys = np.empty(len(issue), _PAIR_KEY)
-    i_keys["cta"], i_keys["slot"], i_keys["rank"] = i_cta, i_slot, i_rank
+    i_keys["cta"], i_keys["slot"], i_keys["rank"] = i_major, i_slot, i_rank
 
-    w_cta = waits["segment"] // warps_per_cta
+    w_major = _async_scope(waits["segment"], warps_per_cta, local_ctas)
     w_slot = waits["slot"]
     w_rank = _rank_within(_key(waits["segment"], w_slot))
     w_keys = np.empty(len(waits), _PAIR_KEY)
-    w_keys["cta"], w_keys["slot"], w_keys["rank"] = w_cta, w_slot, w_rank
+    w_keys["cta"], w_keys["slot"], w_keys["rank"] = w_major, w_slot, w_rank
 
     pos = np.searchsorted(i_keys, w_keys)
     valid = (pos < len(i_keys)) & (i_keys[np.minimum(pos, len(i_keys) - 1)] == w_keys)
-    # Require every wait to pair on its exact (cta, slot, rank) and every consumer warp's
-    # paired wait count to match its CTA's total issue count (exact 1-to-1 per-slot bijection).
+    if valid.any():
+        v_pos = pos[valid]
+        v_starts = i_time[v_pos]
+        v_ends = waits["end"][valid]
+        v_same = waits["segment"][valid] == i_seg[v_pos]
+        same_bad = v_same & ((v_starts > waits["start"][valid]) | (v_ends <= v_starts))
+        if same_bad.any():
+            return None, False
+        xwarp_bad = (~v_same) & (v_ends + _CROSS_WARP_JITTER_NS < v_starts)
+        if xwarp_bad.any():
+            return None, bool(clamped)
     if not valid.all():
-        return None
+        return None, True
     uniq_segs, inv_segs = np.unique(waits["segment"], return_inverse=True)
-    if not (np.bincount(inv_segs.ravel()) == _counts(issue_cta, uniq_segs // warps_per_cta)).all():
-        return None
+    expected = _counts(i_major_raw, _async_scope(uniq_segs, warps_per_cta, local_ctas))
+    if not (np.bincount(inv_segs.ravel()) == expected).all():
+        return None, True
     starts = i_time[pos]
     ends = waits["end"]
     segs = waits["segment"]
     positive = ends > starts
     if not positive.any():
-        return 0.0, 0.0
+        return (0.0, 0.0), True
     paired = np.empty(int(positive.sum()), _INTERVAL)
     paired["segment"] = segs[positive]
     paired["start"] = starts[positive]
@@ -1372,7 +1424,7 @@ def _reconstructed_depth_stats(
         )
     mean_active = round(weighted_ns / active_ns, 2) if active_ns > 0.0 else 0.0
     mean_full = round(weighted_ns / total_warp_ns, 2) if total_warp_ns > 0.0 else 0.0
-    return mean_active, mean_full
+    return (mean_active, mean_full), True
 
 
 def _count_before(major: np.ndarray, time: np.ndarray, at_major: np.ndarray, at: np.ndarray):
