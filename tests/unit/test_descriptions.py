@@ -113,6 +113,40 @@ def test_legacy_platform_file_without_curve_labels_or_secondary_freq_still_loads
     assert detected.platform == loaded
 
 
+@pytest.mark.parametrize("timer_hz", [0, -1, -1_000_000_000])
+def test_a_non_positive_timer_rate_is_refused_by_the_description(timer_hz):
+    """P1-3: the wall-anchor tick rate is explicit and positive; no silent recovery."""
+    base = json.loads(platforms.load("h20").model_dump_json())
+    base["timer_hz"] = timer_hz
+    with pytest.raises(ValueError, match="timer_hz must be a positive tick rate"):
+        platforms.Platform.model_validate(base)
+
+
+@pytest.mark.parametrize(
+    "domains, match",
+    [
+        ([{"units": []}], "declares no units"),
+        ([{"units": [0, 1]}, {"units": [1, 2]}], "both declare unit 1"),
+        ([{"units": [3, 3]}], "both declare unit 3"),
+    ],
+)
+def test_empty_or_overlapping_timer_domains_are_refused_by_the_description(domains, match):
+    """P1-3: domains are non-empty and pairwise disjoint, or the description is invalid."""
+    base = json.loads(platforms.load("h20").model_dump_json())
+    base["timer_domains"] = domains
+    with pytest.raises(ValueError, match=match):
+        platforms.Platform.model_validate(base)
+
+
+def test_disjoint_timer_domains_and_a_positive_rate_load():
+    base = json.loads(platforms.load("h20").model_dump_json())
+    base["timer_hz"] = 500_000_000
+    base["timer_domains"] = [{"units": [0, 1]}, {"units": [2, 3]}]
+    loaded = platforms.Platform.model_validate(base)
+    assert loaded.timer_hz == 500_000_000
+    assert [d.units for d in loaded.timer_domains] == [(0, 1), (2, 3)]
+
+
 def test_unknown_device_and_vendor_say_what_is_wrong():
     with pytest.raises(ValueError, match="no device description named 'nonexistent_gpu'"):
         platforms.load("nonexistent_gpu")

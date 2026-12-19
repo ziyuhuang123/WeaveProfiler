@@ -8,8 +8,11 @@ Not responsible for: any particular device or vendor.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+from pydantic import field_validator, model_validator
 
 from weaveprof.formats._base import Strict
 from weaveprof.formats.vocab import HardwareMode
@@ -48,12 +51,31 @@ class TimerDomain(Strict):
 
     A device built from several dies may give each die its own wall timer: all tick at
     the same rate, but their zeros differ by a constant that is not time the kernel
-    spent. Declaring the groups lets the decoder measure each group's zero from its
-    earliest entry anchor and remove the difference. Empty means one timer for the
-    whole device.
+    spent. Declaring the groups lets the decoder place every unit on one calibrated
+    time axis: each domain's constant offset must be measured on the machine (the
+    platform backend's `calibrate_timer_domains`) and passed to the decoder explicitly.
+    The decoder never infers an offset from the records themselves -- activity spanning
+    domains without calibrated offsets is refused, because zeroing each domain at its
+    own earliest entry would fabricate concurrency out of real serial scheduling.
+    Empty means one timer for the whole device.
     """
 
     units: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class TimerCalibration:
+    """Measured cross-domain wall-timer offsets, in ticks of the device's wall timer.
+
+    `offsets_ticks[d] = T_d(t_sync) - T_0(t_sync)` at a common synchronization instant:
+    domain 0 is the reference, so its offset is 0. `uncertainty_ns` bounds each offset's
+    error (for a handshake probe, half its round-trip time). `source` says how the
+    measurement was made, for the artifact metadata.
+    """
+
+    offsets_ticks: dict[int, int]
+    uncertainty_ns: int
+    source: str
 
 
 class Platform(Strict):
@@ -86,6 +108,28 @@ class Platform(Strict):
     # Empirically verified minimum board-power sensor refresh period (ns); None when unverified.
     power_min_refresh_ns: int | None = None
     curves: tuple[HardwareCurve, ...]
+
+    @field_validator("timer_hz")
+    @classmethod
+    def _positive_timer_hz(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError(f"timer_hz must be a positive tick rate, got {value}")
+        return value
+
+    @model_validator(mode="after")
+    def _disjoint_timer_domains(self) -> "Platform":
+        seen: dict[int, int] = {}
+        for index, domain in enumerate(self.timer_domains):
+            if not domain.units:
+                raise ValueError(f"timer_domains[{index}] declares no units")
+            for unit in domain.units:
+                if unit in seen:
+                    raise ValueError(
+                        f"timer_domains[{seen[unit]}] and timer_domains[{index}] "
+                        f"both declare unit {unit}"
+                    )
+                seen[unit] = index
+        return self
 
 
 # External tools the engine needs on a machine with this vendor's devices.
@@ -201,6 +245,14 @@ class Vendor(Protocol):
         self, env: Mapping[str, str] | None = None, platform: Platform | None = None
     ) -> "PowerSampler | None":
         """Optional run-6 board-power sampler scoped to `env`, or None if unsupported."""
+
+    def calibrate_timer_domains(
+        self, platform: Platform, env: Mapping[str, str] | None = None
+    ) -> "TimerCalibration | None":
+        """Measure the constant wall-timer offsets between the platform's timer domains
+        on this machine, domain 0 the reference. Returns None when the machine cannot
+        calibrate -- no multi-domain device, or the probe could not complete -- so the
+        decoder refuses a unified cross-domain timeline instead of guessing."""
 
 
 class PowerSampler(Protocol):

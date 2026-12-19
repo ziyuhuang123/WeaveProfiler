@@ -23,6 +23,12 @@ timer, so each warp gets its own straight line from cycles to nanoseconds.
 The global timer's ticks are nanoseconds only when it runs at 1 GHz: the
 device description's `timer_hz` says what it really runs at, and the two
 anchor deltas are scaled by it before any rate is fitted.
+A device whose compute units are grouped into timer domains with independent
+static zeros needs calibrated cross-domain offsets (`timer_domain_offsets_ticks`,
+measured on the machine by the platform backend): each anchor has its domain's
+offset subtracted before one global origin is removed. Without them, activity
+spanning domains is refused (`Uncalibrated`) -- never zeroed per domain, which
+would fabricate concurrency out of real serial scheduling.
 Where the rate (ns per cycle) of a warp comes from, in this order:
 1. its own two anchors;
 2. without an exit anchor (its segment filled up, or the kernel stopped it):
@@ -118,6 +124,7 @@ from weaveprof.decode._timeline import NEST as NEST
 from weaveprof.decode._timeline import SPAN as SPAN
 from weaveprof.decode._timeline import WARP as WARP
 from weaveprof.decode._timeline import Impossible as Impossible
+from weaveprof.decode._timeline import Uncalibrated as Uncalibrated
 from weaveprof.decode._timeline import _async_scope as _async_scope
 from weaveprof.decode._timeline import _at_least as _at_least
 from weaveprof.decode._timeline import _at_most as _at_most

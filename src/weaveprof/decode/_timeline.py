@@ -146,6 +146,47 @@ class Impossible(Exception):
         )
 
 
+class Uncalibrated(Exception):
+    """The wall-timer inputs cannot support one honest timeline across domains.
+
+    Raised when an explicit timer rate or domain declaration is invalid, an observed
+    unit belongs to no declared domain, or activity spans domains whose constant clock
+    offsets were never calibrated. The decoder then refuses the unified timeline
+    instead of zeroing each domain at its own earliest entry: that subtraction assumes
+    every domain started work together, and turns real serial scheduling (domain A
+    [0,100], domain B [200,300]) into fabricated concurrency.
+
+    Carries its own `Problem` with `who="user"`: calibration is a capability of the
+    machine and its platform backend, not something an agent's input can fix.
+    `pipeline.profile` routes it to exit code 2 (STOP), and `export_trace` to a
+    refusal of the post-hoc trace.
+    """
+
+    def __init__(self, what: str, measured: dict[str, Any] | None = None) -> None:
+        super().__init__(what)
+        self.measured = measured or {}
+
+    def problem(self) -> Problem:
+        """The one problem this failure is reported as."""
+        return Problem(
+            check=Check.ENVIRONMENT,
+            what=f"the wall timer cannot support a unified timeline: {self}",
+            measured=self.measured,
+            action=Action.NONE,
+            who="user",
+        )
+
+    @property
+    def next(self) -> str:
+        """What to do about it: the one sentence feedback.json ends with."""
+        return (
+            "Tell the user the wall-timer declaration or cross-domain calibration is "
+            "insufficient for a unified timeline, so none of this decode is used. "
+            "Calibrate the domain offsets on this machine, fix the device description, "
+            "or profile a device whose activity stays in one timer domain."
+        )
+
+
 # How much slack the bounds below allow. Their sums run over millions of records, so
 # the last bits differ; the one break of these bounds we have seen was four orders of
 # magnitude (a group reporting 1640617.6% waiting), not one part in a million.
@@ -235,24 +276,32 @@ def _exactly(got: int, want: int, what: str, where: str = "") -> None:
 def read_timeline(
     records_file: Path, constants: RecorderConstants, plan: InjectionPlan,
     *, timer_hz: int = 1_000_000_000, timer_domains: Sequence[Sequence[int]] = (),
+    timer_domain_offsets_ticks: Mapping[int, int] | None = None,
+    timer_domain_uncertainty_ns: int | None = None,
 ) -> Timeline:
     """Decode one GPU's record buffer. Unpaired or out-of-order records are
     counted in the timeline, not raised: judging them is the records check's.
 
     `timer_hz` is the device description's wall-anchor tick rate: the anchors are
     counts of that timer, and every time below is in nanoseconds. `timer_domains`
-    are its groups of compute units with independent static timer zeros.
+    are its groups of compute units with independent static timer zeros, and
+    `timer_domain_offsets_ticks` the calibrated constant offset of each domain's
+    timer relative to domain 0 (see `timeline_of`).
     """
     raw = records_file.read_bytes()
     buffer = records.split(raw, constants.segment_log2, constants.n_segments)
     return timeline_of(
-        buffer, constants.warps_per_cta, plan, timer_hz=timer_hz, timer_domains=timer_domains
+        buffer, constants.warps_per_cta, plan, timer_hz=timer_hz, timer_domains=timer_domains,
+        timer_domain_offsets_ticks=timer_domain_offsets_ticks,
+        timer_domain_uncertainty_ns=timer_domain_uncertainty_ns,
     )
 
 
 def timeline_of(
     buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan,
     *, timer_hz: int = 1_000_000_000, timer_domains: Sequence[Sequence[int]] = (),
+    timer_domain_offsets_ticks: Mapping[int, int] | None = None,
+    timer_domain_uncertainty_ns: int | None = None,
 ) -> Timeline:
     """One GPU's records, decoded into its timeline (Spec 4.1 item 5).
 
@@ -275,11 +324,33 @@ def timeline_of(
     once, here, before any rate is fitted from them.
 
     `timer_domains` are the device's groups of compute units whose wall timers have
-    independent static zeros. The launch's first wave reaches every unit of the device
-    together, so each group's earliest entry anchor measures its zero: the differences
-    between those minima are constant offsets of the timers, not time the kernel spent,
-    and are removed from both anchors of every warp in the group.
+    independent static zeros. The constant offset of each group's timer is NOT measured
+    from the records: activity may reach the groups at genuinely different times, and
+    zeroing each group at its own earliest entry would erase that scheduling delay.
+    Instead `timer_domain_offsets_ticks` carries the offsets calibrated on the machine
+    (`offset[d] = T_d(t_sync) - T_0(t_sync)`, domain 0 the reference, so `offset[0]` is
+    0). Each anchor has its domain's offset subtracted as an integer, then ONE global
+    origin -- the earliest adjusted entry -- is removed, preserving real cross-domain
+    scheduling. When activity spans more than one declared domain and the offsets are
+    missing or incomplete, `Uncalibrated` refuses the unified timeline; a single active
+    domain needs no offsets. `timer_domain_uncertainty_ns` is the calibration's error
+    bound, validated and carried for the metadata, not used in the arithmetic.
     """
+    if not isinstance(timer_hz, int) or isinstance(timer_hz, bool) or timer_hz <= 0:
+        raise Uncalibrated(
+            f"timer_hz must be a positive integer, got {timer_hz!r}",
+            {"timer_hz": timer_hz if isinstance(timer_hz, int) else str(timer_hz)},
+        )
+    if timer_domain_uncertainty_ns is not None and (
+        not isinstance(timer_domain_uncertainty_ns, int)
+        or isinstance(timer_domain_uncertainty_ns, bool)
+        or timer_domain_uncertainty_ns < 0
+    ):
+        raise Uncalibrated(
+            "timer_domain_uncertainty_ns must be a non-negative integer, "
+            f"got {timer_domain_uncertainty_ns!r}",
+            {"uncertainty_ns": str(timer_domain_uncertainty_ns)},
+        )
     opened = np.nonzero(buffer.state != 0)[0]
     flat = buffer.records.reshape(-1)
     size = buffer.records.shape[1]
@@ -298,17 +369,7 @@ def timeline_of(
     # integers first, or a float64 would keep it only to the nearest 256 ticks.
     wall0 = flat["clock"][base + 1].astype(np.int64)
     sm = flat["aux"][base + 1].astype(np.int64)
-    zero_shift = np.zeros(len(opened), dtype=np.int64)
-    if len(timer_domains) and len(opened):
-        zeros = []
-        for units in timer_domains:
-            mine = np.isin(sm, np.asarray(units, dtype=np.int64))
-            if mine.any():
-                zeros.append((mine, int(wall0[mine].min())))
-        if zeros:
-            earliest = min(z for _, z in zeros)
-            for mine, zero in zeros:
-                zero_shift[mine] = zero - earliest
+    zero_shift = _domain_shifts(sm, timer_domains, timer_domain_offsets_ticks)
     wall0 = wall0 - zero_shift
     origin = wall0.min() if len(opened) else 0
     ns_per_tick = 1e9 / timer_hz
@@ -407,6 +468,77 @@ def timeline_of(
         len(buffer.state),
         buffer.dynamic_shared if any(buffer.grid) else None,
     )
+
+
+def _domain_shifts(
+    sm: np.ndarray,
+    timer_domains: Sequence[Sequence[int]],
+    offsets: Mapping[int, int] | None,
+) -> np.ndarray:
+    """Per warp: the calibrated constant of its domain's wall timer, to subtract from
+    both its anchors (integer ticks).
+
+    The declarations must be non-empty and pairwise disjoint, and every observed unit
+    must belong to exactly one declared domain. When the observed activity spans more
+    than one domain, a calibrated offset must cover every active domain (domain 0 the
+    reference, offset 0). Anything else raises `Uncalibrated`: the unified timeline is
+    refused, never fabricated by zeroing each domain at its own earliest entry.
+    """
+    shift = np.zeros(len(sm), dtype=np.int64)
+    if not len(timer_domains):
+        return shift
+    domain_of: dict[int, int] = {}
+    for index, units in enumerate(timer_domains):
+        if not len(units):
+            raise Uncalibrated(
+                f"timer domain {index} declares no units", {"domain": index}
+            )
+        for unit in units:
+            if int(unit) in domain_of:
+                raise Uncalibrated(
+                    f"unit {int(unit)} belongs to timer domains "
+                    f"{domain_of[int(unit)]} and {index}",
+                    {"unit": int(unit), "domains": [domain_of[int(unit)], index]},
+                )
+            domain_of[int(unit)] = index
+    if not len(sm):
+        return shift
+    unassigned = sorted({int(s) for s in sm} - set(domain_of))
+    if unassigned:
+        raise Uncalibrated(
+            f"observed units {unassigned} belong to no declared timer domain",
+            {"units": unassigned, "domains": [list(map(int, u)) for u in timer_domains]},
+        )
+    active = sorted({domain_of[int(s)] for s in sm})
+    if len(active) < 2:
+        return shift
+    if offsets is None:
+        raise Uncalibrated(
+            f"activity spans timer domains {active} but no calibrated cross-domain "
+            "offsets were provided; a unified timeline would fabricate concurrency",
+            {"domains": active},
+        )
+    uncalibrated = [d for d in active if d not in offsets]
+    if uncalibrated:
+        raise Uncalibrated(
+            f"timer domains {uncalibrated} have no calibrated offset (active: {active})",
+            {"domains": active, "uncalibrated": uncalibrated},
+        )
+    for d in active:
+        value = offsets[d]
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise Uncalibrated(
+                f"offset of timer domain {d} is not an integer: {value!r}",
+                {"domain": d, "offset": str(value)},
+            )
+    if 0 in active and offsets[0] != 0:
+        raise Uncalibrated(
+            f"domain 0 is the calibration reference: its offset must be 0, got {offsets[0]}",
+            {"offset_0": offsets[0]},
+        )
+    for i, s in enumerate(sm):
+        shift[i] = offsets[domain_of[int(s)]]
+    return shift
 
 
 def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
