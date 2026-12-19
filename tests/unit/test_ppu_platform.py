@@ -12,6 +12,7 @@ from weaveprof.platforms import VENDORS, detect, load, tools
 from weaveprof.platforms.base import Gpu
 from weaveprof.platforms.ppu import (
     Ppu,
+    _dispatch_offset,
     _functions,
     _hardware,
     _mnemonic,
@@ -87,6 +88,30 @@ def test_the_description_matches_the_listing_name_with_hyphens():
     name, _ = vendor.platform_name(gpus, (load("zw_m890p"),))
     assert name == "ZW-M890P"
     assert vendor.fallback_platform(gpus)[0] is None
+
+
+def test_wide_power_scope_never_restores_the_parent_device_restriction(monkeypatch):
+    """P1-4: a parent restriction must not reappear between power_scope and NVML."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    vendor = Ppu()
+    scope = vendor.power_scope({"CUDA_VISIBLE_DEVICES": "1"}, wide=True)
+    assert scope["WEAVEPROF_HW_DEVICES"] == "all"
+    assert "CUDA_VISIBLE_DEVICES" not in scope
+    seen = []
+    monkeypatch.setattr(
+        Ppu,
+        "hardware_devices",
+        lambda self, env: seen.append(dict(env)) or [(0, "GPU-AAAA-0000"), (3, "GPU-DDDD-3333")],
+    )
+    sampler = vendor.power_sampler(scope, load("zw_m890p"))
+    assert seen == [scope]
+    assert "CUDA_VISIBLE_DEVICES" not in seen[0]
+    assert sampler._want_uuids == {"aaaa0000", "dddd3333"}
+    # Direct runs retain the old PPU behavior: run.json wins, otherwise inherit the caller.
+    assert vendor.power_scope({}, wide=False)["CUDA_VISIBLE_DEVICES"] == "2"
+    assert vendor.power_scope(
+        {"CUDA_VISIBLE_DEVICES": "1"}, wide=False
+    )["CUDA_VISIBLE_DEVICES"] == "1"
 
 
 def test_the_description_declares_the_measured_device_limits():
@@ -305,13 +330,13 @@ def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatc
     report.write_bytes(b"")
     metric_rows = [
         {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_cu_clock_frequency",
-         "Value": "1300000000.0"},
+         "Value": "1300000000.0", "Unit": "Hz"},
         {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_compute_utilization",
          "Value": "42.0"},
         {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_memory_utilization",
          "Value": "7.5"},
         {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_cu_clock_frequency",
-         "Value": "1300000000.0"},
+         "Value": "1300000000.0", "Unit": "Hz"},
         {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_compute_utilization",
          "Value": "55.0"},
         {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_memory_utilization",
@@ -336,6 +361,59 @@ def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatc
     assert table["memory_bw_pct"].tolist() == [7.5, 9.0]
     assert np.allclose(table["sm_clock_mhz"], 1300.0)
     assert hardware.missing == ()
+
+
+def _clock_hardware(tmp_path, monkeypatch, value_column, unit, raw):
+    report = tmp_path / "collect-x.asysrep"
+    database = tmp_path / "collect-x.sqlite"
+    report.write_bytes(b"")
+    database.write_bytes(b"")
+    row = {
+        "Device ID": "2", "Start (ns)": "0",
+        "Name": "device__state_cu_clock_frequency", value_column: raw,
+    }
+    if unit is not None:
+        row["Unit"] = unit
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: [row] if stem == "metrics" else [_kern_row(2, 347322, 0)],
+    )
+    monkeypatch.setattr("weaveprof.platforms.ppu._dispatch_offset", lambda *_args: 0)
+    return _hardware(report, database, load("zw_m890p"), [(2, "GPU-a")], 10000)
+
+
+@pytest.mark.parametrize(
+    "value_column, unit, raw",
+    [
+        ("Value", "Hz", "1300000000"),
+        ("Value", "kHz", "1300000"),
+        ("Value (MHz)", None, "1300"),
+        ("Value", "GHz", "1.3"),
+        ("Value [kHz]", None, "1300000"),
+    ],
+)
+def test_the_clock_curve_uses_only_its_declared_frequency_unit(
+    tmp_path, monkeypatch, value_column, unit, raw
+):
+    """P1-5: explicit Hz/kHz/MHz/GHz metadata, not the values' magnitude, sets the scale."""
+    hardware = _clock_hardware(tmp_path, monkeypatch, value_column, unit, raw)
+    assert hardware is not None
+    assert hardware.samples[2]["sm_clock_mhz"].tolist() == [pytest.approx(1300.0)]
+
+
+@pytest.mark.parametrize(
+    "value_column, unit, match",
+    [
+        ("Value", None, "does not declare"),
+        ("Value", "THz", "unsupported frequency unit"),
+        ("Value (MHz)", "GHz", "conflicting frequency units"),
+    ],
+)
+def test_the_clock_curve_refuses_missing_unknown_or_conflicting_units(
+    tmp_path, monkeypatch, value_column, unit, match
+):
+    with pytest.raises(ValueError, match=match):
+        _clock_hardware(tmp_path, monkeypatch, value_column, unit, "1300000000")
 
 
 @pytest.mark.parametrize(
@@ -404,6 +482,31 @@ def test_the_dispatch_offset_matches_each_process_and_device_separately(tmp_path
     # Every pair agrees on offset 4000; each device's samples land on its own axis.
     assert hardware.samples[0]["time"].tolist() == [4000]
     assert hardware.samples[1]["time"].tolist() == [4000]
+
+
+def test_dispatch_alignment_groups_interleaved_kernels_before_pairing(tmp_path):
+    """P1-2: k-th means k-th dispatch of that kernel, not of the whole process."""
+    import sqlite3
+
+    database = tmp_path / "collect-x.sqlite"
+    pid = 100 << 24
+    _kernel_db(database, [(pid, 0, 1000, 1100), (pid, 0, 3000, 3100)])
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO StringIds VALUES (3, '_Z5otherv')")
+        db.execute("INSERT INTO StringIds VALUES (4, 'other')")
+        db.execute(
+            "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, 0, 2000, 2100, 3, 4)", (pid,)
+        )
+        db.execute(
+            "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, 0, 4000, 4100, 3, 4)", (pid,)
+        )
+    reported = [
+        _kern_row(0, 100, 3500, "other"),
+        _kern_row(0, 100, 500),
+        _kern_row(0, 100, 1500, "other"),
+        _kern_row(0, 100, 2500),
+    ]
+    assert _dispatch_offset(database, reported) == 500
 
 
 def test_a_report_and_an_export_of_different_stems_are_refused(tmp_path, monkeypatch):

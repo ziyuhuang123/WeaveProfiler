@@ -53,6 +53,13 @@ _LABEL = re.compile(r"^\s*([0-9a-f]+)\s+<([^>]+)>:")
 _BRANCH_IMM_BITS = 32
 _CLOCK_READ = re.compile(r"^smem\.get\.time\b")
 _SET_HELP = re.compile(r"^\s{2,}([a-z][a-z0-9_]*)\s{2,}\S")
+_VALUE_COLUMN = re.compile(
+    r"^\s*value(?:\s*(?:\[\s*([A-Za-z]+)\s*\]|\(\s*([A-Za-z]+)\s*\)|"
+    r"\s+([A-Za-z]+)))?\s*$",
+    re.IGNORECASE,
+)
+_FREQUENCY_TO_MHZ = {"hz": 1e-6, "khz": 1e-3, "mhz": 1.0, "ghz": 1000.0}
+_UNIT_COLUMNS = {"unit", "units", "valueunit", "metricunit"}
 _LOOKBACK = 32
 _ANCHOR_TAGS = (0x40000000, 0x08000000, 0x10000000)
 
@@ -127,11 +134,20 @@ class Ppu(Nvidia):
                               version=_version(path) if path else None))
         return found
 
+    def power_scope(
+        self, env: Mapping[str, str] | None = None, *, wide: bool = False
+    ) -> dict[str, str]:
+        """Inherit the caller's device scope for a direct run, never for a wide one.
+
+        A wide scope must stay wide after it reaches the NVML sampler: merging the
+        parent environment there would put its visible-devices restriction back.
+        """
+        scope = dict(env or {}) if wide else {**os.environ, **(env or {})}
+        return super().power_scope(scope, wide=wide)
+
     def power_sampler(self, env: Mapping[str, str] | None = None,
                       platform: Platform | None = None) -> Any:
-        """Board power over the devices the run sees: it inherits the visible-devices
-        variable from the calling environment when run.json does not set it."""
-        return super().power_sampler({**os.environ, **(env or {})}, platform)
+        return super().power_sampler(env, platform)
 
     def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
         found = _collector()
@@ -497,6 +513,43 @@ def _stats_csv(report: Path, stem: str, rule: str) -> list[dict[str, str]]:
             return list(csv.DictReader(handle))
 
 
+def _metric_value(row: Mapping[str, str]) -> tuple[float, str | None]:
+    """Read the one Value column, retaining a unit declared in its header."""
+    columns = [(key, match) for key in row if (match := _VALUE_COLUMN.match(key))]
+    if len(columns) != 1:
+        raise ValueError("the metric report needs exactly one Value column")
+    key, match = columns[0]
+    return float(row[key]), next((unit for unit in match.groups() if unit), None)
+
+
+def _frequency_scale_to_mhz(
+    row: Mapping[str, str], name: str, column_unit: str | None
+) -> float:
+    """Convert only an explicitly declared frequency unit; never infer it from values."""
+    declared = [column_unit] if column_unit else []
+    declared += [
+        value.strip()
+        for key, value in row.items()
+        if _norm(key) in _UNIT_COLUMNS and isinstance(value, str) and value.strip()
+    ]
+    if not declared:
+        raise ValueError(
+            f"{name}: the metric report does not declare a frequency unit "
+            "(expected Hz, kHz, MHz, or GHz)"
+        )
+    scales = set()
+    for unit in declared:
+        scale = _FREQUENCY_TO_MHZ.get(unit.strip().lower())
+        if scale is None:
+            raise ValueError(
+                f"{name}: unsupported frequency unit {unit!r}; expected Hz, kHz, MHz, or GHz"
+            )
+        scales.add(scale)
+    if len(scales) != 1:
+        raise ValueError(f"{name}: conflicting frequency units {declared!r}")
+    return scales.pop()
+
+
 def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
     """The export-to-report time offset, matched dispatch by dispatch.
 
@@ -542,16 +595,42 @@ def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
                 f"device {key[0]} pid {key[1]}: {len(mine)} traced dispatches vs "
                 f"{len(events)} reported ones: not the same capture"
             )
-        for (db_start, names), (csv_start, name) in zip(
-            sorted(mine), sorted(events), strict=True
-        ):
-            if name not in names:
-                raise ValueError(
-                    f"device {key[0]} pid {key[1]}: reported dispatch {name!r} does not "
-                    f"match the traced kernel {names}"
+        traced_by_kernel: dict[tuple[str, str], list[int]] = {}
+        for start, names in mine:
+            traced_by_kernel.setdefault(names, []).append(start)
+        reported_by_kernel: dict[str, list[int]] = {}
+        for start, name in events:
+            reported_by_kernel.setdefault(name, []).append(start)
+        used = set()
+        for name, reported in reported_by_kernel.items():
+            candidates = [names for names in traced_by_kernel if name in names]
+            if len(candidates) != 1:
+                detail = "is ambiguous between traced kernels" if candidates else (
+                    f"does not match the traced kernels {sorted(traced_by_kernel)}"
                 )
-            offsets.add(db_start - csv_start)
-            matched += 1
+                raise ValueError(
+                    f"device {key[0]} pid {key[1]}: reported dispatch {name!r} {detail}"
+                )
+            names = candidates[0]
+            if names in used:
+                raise ValueError(
+                    f"device {key[0]} pid {key[1]}: reported names both identify {names}"
+                )
+            used.add(names)
+            traced = traced_by_kernel[names]
+            if len(traced) != len(reported):
+                raise ValueError(
+                    f"device {key[0]} pid {key[1]} kernel {name!r}: {len(traced)} traced "
+                    f"dispatches vs {len(reported)} reported ones: not the same capture"
+                )
+            for db_start, csv_start in zip(sorted(traced), sorted(reported), strict=True):
+                offsets.add(db_start - csv_start)
+                matched += 1
+        if used != set(traced_by_kernel):
+            raise ValueError(
+                f"device {key[0]} pid {key[1]}: the report omits a traced kernel: "
+                "not the same capture"
+            )
     if not matched:
         raise ValueError(
             "no common (device, pid, kernel) dispatch between the export and the report"
@@ -572,15 +651,21 @@ def _hardware(
     if not kern:
         return None
     offset = _dispatch_offset(database, kern)
+    frequency_metrics = {
+        metric for curve in platform.curves if curve.unit == "mhz" for metric in curve.metrics
+    }
     by_device: dict[int, dict[int, dict[str, float]]] = {}
     for row in rows:
         try:
             index = int(row["Device ID"])
             at = int(row["Start (ns)"]) + offset
-            value = float(row["Value"])
+            value, column_unit = _metric_value(row)
+            name = row["Name"]
         except (KeyError, TypeError, ValueError):
             continue
-        by_device.setdefault(index, {}).setdefault(at, {})[row["Name"]] = value
+        if name in frequency_metrics:
+            value *= _frequency_scale_to_mhz(row, name, column_unit)
+        by_device.setdefault(index, {}).setdefault(at, {})[name] = value
     dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
     samples: dict[int, np.ndarray] = {}
     for index, _ in devices:
@@ -594,10 +679,6 @@ def _hardware(
                 held = table_rows[at]
                 if all(m in held for m in curve.metrics):
                     table[curve.name][i] = sum(held[m] for m in curve.metrics) * curve.scale
-            if curve.unit == "mhz":
-                finite = table[curve.name][np.isfinite(table[curve.name])]
-                if len(finite) and float(np.median(finite)) > 1e5:
-                    table[curve.name] /= 1e6
         samples[index] = table
     missing = tuple(
         c.name for c in platform.curves
