@@ -2171,3 +2171,35 @@ def test_per_warp_multi_issuer_async_in_flight_depth():
             decode.timeline_of(make(segs_c, wpc_c), wpc_c, PLAN), PLAN, PROBE, None
         )
         assert all(c["in_flight"] is None for c in s_c["async"][0]["consumers"])
+
+
+def test_align_hardware_reference_columns_do_not_mask_missing_sampled_metrics():
+    """Static reference columns (e.g. boost max clock) never count as dynamic sample coverage."""
+    tl = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(tl.warps["end"].max())
+    dt = np.dtype([
+        ("time", "<i8"),
+        ("tensor_active_pct", "<f8"),
+        ("sm_clock_mhz", "<f8"),
+        ("sm_clock_max_mhz", "<f8"),
+    ])
+    samples = np.zeros(4, dt)
+    samples["time"] = [0, last // 3, 2 * last // 3, last]
+    samples["tensor_active_pct"] = np.nan
+    samples["sm_clock_mhz"] = np.nan
+    samples["sm_clock_max_mhz"] = 1800.0
+
+    aligned, blk = decode.align_hardware(
+        tl, (0, last), samples, "hw", reference_columns=("sm_clock_max_mhz",)
+    )
+    assert aligned is None and blk["available"] is False
+    assert blk["not_collected"] is True and blk["samples_in_window"] == 4
+    assert blk["_reference_curves"] == ("sm_clock_max_mhz",)
+
+    # Once a real sampled column has at least one finite value in window, alignment succeeds.
+    samples["sm_clock_mhz"][1] = 1650.0
+    aligned_ok, blk_ok = decode.align_hardware(
+        tl, (0, last), samples, "hw", reference_columns=("sm_clock_max_mhz",)
+    )
+    assert aligned_ok is not None and blk_ok["available"] is True
+    assert blk_ok["curves"]["sm_clock_mhz"] == {"mean": 1650.0, "peak": 1650.0}

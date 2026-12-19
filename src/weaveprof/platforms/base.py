@@ -39,6 +39,8 @@ class HardwareCurve(Strict):
     short: str | None = None  # compact summary-card label
     # "pct": percent of peak (Panel A); "mhz": a clock in MHz (drawn in its own strip)
     unit: Literal["pct", "mhz"] = "pct"
+    # True for static device reference curves that cannot prove dynamic sample coverage alone.
+    reference: bool = False
 
 
 class Platform(Strict):

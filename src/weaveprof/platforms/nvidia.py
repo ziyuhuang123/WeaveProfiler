@@ -215,6 +215,7 @@ def _local_tmp_dir() -> str | None:
 
 class Nvidia:
     name = "nvidia"
+    reference_curves = ("sm_clock_max_mhz",)
     # Passed through the runner's allow-list; secret-like names are still filtered out.
     environment = ("CUDA_", "NVIDIA_", NSYS_ENV, HW_ENV_PREFIX)
     devices_variable = "CUDA_VISIBLE_DEVICES"
@@ -1163,10 +1164,11 @@ def _with_effective_tensor(
         for name in table.dtype.names or ():
             extra[name] = table[name]
         f_max = boost.get(_uuid(uuid), float("nan"))
-        extra[CLOCK_MAX_CURVE] = f_max
+        clk = table[CLOCK_CURVE]
+        extra[CLOCK_MAX_CURVE] = np.where(~np.isnan(clk), f_max, np.nan)
         eff = np.full(len(table), np.nan, dtype=np.float64)
         if np.isfinite(f_max) and f_max > 0:
-            clk, ten = table[CLOCK_CURVE], table[TENSOR_CURVE]
+            ten = table[TENSOR_CURVE]
             ok = np.isfinite(clk) & (clk > 0) & np.isfinite(ten) & (ten >= 0)
             eff[ok] = ten[ok] * clk[ok] / f_max
         extra[EFFECTIVE_TENSOR_CURVE] = eff

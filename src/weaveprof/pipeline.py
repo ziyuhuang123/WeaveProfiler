@@ -35,7 +35,7 @@ import subprocess
 import tempfile
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from importlib import metadata
@@ -629,6 +629,79 @@ def _power_capture(
                         sampler.close()
 
 
+def _match_hardware_indices(
+    processes: Mapping[str, Any], timelines: Mapping[str, Any], hw: Any
+) -> dict[str, int | None]:
+    """Map each GPU label in `timelines` to its collector hardware device index via UUID."""
+    if hw is None:
+        return dict.fromkeys(timelines, None)
+    uuids = getattr(hw, "uuids", None) or {}
+    samples = getattr(hw, "samples", None) or {}
+    indices: dict[str, int | None] = {}
+    for gpu in timelines:
+        proc = processes.get(gpu)
+        result = proc.result if proc is not None else {}
+        uuid = _norm_uuid((result.get("device") or {}).get("uuid"))
+        index = next(
+            (i for i, u in uuids.items() if uuid and _norm_uuid(u).endswith(uuid)),
+            None,
+        )
+        if (
+            index is None
+            and len(timelines) == 1
+            and len(samples) == 1
+            and (not uuid or not any(_norm_uuid(u) for u in uuids.values()))
+        ):
+            index = next(iter(samples))
+        indices[gpu] = index
+    return indices
+
+
+def _resolve_recorded_windows(
+    run6: tuple[Mapping[str, Any], Any],
+    mangled: str,
+    timelines: Mapping[str, Any],
+    probe: ProbeSpec,
+    *,
+    marked_calls: int = 1,
+    recorded_offset: int | None = None,
+    only_gpus: Collection[str] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Map each GPU label in `timelines` to its exact collector `(start_ns, end_ns)` window."""
+    processes, data = run6
+    if data is None:
+        return {}
+    hw_indices = _match_hardware_indices(processes, timelines, getattr(data, "hardware", None))
+    resolved: dict[str, tuple[int, int]] = {}
+    for gpu, timeline in timelines.items():
+        if only_gpus is not None and gpu not in only_gpus:
+            continue
+        proc = processes.get(gpu)
+        res = proc.result if proc is not None else {}
+        if "pid" not in res:
+            continue
+        pid = int(res["pid"])
+        dev_info = res.get("device") or {}
+        raw_ord = dev_info.get("ordinal")
+        ord_id = (
+            int(raw_ord)
+            if isinstance(raw_ord, int) and not isinstance(raw_ord, bool)
+            else None
+        )
+        hw_idx = hw_indices.get(gpu)
+        dev_cand = ord_id if ord_id is not None else hw_idx
+        win = _recorded_window(
+            data, mangled, pid, probe, timeline, marked_calls, recorded_offset, device=dev_cand
+        )
+        if win is None and ord_id is not None and hw_idx is not None and hw_idx != ord_id:
+            win = _recorded_window(
+                data, mangled, pid, probe, timeline, marked_calls, recorded_offset, device=hw_idx
+            )
+        if win is not None:
+            resolved[gpu] = win
+    return resolved
+
+
 def _recorded_window(
     data, mangled: str, pid: int, probe: ProbeSpec, timeline,
     marked_calls: int, recorded_offset: int | None, device: int | None = None,
@@ -813,6 +886,14 @@ class _Call:
             gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
             for gpu, p in run6[0].items()
         }
+        recorded_windows = _resolve_recorded_windows(
+            run6,
+            kernel[1].name,
+            timelines,
+            probe,
+            marked_calls=marked_calls,
+            recorded_offset=recorded_offset,
+        )
         hardware_rows = self._hardware(
             run6,
             kernel[1].name,
@@ -822,6 +903,8 @@ class _Call:
             first_only=first_only,
             marked_calls=marked_calls,
             recorded_offset=recorded_offset,
+            windows=recorded_windows,
+            platform=platform,
         )
         retry_missing = _retryable_hardware_missing(hardware_rows)
         hw_data = run6[1].hardware if run6[1] is not None else None
@@ -868,6 +951,14 @@ class _Call:
                 gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
                 for gpu, p in run6[0].items()
             }
+            recorded_windows = _resolve_recorded_windows(
+                run6,
+                kernel[1].name,
+                timelines,
+                probe,
+                marked_calls=marked_calls,
+                recorded_offset=recorded_offset,
+            )
             hardware_rows = self._hardware(
                 run6,
                 kernel[1].name,
@@ -877,6 +968,8 @@ class _Call:
                 first_only=first_only,
                 marked_calls=marked_calls,
                 recorded_offset=recorded_offset,
+                windows=recorded_windows,
+                platform=platform,
             )
         missing = _hardware_env_failures(hardware_rows)
         if self.hardware != HardwareMode.OFF and missing:
@@ -892,6 +985,7 @@ class _Call:
         power_rows, power_summary, power_payload = self._power(
             run6, self._power_box, timelines, kernel[1].name, probe,
             marked_calls=marked_calls, recorded_offset=recorded_offset,
+            windows=recorded_windows,
         )
         power_rows, power_summary = _commit_power_artifact(
             self.artifacts, timelines, power_rows, power_summary, power_payload
@@ -1280,6 +1374,8 @@ class _Call:
         first_only: bool = False,
         marked_calls: int = 1,
         recorded_offset: int | None = None,
+        windows: Mapping[str, tuple[int, int]] | None = None,
+        platform: Platform | None = None,
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
         """Align hardware curves to each GPU's timeline and build summary hardware blocks."""
         processes, data = run6
@@ -1295,53 +1391,40 @@ class _Call:
                 rows[gpu] = (None, {"available": False, "why": why_here, "not_collected": True})
             return rows
 
-        indices: dict[str, int | None] = {}
-        for gpu in timelines:
-            result = processes[gpu].result
-            uuid = _norm_uuid((result.get("device") or {}).get("uuid"))
-            index = next(
-                (i for i, u in hw.uuids.items() if uuid and _norm_uuid(u).endswith(uuid)),
-                None,
+        indices = _match_hardware_indices(processes, timelines, hw)
+        sampled_gpus = {g for g, idx in indices.items() if idx in hw.samples}
+        resolved_wins = (
+            windows
+            if windows is not None
+            else _resolve_recorded_windows(
+                run6,
+                mangled,
+                timelines,
+                probe,
+                marked_calls=marked_calls,
+                recorded_offset=recorded_offset,
+                only_gpus=sampled_gpus,
             )
-            if (
-                index is None
-                and len(timelines) == 1
-                and len(hw.samples) == 1
-                and (not uuid or not any(_norm_uuid(u) for u in hw.uuids.values()))
-            ):
-                index = next(iter(hw.samples))
-            indices[gpu] = index
+        )
+        ref_cols = (
+            frozenset(c.name for c in platform.curves if getattr(c, "reference", False))
+            | frozenset(getattr(vendor_of(platform), "reference_curves", ()) or ())
+            if platform is not None
+            else frozenset()
+        )
         matched: dict[str, tuple[Any, dict[str, Any]]] = {}
         for gpu, timeline in timelines.items():
             index = indices[gpu]
             if index not in hw.samples:
                 continue
-            result = processes[gpu].result
-            windows = capture.profiled_windows(data, mangled, int(result["pid"]))
-            launch = probe.launch or 0
-            if marked_calls <= 1:
-                window = windows[launch] if 0 <= launch < len(windows) else None
-            else:
-                offset = (marked_calls - 1) if recorded_offset is None else recorded_offset
-                expected_per_call = _expected_launches_per_call(timeline)
-                if expected_per_call is not None:
-                    if (
-                        len(windows) == marked_calls * expected_per_call
-                        and 0 <= launch < expected_per_call
-                        and 0 <= offset < marked_calls
-                    ):
-                        window = windows[offset * expected_per_call + launch]
-                    else:
-                        window = None
-                elif len(windows) >= marked_calls and len(windows) % marked_calls == 0:
-                    per_call = len(windows) // marked_calls
-                    if 0 <= launch < per_call and 0 <= offset < marked_calls:
-                        window = windows[offset * per_call + launch]
-                    else:
-                        window = None
-                else:
-                    window = None
-            aligned, block = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
+            window = resolved_wins.get(gpu)
+            s_arr = hw.samples[index]
+            s_names = set(getattr(getattr(s_arr, "dtype", None), "names", None) or ())
+            s_refs = ref_cols & s_names
+            kw = {"reference_columns": s_refs} if s_refs else {}
+            aligned, block = decode.align_hardware(
+                timeline, window, s_arr, hw.source, **kw
+            )
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
             elif _all_curves_empty(block):
@@ -1376,6 +1459,7 @@ class _Call:
     def _power(
         self, run6, power_box: Mapping[str, Any], timelines, mangled: str, probe: ProbeSpec, *,
         marked_calls: int = 1, recorded_offset: int | None = None,
+        windows: Mapping[str, tuple[int, int]] | None = None,
     ) -> tuple[dict[str, tuple[Any, dict[str, Any]]], dict[str, Any], dict[str, Any] | None]:
         """Align board-power samples per GPU; optional failures degrade cleanly."""
         summary: dict[str, Any] = {
@@ -1409,16 +1493,24 @@ class _Call:
                 capture_window_mono_ns=list(cap_win) if cap_win is not None else None,
                 sensor_note=pdata.note,
             )
+            resolved_wins = (
+                windows
+                if windows is not None
+                else _resolve_recorded_windows(
+                    run6,
+                    mangled,
+                    timelines,
+                    probe,
+                    marked_calls=marked_calls,
+                    recorded_offset=recorded_offset,
+                )
+            )
             rows, matched = {}, {}
             for gpu, timeline in timelines.items():
                 try:
                     res = processes[gpu].result if gpu in processes else {}
                     dev_info = res.get("device") or {}
-                    raw_uuid, raw_ord = dev_info.get("uuid"), dev_info.get("ordinal")
-                    ord_id = (
-                        int(raw_ord)
-                        if isinstance(raw_ord, int) and not isinstance(raw_ord, bool) else None
-                    )
+                    raw_uuid = dev_info.get("uuid")
                     uuid = _norm_uuid(raw_uuid)
                     key = next((k for k in pdata.samples if uuid and _norm_uuid(k) == uuid), None)
                     if key is None:
@@ -1427,13 +1519,7 @@ class _Call:
                         block = {"available": False, "gpu_uuid": raw_uuid, "why": why}
                     else:
                         matched[key] = pdata.samples[key]
-                        win = (
-                            _recorded_window(
-                                data, mangled, int(res["pid"]), probe, timeline,
-                                marked_calls, recorded_offset, device=ord_id,
-                            )
-                            if data is not None and "pid" in res else None
-                        )
+                        win = resolved_wins.get(gpu)
                         src_u = pdata.sources.get(key) or pdata.source
                         ref_u = pdata.min_refresh_by_uuid.get(key)
                         aligned, block = decode.align_power(
@@ -2362,10 +2448,16 @@ def _observed_mangled(data: CaptureData | None) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _all_curves_empty(block: Mapping[str, Any]) -> bool:
-    """True when `block['curves']` is present and every curve aggregated to None (all-NaN)."""
+def _all_curves_empty(
+    block: Mapping[str, Any], reference_columns: Collection[str] = ()
+) -> bool:
+    """True when `block['curves']` is present and every non-reference curve is None."""
     curves = block.get("curves")
-    return isinstance(curves, Mapping) and bool(curves) and all(v is None for v in curves.values())
+    if not isinstance(curves, Mapping) or not curves:
+        return False
+    refs = set(reference_columns) | set(block.get("_reference_curves") or ())
+    sampled = [v for k, v in curves.items() if k not in refs]
+    return not sampled or all(v is None for v in sampled)
 
 
 def _retryable_hardware_missing(
