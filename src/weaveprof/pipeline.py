@@ -1095,6 +1095,8 @@ class _Call:
             chosen_gpu=primary_gpu,
             diagnostic_grade=diagnostic_grade,
             power_rows=power_rows,
+            gpu_labels=draw_order,
+            gpu_windows_ns=recorded_windows,
         )
         if no_picture is not None:
             problems = [*problems, no_picture]
@@ -1156,6 +1158,9 @@ class _Call:
         chosen_gpu: str | None = None,
         diagnostic_grade: str | None = None,
         power_rows: dict | None = None,
+        gpu_labels: Sequence[str] | None = None,
+        gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None,
+        same_execution: bool = True,
     ) -> Problem | None:
         """Render overview.png, or log the full traceback and return a user-facing Problem."""
         keys = sorted(hardware_rows, key=int)
@@ -1200,6 +1205,9 @@ class _Call:
                 hardware_alignment_note=hardware_alignment_note,
                 power=power_aligned,
                 power_block=power_block,
+                gpu_labels=gpu_labels,
+                gpu_windows_ns=gpu_windows_ns,
+                same_execution=same_execution,
             )
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
@@ -1736,6 +1744,9 @@ class _Call:
             panel_c = figure_meta.get("panel_c")
             if isinstance(panel_c, Mapping):
                 shown_in_figure["panel_c"] = dict(panel_c)
+            panel_gpus = figure_meta.get("panel_gpus")
+            if isinstance(panel_gpus, Mapping):
+                shown_in_figure["panel_gpus"] = dict(panel_gpus)
             if "panel_d" in figure_meta:
                 panel_d = figure_meta.get("panel_d")
                 if isinstance(panel_d, Mapping):
