@@ -392,11 +392,10 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
     plan = _vocabulary(summary, out_dir)
     probe = read_input(ProbeSpec, out_dir / INPUT / probe_format.FILE_NAME)
     # The same display rows the call itself used: a post-hoc export must not renumber a
-    # physical unit just because it decodes the buffer again.
-    env = summary.get("env") if isinstance(summary, dict) else {}
-    cards = (env or {}).get("gpus_used")
-    device = cards[gpu] if isinstance(cards, list) and gpu < len(cards) else {}
-    rows = _known_cu_rows(str((env or {}).get("device") or "gpu"), device, str(gpu))
+    # physical unit just because it decodes the buffer again. The map is read ONLY from this
+    # artifact's own sealed summary (by GPU label), never from the engine's mutable cache,
+    # so re-exporting on another machine selects the identical physical units.
+    rows = _sealed_cu_rows(summary, gpu)
     timeline = decode.read_timeline(records_file, constants, plan, rows or None)
     asked, whole = trace.cost(timeline, shown)
     if asked > trace.BUDGET:
@@ -726,15 +725,23 @@ def _known_cu_rows(platform_name: str, device: Mapping[str, Any], gpu: str) -> d
 
 def _stable_cu_rows(
     timelines: Mapping[str, Timeline], processes: Mapping[str, Any], platform: Platform | None
-) -> None:
+) -> dict[str, dict[int, int]]:
     """Show every physical unit on the row it keeps across runs, and remember the new ones.
 
     Ranking the units one run observed renumbers them in every subset ({4, 9} puts CU 9 on
     row 1, {9} on row 0, {2, 4, 9} on row 2), so the row comes from the device's persisted
     map instead. `physical_id` is left exactly as the anchor carried it: it is the identity.
+
+    Only sparse physical-numbering platforms get a persisted map; a natively dense platform
+    keeps its hardware numbering as the display row. Returns, per GPU label, the COMPLETE
+    physical_id -> display_row map this call used, so the caller can seal it into summary.json
+    and a later re-export reads it back from the artifact rather than this machine's cache.
     """
     name = platform.name if platform is not None else "gpu"
+    used: dict[str, dict[int, int]] = {}
     for gpu, timeline in timelines.items():
+        if not getattr(timeline, "sparse_physical", False):
+            continue  # dense: the hardware number is already the stable display row
         ids = timeline.warps["physical_id"]
         if not len(ids):
             continue
@@ -743,12 +750,35 @@ def _stable_cu_rows(
         known = _known_cu_rows(name, device, gpu)
         rows = cu_display_rows(known, ids.tolist())
         timeline.warps["sm"] = [rows[int(p)] for p in ids]
+        used[gpu] = rows
         if rows == known:
             continue
         path = _cu_map_file(name, device, gpu)
         with suppress(OSError):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({str(k): v for k, v in sorted(rows.items())}, indent=1))
+    return used
+
+
+def _sealed_cu_rows(summary: Any, gpu: int) -> dict[int, int]:
+    """The physical_id -> display_row map this artifact sealed for one GPU label.
+
+    Looked up by the GPU's own label in `per_gpu` (which carries its device identity), never
+    by a position in `env.gpus_used` and never from the engine's mutable cross-run cache: a
+    re-export on another machine must select the same physical units this call sealed.
+    """
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("gpu") != gpu:
+            continue
+        sealed = row.get("cu_rows")
+        if isinstance(sealed, dict):
+            try:
+                return {int(k): int(v) for k, v in sealed.items()}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+    return {}
 
 
 def _process_ordinal(process: Any) -> int | None:
@@ -991,6 +1021,7 @@ class _Call:
         self.failed: tuple[Check, ...] = ()
         self.flagged = 0
         self.busiest_warp_records = 0
+        self._cu_maps_used: dict[str, dict[int, int]] = {}
         self.collector_program: dict[str, str | None] | None = None
         self.hardware_measured: dict[str, Any] = {}
         self.figure_meta: dict[str, Any] = {}
@@ -1665,7 +1696,7 @@ class _Call:
             gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
             for gpu, p in run6[0].items()
         }
-        _stable_cu_rows(timelines, run6[0], platform)
+        self._cu_maps_used = _stable_cu_rows(timelines, run6[0], platform)
         windows = _resolve_recorded_windows(
             run6,
             mangled,
@@ -2038,6 +2069,12 @@ class _Call:
             }
             process = run6_processes.get(gpu)
             row["device"] = process.result.get("device") if process else None
+            if gpu in self._cu_maps_used:
+                # Seal the complete physical_id -> display_row map this call used, so a
+                # re-export on any machine reads it back here instead of a local cache.
+                row["cu_rows"] = {
+                    str(k): v for k, v in sorted(self._cu_maps_used[gpu].items())
+                }
             row["hardware"] = {
                 k: v for k, v in block.items() if k != "not_collected" and not k.startswith("_")
             }

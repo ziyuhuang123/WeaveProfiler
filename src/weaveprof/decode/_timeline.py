@@ -301,11 +301,13 @@ def timeline_of(
         if not sparse.all():
             raise Impossible("mixed sparse and dense physical compute-unit anchor encodings")
     physical = np.where(sparse, anchor & ~records.AUX_SPARSE_PHYSICAL, anchor)
+    is_sparse = bool(sparse.any())
     # The display row comes from the device's persisted map, never from ranking the units
     # this run observed: that ranking renumbers one physical unit in every subset of them.
+    # A natively dense platform keeps its hardware numbering: the map is a sparse-only aid.
     sm = (
         physical
-        if cu_rows is None
+        if cu_rows is None or not is_sparse
         else np.array([cu_rows.get(int(p), int(p)) for p in physical], dtype=np.int64)
     )
     rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
@@ -397,6 +399,7 @@ def timeline_of(
         len(buffer.state),
         buffer.dynamic_shared if any(buffer.grid) else None,
         buffer.mixed_launch,
+        is_sparse,
     )
 
 

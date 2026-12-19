@@ -77,6 +77,9 @@ class HardwareData:
     uuids: dict[int, str]  # physical index -> the device's UUID, to match a process's device
     missing: tuple[str, ...]  # curves of the description that the collection did not have
     resolution: Literal["time_series", "per_dispatch"] = "time_series"
+    # Objective collection metadata (e.g. the device-level observation scope of a merged
+    # multi-process series). Never a place for guessed defaults.
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -201,6 +204,10 @@ class Timeline:
     # are spliced out of two dispatches. The recorder flags it and the records check refuses
     # it: a mixed timeline must never pass as one launch's.
     mixed_launch: bool = False
+    # Whether the entry anchors carried the sparse physical-unit encoding (the recorder set
+    # AUX_SPARSE_PHYSICAL). Only such platforms get a persisted physical_id -> display-row
+    # map; a natively dense platform keeps its hardware numbering as the display row.
+    sparse_physical: bool = False
 
 
 # Where a warp's rate (ns per cycle, `Timeline.warps["rate_from"]`) came from: its own

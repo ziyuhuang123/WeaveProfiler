@@ -31,7 +31,10 @@ ALIGN_ABS_FLOOR_NS = 5_000.0  # minimum absolute boundary slack (ns) for short k
 ALIGN_PERIOD_FACTOR = 1.5  # sample-period multiplier for joint boundary slack
 
 
-_HARDWARE_METADATA = frozenset({"time", "pid", "end_time", "dispatch_id", "correlation_id"})
+_HARDWARE_METADATA = frozenset({
+    "time", "pid", "end_time", "dispatch_id", "correlation_id",
+    "counter_window_begin_ns", "counter_window_end_ns", "sclk_sample_ns", "kernel_overlap_ratio",
+})
 
 
 _PAIR_KEY = np.dtype([("cta", "<i8"), ("slot", "<u4"), ("rank", "<i8")])
@@ -285,7 +288,47 @@ def align_hardware(
             f"{ALIGN_LIMIT_PCT:g}% but stayed within the short-kernel sampling tolerance "
             f"(<= {abs_tol_ns:.0f} ns and <= {ALIGN_RELAXED_LIMIT_PCT:g}%)"
         )
-    block["curves"] = {name: _curve_stats(aligned[name]) for name in curve_names}
+    if resolution == "time_series" and {
+        "counter_window_begin_ns", "counter_window_end_ns"
+    } <= set(names):
+        # Each counter window owns a bracket; a window whose bracket straddles the kernel's
+        # edge only partially measured the kernel. Record every window's bracket, its SCLK
+        # sample instant and its overlap ratio, flag the boundary-crossing ones, and keep them
+        # out of the pure in-kernel mean (they still ride along in `aligned` for the figure).
+        w_begin = samples["counter_window_begin_ns"][inside]
+        w_end = samples["counter_window_end_ns"][inside]
+        sclk_ns = (
+            samples["sclk_sample_ns"][inside]
+            if "sclk_sample_ns" in names
+            else np.full(int(inside.sum()), -1, dtype=np.int64)
+        )
+        width = w_end - w_begin
+        overlap = np.clip(np.minimum(w_end, end) - np.maximum(w_begin, start), 0, None)
+        ratio = np.divide(
+            overlap, width, out=np.zeros_like(overlap, dtype=float), where=width > 0
+        )
+        fully = (w_begin >= start) & (w_end <= end)
+        block["counter_windows"] = [
+            {
+                "counter_window_begin_ns": int(b),
+                "counter_window_end_ns": int(e),
+                "sclk_sample_ns": int(s),
+                "kernel_overlap_ratio": round(float(r), 6),
+                "boundary_crossing": bool(not f),
+            }
+            for b, e, s, r, f in zip(w_begin, w_end, sclk_ns, ratio, fully, strict=True)
+        ]
+        block["boundary_windows_excluded"] = int((~fully).sum())
+        pure = fully
+        if not pure.any():
+            pure = np.ones(len(w_begin), dtype=bool)
+            block["boundary_note"] = (
+                "every in-window counter window crosses the kernel boundary; none is purely "
+                "in-kernel, so the mean keeps them and they stay flagged"
+            )
+        block["curves"] = {name: _curve_stats(aligned[name][pure]) for name in curve_names}
+    else:
+        block["curves"] = {name: _curve_stats(aligned[name]) for name in curve_names}
     return aligned, block
 
 

@@ -130,7 +130,12 @@ def _processes_seen(drm_root=None):
     must be consumed — a PID header, its index lines (a long list wraps over several), the
     tool's own banners, or its explicit empty statement. Unknown text, an index that maps
     to no known card, or a PID whose indices never arrived leave the count unknown (None),
-    never a guessed zero."""
+    never a guessed zero.
+
+    A PID header DECLARES how many DRM devices it uses; the count is confirmed only when
+    exactly that many UNIQUE indices arrived. The check runs before a new PID header, before
+    a banner, and at EOF, so a header followed by too few index lines (or a banner that
+    closes the log early) returns None rather than a partial count or a false zero."""
     found, cards = shutil.which(SMI), (_smi_cards() or [])
     if not found or not cards: return None
     text = _ask([found, "--showpidgpus"])
@@ -145,26 +150,44 @@ def _processes_seen(drm_root=None):
         except OSError: continue
         if pci in by_pci: physical.append((int(m.group(1)), by_pci[pci]))
     drm_uuid = {i: uuid for i, (_, uuid) in enumerate(sorted(physical))}
-    counts, pending, section, arrived = {c["uuid"]: 0 for c in cards}, None, False, False
+    counts = {c["uuid"]: 0 for c in cards}
+    section = False
+    declared = None            # the open PID's declared device count (None: no open section)
+    seen_idx = set()           # unique DRM indices received for the open PID
+
+    def complete():
+        # An open PID section is confirmed only once every declared index arrived, uniquely.
+        return declared is None or len(seen_idx) == declared
+
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped: continue
         if m := _SMI_PID.search(stripped):
+            if not complete(): return None  # a new PID before the previous one's indices arrived
             section = True
-            pending = int(m.group(1)) if int(m.group(2)) > 0 else None
-            arrived = False
+            n = int(m.group(2))
+            declared, seen_idx = (n if n > 0 else None), set()
             continue
-        if stripped == _SMI_EMPTY: section, pending, arrived = True, None, False; continue
-        if pending is not None and re.fullmatch(r"[0-9\s]+", stripped):
+        if stripped == _SMI_EMPTY:
+            if not complete(): return None
+            section, declared, seen_idx = True, None, set()
+            continue
+        if declared is not None and re.fullmatch(r"[0-9\s]+", stripped):
             for token in stripped.split():
-                uuid = drm_uuid.get(int(token))
+                idx = int(token)
+                uuid = drm_uuid.get(idx)
                 if uuid is None: return None
-                counts[uuid] += 1
-            arrived = True  # a wrapped list keeps arriving over several lines
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    counts[uuid] += 1
+            continue  # a wrapped list keeps arriving over several lines
+        if _SMI_BANNER.fullmatch(stripped):
+            if not complete(): return None  # the banner closed the log before every index arrived
+            declared, seen_idx = None, set()
             continue
-        if _SMI_BANNER.fullmatch(stripped): pending = None; continue
         return None  # unknown non-empty output: the count cannot be confirmed
-    return counts if section and (pending is None or arrived) else None
+    if not complete(): return None  # EOF with a PID whose declared indices never all arrived
+    return counts if section else None
 
 def _device_ordinal(card, visible, devices):
     """Visible ordinal of a traced agent's card, or -1 when it cannot be uniquely attributed.
@@ -270,26 +293,38 @@ def _dcs_hardware(path, platform, devices, frequency_hz, parsed=None):
     boost = _boost_of(platform)
     curves = tuple(c.name for c in platform.curves)
     cols = curves + ((CLOCK_MAX_CURVE,) if boost else ())
-    dtype = np.dtype([("time", "<i8")] + [(n, "<f8") for n in cols])
+    # Keep each window's own counter bracket and the instant its SCLK was sampled, so a later
+    # alignment can tell a fully in-kernel window from one that straddles the kernel boundary.
+    dtype = np.dtype(
+        [("time", "<i8")] + [(n, "<f8") for n in cols]
+        + [("counter_window_begin_ns", "<i8"), ("counter_window_end_ns", "<i8"),
+           ("sclk_sample_ns", "<i8")]
+    )
     table = []
-    for begin, end, values, sclk, _read_begin, _read_end in rows:
+    for begin, end, values, sclk, read_begin, read_end in rows:
         vals = _rates(dict(zip(names, values, strict=False)), end - begin, cu, xcc, boost, sclk)
         extra = (float(boost),) if boost else ()
-        table.append(((begin + end) // 2, *(vals.get(n, float("nan")) for n in curves), *extra))
+        table.append((
+            (begin + end) // 2, *(vals.get(n, float("nan")) for n in curves), *extra,
+            begin, end, (read_begin + read_end) // 2,
+        ))
     samples = np.array(table, dtype=dtype)
     missing = tuple(n for n in curves if not np.isfinite(samples[n]).any())
     hz = frequency_hz if isinstance(frequency_hz, int) and frequency_hz > 0 else platform.metric_frequency_hz
     source = f"rocprofiler-sdk device counting service ({', '.join(names)})"
     return HardwareData(source, hz, {index: samples}, {index: wanted}, missing, resolution="time_series")
 
-def _dcs_merge(paths, platform, devices, frequency_hz, target_pids=None):
+def _dcs_merge(paths, platform, devices, frequency_hz, target_pids=None, target_pairs=None):
     """Merge the per-device isolated series (`dcs_<pid>_<pci>.csv`) into one HardwareData.
 
     A series is adopted only for a process the kernel trace really holds (`target_pids`):
-    another process's windows on the same card are not this run's measurement. Two
-    processes' windows on one device must also be disjoint in time — overlapping or
-    repeated observations of one card cannot both be true, so that device is isolated
-    (no curve) rather than blindly concatenated."""
+    another process's windows on the same card are not this run's measurement. When
+    `target_pairs` is given, attribution is the JOINT `(pid, physical_device)` pair the kernel
+    trace observed: checking the PID set and the device set apart would adopt PID 100's series
+    on GPU B just because PID 100 ran somewhere and GPU B was requested. Two processes'
+    windows on one device must also be disjoint in time — overlapping or repeated observations
+    of one card cannot both be true, so that device is isolated (no curve) rather than blindly
+    concatenated. The adopted device-level observation scope is recorded in `metadata`."""
     per_device, uuids, hzs, sources = {}, {}, [], []
     for path in paths:
         pid = _dcs_pid(path)
@@ -301,8 +336,11 @@ def _dcs_merge(paths, platform, devices, frequency_hz, target_pids=None):
         hw = _dcs_hardware(path, platform, devices, frequency_hz, parsed=parsed)
         if hw is None: continue
         for index, array in hw.samples.items():
+            uuid = _norm_uuid(hw.uuids.get(index))
+            if target_pairs is not None and (pid is None or (pid, uuid) not in target_pairs):
+                continue  # this (pid, device) pair is not one the kernel trace observed
             per_device.setdefault(index, []).append((pid, array, windows, hw))
-    samples = {}
+    samples, observed = {}, []
     for index, parts in per_device.items():
         ordered = sorted((w for _, _, ws, _ in parts for w in ws))
         if any(b < prev_end for (_, prev_end), (b, _) in zip(ordered, ordered[1:], strict=False)):
@@ -311,11 +349,17 @@ def _dcs_merge(paths, platform, devices, frequency_hz, target_pids=None):
         samples[index] = np.sort(array, order="time", kind="stable")
         uuids.update(parts[0][3].uuids)
         hzs.append(parts[0][3].frequency_hz); sources.append(parts[0][3].source)
+        for pid, _, _, hw in parts:
+            observed.append({"pid": pid, "uuid": hw.uuids.get(index)})
     if not samples: return None
     curves = tuple(c.name for c in platform.curves)
     missing = tuple(n for n in curves if not any(np.isfinite(a[n]).any() for a in samples.values()))
     hz = max(hzs) if hzs else (frequency_hz if isinstance(frequency_hz, int) and frequency_hz > 0 else platform.metric_frequency_hz)
-    return HardwareData(sources[0], hz, samples, uuids, missing, resolution="time_series")
+    metadata = {
+        "observation_scope": "(pid, physical_device, measurement_window)",
+        "observed": sorted(observed, key=lambda o: (o["pid"] or 0, str(o["uuid"]))),
+    }
+    return HardwareData(sources[0], hz, samples, uuids, missing, resolution="time_series", metadata=metadata)
 
 class Amd(Vendor):
     name, devices_variable, runonce_backend = "amd", "HIP_VISIBLE_DEVICES", "hip"
@@ -446,6 +490,7 @@ class Amd(Vendor):
         # trace itself carries no Process_Id), never from Thread_Id (P0-2).
         rows = [(file_pid, row) for tf in trace_files for file_pid in (_trace_pid(tf),) for row in _csv_rows([tf])]
         names, index_of, keys, marked = [], {}, [], set()
+        pid_device_pairs = set()  # joint (pid, physical uuid) the kernel trace really observed
         kernels = np.zeros(len(rows), KERNEL)
         dispatch_ids = np.zeros(len(rows), DISPATCH)
         for i, (file_pid, row) in enumerate(rows):
@@ -454,6 +499,7 @@ class Amd(Vendor):
             ordinal = _device_ordinal(card, visible, devices)
             pid_raw = str(row.get("Process_Id", "")).strip()
             pid = int(pid_raw) if pid_raw.lstrip("-").isdigit() else file_pid
+            if card is not None: pid_device_pairs.add((pid, _norm_uuid(card["uuid"])))
             sym = str(row.get("Kernel_Name", "")).strip()
             if sym not in index_of: index_of[sym] = len(names); names.append(sym)
             start, end = int(row["Start_Timestamp"]), int(row["End_Timestamp"])
@@ -467,7 +513,10 @@ class Amd(Vendor):
         dcs_paths = sorted(source.rglob(DCS_GLOB))
         # Only the processes the kernel trace really holds may contribute a sampled series.
         target_pids = {pid for pid in (_trace_pid(tf) for tf in trace_files) if pid > 0}
-        hardware = _dcs_merge(dcs_paths, platform, devices, frequency_hz, target_pids)
+        hardware = _dcs_merge(
+            dcs_paths, platform, devices, frequency_hz, target_pids,
+            target_pairs=pid_device_pairs,
+        )
         if hardware is None and devices and counters:
             hardware = _hardware(list(_csv_rows(counters)), keys, marked, platform, devices, by_node, frequency_hz)
         return CaptureData("rocprofv3 kernel trace", visible_devices, kernels, tuple(names), tuple(names), hardware, 0, time.time_ns() - time.monotonic_ns(), dispatch_ids)
