@@ -58,7 +58,7 @@ Key isolation invariants:
    - Vectorized NumPy decoding of millions of records (`summary.json`) with
      shared warp role resolution (`probe.warp_roles` > `regions[].role` >
      inferred fallback).
-   - Publication-grade 4-panel static visualization (`overview.png`, 200 DPI):
+   - Publication-grade 4-panel static visualization (`overview.png`, 260 DPI):
      - **Panel A**: High-frequency hardware utilization curves with external top
        legend, `y=100` reference line, magenta zoom band, and bottom 2-row
        Hardware Summary Card (`peak` / `mean`).

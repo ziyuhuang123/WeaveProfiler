@@ -178,7 +178,9 @@ _GENERIC_ARCHS: dict[str, Platform] = {
     ),
     "10.0": _blackwell("SM100", _BW_ARCHS),
     "10.1": _blackwell("SM101", _BW_ARCHS),
-    "10.3": _blackwell("SM103", ("sm_103a", "sm_103", *_BW_ARCHS), metric_set="gb11x"),
+    "10.3": _blackwell("SM103", ("sm_103a", "sm_103", *_BW_ARCHS), metric_set="gb11x").model_copy(
+        update={"power_min_refresh_ns": 90_000_000}
+    ),
 }
 
 

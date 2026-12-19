@@ -839,7 +839,7 @@ def test_panel_d_multi_cta_selects_peak_wait_or_p50_cta():
 def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(tmp_path):
     """Panel A passes duck-typed curve label/short through, hides near-zero link_tx/rx (<0.5%),
     places its legend strictly above axes (no curve occlusion), draws the bottom Hardware Summary
-    Card, formats the top header, and writes PNG at 200 DPI."""
+    Card, formats the top header, and writes PNG at configured DPI."""
     pytest.importorskip("matplotlib")
 
     @dataclass
@@ -898,7 +898,7 @@ def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(t
     )
     raw_png = out.read_bytes()
     assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert _png_dpi(raw_png) == (200, 200)
+    assert _png_dpi(raw_png) == (figure.DPI, figure.DPI)
     assert info["hw_card_drawn"] is True
     assert "link_tx_pct" not in info["hw_curves"]
     assert "link_rx_pct" in info["hw_curves"]
@@ -5268,3 +5268,109 @@ def test_top_legend_collapses_minor_stages_keeps_flagged_and_preserves_compact_p
     assert figure._select_legend_regions(
         [panel_b_empty, panel_c_zero], empty_tl, probe_6, frozenset()
     ) == ((0, 1, 2, 3, 4, 5), 0)
+
+
+def test_back_to_back_tile_separators_and_multistage_dense_p85_guard(tmp_path):
+    """Back-to-back touching same-region tiles render crisp white vertical boundaries in Panel C,
+    and multi-stage tile rows (wide wait + two narrow sub-stages where median < 3.6 px) are NOT
+    collapsed by dense-row binning when p85 >= 3.6 px."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.image as mpimg
+
+    spec = ProbeSpec.model_validate(
+        {
+            "kernel": "tile_sep_kernel",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "warp_roles": {"0": "mma", "1": "epilogue"},
+            "regions": [
+                {"name": "mma_tile", "file": "k.cu", "lines": [10, 20], "role": "compute"},
+                {
+                    "name": "wait_acc", "file": "k.cu", "lines": [30, 35],
+                    "role": "wait", "waiting": True,
+                },
+                {"name": "epi_s0", "file": "k.cu", "lines": [36, 40], "role": "store"},
+                {"name": "epi_s1", "file": "k.cu", "lines": [41, 45], "role": "store"},
+            ],
+        }
+    )
+    sites = tuple(
+        ProbeSite(
+            2 * i + (1 if before else 2), "k.cu", 10 + 10 * i + (0 if before else 5), before,
+            (Mark(SiteKind.REGION_BEGIN if before else SiteKind.REGION_END, f"/regions/{i}", ""),),
+            None, ((5, 50),),
+        )
+        for i in range(4)
+        for before in (True, False)
+    )
+    plan = InjectionPlan("cuda_cpp", sites, (), {})
+
+    # 60 back-to-back tiles across 600 us (10 us/tile = ~65 px/tile at 18in * 260 DPI):
+    # - Warp 0: 60 touching mma_tile spans (5 ns gap) -> must have white separator columns!
+    # - Warp 1: 60 * 3 = 180 spans (>= PANEL_C_DENSE_MIN_BARS=120) where each tile has 9.8 us wait
+    #   + two 0.08 us stores (median = 0.08 us < 3.6 px, p85 = 9.8 us >> 3.6 px) -> NOT binned!
+    recs_w0, recs_w1 = [], []
+    for it in range(60):
+        base = it * 10_000
+        # Include a sub-pixel 4 ns waiting region (tag 3..4) between mma_tile iterations so we
+        # verify sub-pixel waits never block white anti-fusion tile boundaries on mma_tile!
+        recs_w0 += [
+            (base, 3, 0), (base + 4, 4 | END, 0),
+            (base + 5, 1, 0), (base + 9_995, 2 | END, 0),
+        ]
+        recs_w1 += [
+            (base, 3, 0), (base + 9_800, 4 | END, 0),
+            (base + 9_805, 5, 0), (base + 9_895, 6 | END, 0),
+            (base + 9_900, 7, 0), (base + 9_995, 8 | END, 0),
+        ]
+    segs = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 600_000, "sm": 0, "records": recs_w0},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 600_000, "sm": 0, "records": recs_w1},
+    }
+    tl = decode.timeline_of(make(segs, 2, size_log2=10), 2, plan)
+    panels = figure.layout(tl, spec, Selection((0,), (0,)), sm_count=1)
+    out = tmp_path / "tile_seps.png"
+    import matplotlib.figure as mpl_fig
+
+    c_box: dict[str, int] = {}
+    c_xlabel: list[str] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_title() or "").startswith("(C)"):
+                bb = ax.get_window_extent()
+                c_box["x0"] = int(round(bb.x0))
+                c_box["x1"] = int(round(bb.x1))
+                c_box["y0"] = int(round(self_fig.bbox.height - bb.y1))
+                c_box["y1"] = int(round(self_fig.bbox.height - bb.y0))
+                c_xlabel.append(ax.get_xlabel() or "")
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, spec, None, out)
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    assert c_xlabel and "binned dominant stage" not in c_xlabel[0]
+    img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
+    c_img = img[c_box["y0"] : c_box["y1"], c_box["x0"] + 6 : c_box["x1"] - 6]
+    # Row 0 (upper half of Panel C: mma_tile #3B83B8) must show crisp white tile boundaries!
+    top_half = c_img[: c_img.shape[0] // 2]
+    blue_mask = (
+        (np.abs(top_half[:, :, 0].astype(int) - 59) <= 16)
+        & (np.abs(top_half[:, :, 1].astype(int) - 131) <= 16)
+        & (np.abs(top_half[:, :, 2].astype(int) - 184) <= 16)
+    )
+    best_y = int(np.argmax(blue_mask.sum(axis=1)))
+    row_slice = top_half[best_y]
+    bright_cols = int((row_slice.mean(axis=1) > 185.0).sum())
+    assert bright_cols >= 45, f"expected >=45 white tile boundaries in Panel C, got {bright_cols}"
+    # Row 1 (lower half of Panel C: epilogue wide wait + 2 narrow stores) must render coral ticks!
+    bot_half = c_img[c_img.shape[0] // 2 :]
+    store_mask = (
+        (bot_half[:, :, 0].astype(int) > 165)
+        & (bot_half[:, :, 1].astype(int) < 120)
+        & (bot_half[:, :, 2].astype(int) < 110)
+    )
+    assert int(store_mask.sum()) >= 80, "narrow store ticks vanished or row was dense-binned"

@@ -13,7 +13,7 @@ why. A curve is never synthesised.
 
 Two steps: `layout` turns the timeline into panels of bars, per-SM aggregated
 raster bitmaps, async strips, rows and ticks (plain data, tested without
-drawing); `write` draws them at 200 DPI and returns structured `panel_c` /
+drawing); `write` draws them at 260 DPI and returns structured `panel_c` /
 `panel_d` metadata (retaining `zoom_cta` / `zoom_reason` for compatibility).
 """
 
@@ -42,8 +42,10 @@ BAR = np.dtype(
 WAIT = -1
 TICK = np.dtype([("row", "<i8"), ("time", "<f8")])
 
-FIG_W = 16.0
-DPI = 200
+FIG_W = 17.5
+DPI = 260
+_LAYOUT_FIG_W = 16.0
+_LAYOUT_DPI = 200
 WHY_CHARS = 160
 FLAGGED = " *"
 
@@ -79,10 +81,10 @@ ZOOM_FILL = "#FCE7F0"
 CLOCK_CURVE = "sm_clock_mhz"
 CLOCK_MAX_CURVE = "sm_clock_max_mhz"
 CLOCK_COLOR = "#7C3AED"
-CLOCK_STRIP_H_IN = 0.85
+CLOCK_STRIP_H_IN = 0.68
 POWER_CURVE = "board_power_w"
 POWER_COLOR = "#B42318"
-POWER_STRIP_H_IN = 0.85
+POWER_STRIP_H_IN = 0.68
 
 LEGEND_FILTER_MIN_REGIONS = 6  # <= 6 declared regions are already compact; keep every swatch
 LEGEND_MIN_VISIBLE_SHARE = 0.015  # collapse <1.5% minor stages into one muted chip when >6 regions
@@ -259,7 +261,9 @@ def _estimate_left_margin(max_lbl_len: int) -> float:
     return max(LEFT_M_MIN, min(LEFT_M_INIT_MAX, 0.042 + 0.0036 * max_lbl_len))
 
 
-def _estimate_plot_width_px(left_m: float, fig_w: float = FIG_W, dpi: int = DPI) -> float:
+def _estimate_plot_width_px(
+    left_m: float, fig_w: float = _LAYOUT_FIG_W, dpi: int = _LAYOUT_DPI
+) -> float:
     return max(400.0, (RIGHT_M - left_m) * fig_w * dpi)
 
 
@@ -872,6 +876,29 @@ def _curve_style(name: str, fallback_idx: int) -> tuple[str, str, float, int]:
     return (_FALLBACK_HEX[fallback_idx % len(_FALLBACK_HEX)], "-", 1.5, 10 + fallback_idx)
 
 
+def _bin_curve_for_display(
+    times_us: np.ndarray, values: np.ndarray, max_bins: int = 720
+) -> tuple[np.ndarray, np.ndarray]:
+    """Anti-alias dense (>1,200 sample) time series into per-bin sample-averaged display points.
+
+    Preserves raw points untouched for short/medium captures (`<= 1,200` samples), while
+    preventing multi-sample-per-pixel Moire bands on long 200 kHz captures.
+    """
+    fin = np.isfinite(times_us) & np.isfinite(values)
+    if int(fin.sum()) <= 1200 or max_bins <= 0:
+        return times_us, values
+    t_f, v_f = times_us[fin], values[fin]
+    t0, t1 = float(np.min(t_f)), float(np.max(t_f))
+    if not (t1 > t0):
+        return times_us, values
+    idx = np.clip(((t_f - t0) / (t1 - t0) * max_bins).astype(np.int64), 0, max_bins - 1)
+    cnt = np.bincount(idx, minlength=max_bins)
+    nz = cnt > 0
+    t_sum = np.bincount(idx, weights=t_f, minlength=max_bins)[nz]
+    v_sum = np.bincount(idx, weights=v_f, minlength=max_bins)[nz]
+    return t_sum / cnt[nz], v_sum / cnt[nz]
+
+
 def _prepare_hardware_curves(
     samples: np.ndarray | None,
     curves: Sequence[Any] = (),
@@ -912,10 +939,11 @@ def _prepare_hardware_curves(
             continue
         label, short = _normalize_curve_display(name, *meta.get(name, (None, None)))
         color, ls, lw, order = _curve_style(name, idx)
+        disp_t, disp_v = _bin_curve_for_display(plot_times, plot_vals)
         prepared.append((
             order,
             PlottedCurve(
-                name=name, label=label, short=short, times_us=plot_times, values=plot_vals,
+                name=name, label=label, short=short, times_us=disp_t, values=disp_v,
                 color=color, linestyle=ls, linewidth=lw,
                 peak=peak, mean=mean, sample_count=window_sample_count,
             ),
@@ -952,14 +980,17 @@ def _prepare_clock_strip(
     ref_vals = ref_vals[np.isfinite(ref_vals) & (ref_vals > 0)]
     ref = float(np.median(ref_vals)) if len(ref_vals) else None
     mean = float(np.mean(mhz))
+    raw_count = int(len(mhz))
+    peak_raw = float(np.max(mhz))
+    disp_t, disp_mhz = _bin_curve_for_display(times_us, mhz)
     stats = f": mean {mean:,.0f} MHz"
     if ref is not None:
         stats += f" ({100.0 * mean / ref:.0f}% of boost)"
     return PlottedCurve(
-        name=CLOCK_CURVE, label=stats, short="SM Clock", times_us=times_us, values=mhz,
+        name=CLOCK_CURVE, label=stats, short="SM Clock", times_us=disp_t, values=disp_mhz,
         color=CLOCK_COLOR, linestyle="-", linewidth=1.35,
-        peak=ref if ref is not None else float(np.max(mhz)), mean=mean,
-        sample_count=int(len(mhz)),
+        peak=ref if ref is not None else peak_raw, mean=mean,
+        sample_count=raw_count,
     )
 
 
@@ -1028,6 +1059,7 @@ def _prepare_power_strip(
 def _prepare_power_card_item(
     plotted_power: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
     power_block: Mapping[str, Any] | None,
+    span: tuple[float, float] | None = None,
 ) -> PlottedCurve | None:
     """Summary-card entry for in-window power curve or honest run-level board power."""
     if plotted_power is not None:
@@ -1039,7 +1071,24 @@ def _prepare_power_card_item(
             lim_sfx = f" / {float(fin_lim[0]):,.0f} W"
         else:
             lim_sfx = f" / {float(np.min(fin_lim)):,.0f}–{float(np.max(fin_lim)):,.0f} W"
-        mean_w, peak_w = float(np.mean(watts)), float(np.max(watts))
+        first_ver_ns = (power_block or {}).get("first_verified_ns")
+        t_stat, w_stat = t_us, watts
+        if isinstance(first_ver_ns, (int, float)) and math.isfinite(first_ver_ns):
+            ver_mask = t_us >= (float(first_ver_ns) / 1e3 - 1e-6)
+            if bool(ver_mask.any()):
+                t_stat, w_stat = t_us[ver_mask], watts[ver_mask]
+        step_t = (
+            np.append(t_stat, span[1])
+            if span is not None and span[1] > float(t_stat[-1])
+            else t_stat
+        )
+        dt = np.diff(step_t)
+        tot_dt = float(np.sum(dt)) if len(dt) else 0.0
+        if tot_dt > 0.0:
+            mean_w = float(np.sum(w_stat[: len(dt)] * dt) / tot_dt)
+        else:
+            mean_w = float(np.mean(w_stat))
+        peak_w = float(np.max(w_stat))
         return PlottedCurve(
             name=POWER_CURVE, label=f": mean {mean_w:,.0f} W{lim_sfx}", short="Board Power",
             times_us=t_us, values=watts, color=POWER_COLOR, linestyle="-", linewidth=1.4,
@@ -1065,9 +1114,15 @@ def _draw_power_strip(
 ) -> None:
     """Compact board-power strip sharing Panel A's time axis and zoom highlight."""
     times_us, watts, limits = plotted
+    step_t = np.append(times_us, span[1]) if span[1] > float(times_us[-1]) else times_us
+    step_w = np.append(watts, watts[-1]) if len(step_t) > len(watts) else watts
+    ax.step(
+        step_t, step_w, where="post", color=POWER_COLOR, linewidth=1.55,
+        label="Board Power (W)", zorder=3,
+    )
     ax.plot(
-        times_us, watts, color=POWER_COLOR, linewidth=1.45, marker="o", markersize=2.8,
-        markeredgewidth=0.0, label="Board Power (W)", zorder=3,
+        times_us, watts, color=POWER_COLOR, linestyle="none", marker="o",
+        markersize=3.0, markeredgewidth=0.0, zorder=3.2,
     )
     lo, hi = float(np.min(watts)), float(np.max(watts))
     lim_mask = np.isfinite(limits) & (limits > 0.0)
@@ -1092,7 +1147,7 @@ def _draw_power_strip(
                 linewidth=0.95, zorder=2, label=f"Power limit{kind_tag}",
             )
         lo, hi = min(lo, lo_lim), max(hi, hi_lim)
-    pad = max(10.0, 0.08 * max(hi - lo, 1.0))
+    pad = max(45.0, 0.22 * max(hi - lo, 120.0))
     y0, y1 = max(0.0, lo - pad), hi + pad
     if zoom_span is not None:
         _draw_zoom_box(ax, zoom_span[0], zoom_span[1], y0, y1, lw=1.30, fill=True)
@@ -3880,7 +3935,7 @@ def _draw(
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
     power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Render the multi-panel overview PNG at 200 DPI."""
+    """Render the multi-panel overview PNG at 260 DPI."""
     _cache_chosen()
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -3901,7 +3956,7 @@ def _draw(
     clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
     plotted_power = _prepare_power_strip(power, span=panel_b.span)
     has_power = plotted_power is not None
-    power_card = _prepare_power_card_item(plotted_power, power_block)
+    power_card = _prepare_power_card_item(plotted_power, power_block, span=panel_b.span)
     card_items = (
         plotted_hw
         + ([clock_curve] if clock_curve is not None else [])
@@ -3974,7 +4029,7 @@ def _draw(
         handles.append(Patch(facecolor="#CBD5E1", edgecolor="#475569", label="CTA active"))
 
     fig_w = FIG_W
-    leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.4)
+    leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.8)
     n_hw = len(plotted_hw)
     n_hw_cols = (min(n_hw, 5) if n_hw <= 5 else min(n_hw, 3)) if has_hw else 1
     n_hw_rows = math.ceil(n_hw / n_hw_cols) if has_hw else 0
@@ -4002,7 +4057,7 @@ def _draw(
     header_in += 0.27 * len(leg1_rows) + 0.14
     header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
 
-    base_a_h = 2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
+    base_a_h = 1.95 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
     a_ratios = (
         [base_a_h]
         + ([CLOCK_STRIP_H_IN] if has_clock else [])
@@ -4011,23 +4066,23 @@ def _draw(
     panel_heights: list[float] = [sum(a_ratios)]
     for p in panels:
         if p.kind == "sm_waterfall":
-            base_h = max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40))
+            base_h = max(2.05, min(4.85, 0.025 * len(p.rows) + 1.10))
             n_sub = (
                 p.raster.shape[0]
                 if p.raster is not None and p.raster.ndim >= 2
                 else max(1, len(p.rows))
             )
             n_lanes = max(1, n_sub // max(len(p.rows), 1))
-            min_sub_h = (n_sub * 2.5 / DPI + 0.42) if n_lanes > 1 else 0.0
+            min_sub_h = (n_sub * 2.95 / DPI + 0.52) if n_lanes > 1 else 0.0
             panel_heights.append(max(base_h, min(15.5, min_sub_h)))
         else:
             n_r = max(1, len(p.rows))
             if p.folded:
-                panel_heights.append(max(1.85, min(4.20, 0.36 * n_r + 0.72)))
+                panel_heights.append(max(1.75, min(3.75, 0.30 * n_r + 0.62)))
             else:
-                panel_heights.append(max(2.05, min(5.40, 0.30 * n_r + 0.85)))
+                panel_heights.append(max(1.90, min(4.10, 0.21 * n_r + 0.68)))
 
-    gap_in = 0.76
+    gap_in = 0.62
     card_h_in = (0.76 if len(card_items) <= 4 else 1.02) if has_card else 0.0
     footer_in = (0.58 + card_h_in + 0.16) if has_card else 0.54
     fig_h = header_in + sum(panel_heights) + gap_in * max(0, len(panel_heights) - 1) + footer_in
@@ -4042,7 +4097,7 @@ def _draw(
 
     ax_clock, ax_power = None, None
     if len(a_ratios) > 1:
-        a_gs = gs[0].subgridspec(len(a_ratios), 1, height_ratios=a_ratios, hspace=0.26)
+        a_gs = gs[0].subgridspec(len(a_ratios), 1, height_ratios=a_ratios, hspace=0.22)
         ax_a = figure.add_subplot(a_gs[0])
         cur = 1
         if has_clock:
@@ -4093,12 +4148,12 @@ def _draw(
     cursor_in = 0.22
     title_art = figure.text(
         0.5, 1.0 - cursor_in / fig_h, main_title, ha="center", va="top",
-        fontsize=13.5, fontweight="bold", color="#0F172A",
+        fontsize=14.5, fontweight="bold", color="#0F172A",
     )
     header_specs.append((title_art, main_suffix))
     cursor_in += 0.32
     sub_art = figure.text(
-        0.5, 1.0 - cursor_in / fig_h, subtitle, ha="center", va="top", fontsize=9.0, color="#475569"
+        0.5, 1.0 - cursor_in / fig_h, subtitle, ha="center", va="top", fontsize=9.5, color="#475569"
     )
     header_specs.append((sub_art, ""))
     cursor_in += 0.24
@@ -4107,7 +4162,7 @@ def _draw(
         for note in notes:
             n_art = figure.text(
                 0.5, 1.0 - cursor_in / fig_h, f"note: {note}", ha="center", va="top",
-                fontsize=8.1, style="italic", color="#92400E",
+                fontsize=8.4, style="italic", color="#92400E",
             )
             header_specs.append((n_art, ""))
             cursor_in += 0.22
@@ -4117,7 +4172,7 @@ def _draw(
     for row_handles in leg1_rows:
         leg_row = figure.legend(
             handles=row_handles, loc="upper center", bbox_to_anchor=(0.5, 1.0 - cursor_in / fig_h),
-            ncol=len(row_handles), frameon=False, fontsize=8.4,
+            ncol=len(row_handles), frameon=False, fontsize=8.8,
             handlelength=1.4, handletextpad=0.45, columnspacing=1.15,
         )
         region_legends.append(leg_row)
@@ -4154,7 +4209,7 @@ def _draw(
         )
 
     # --- Panels B, C, D ---
-    plot_w_px = _estimate_plot_width_px(left_m, fig_w=fig_w, dpi=DPI)
+    plot_w_px = _estimate_plot_width_px(left_m)
     warp_axes: list[Any] = []
     warp_fs_by_ax: list[float] = []
     for ax, conc_ax, p in panel_axes:
@@ -4237,8 +4292,8 @@ def _draw_curves(
     ax.set_xlim(*(span if span[1] > span[0] else (0.0, 1.0)))
     ax.set_ylim(-4.0, y_top)
     ax.set_yticks([0, 25, 50, 75, 100])
-    ax.tick_params(axis="both", labelsize=8.0, colors="#334155")
-    ax.set_ylabel("Utilization (%)", fontsize=8.6, fontweight="bold", color="#1E293B")
+    ax.tick_params(axis="both", labelsize=8.4, colors="#334155")
+    ax.set_ylabel("Utilization (%)", fontsize=9.1, fontweight="bold", color="#1E293B")
     ax.grid(axis="y", color="#E2E8F0", linewidth=0.55, alpha=0.9)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -4249,11 +4304,11 @@ def _draw_curves(
     n_rows = math.ceil(len(plotted) / eff_cols)
     ax.legend(
         loc="lower center", bbox_to_anchor=(0.5, 1.02), frameon=False,
-        fontsize=8.1 if eff_cols >= 5 else 8.3, ncols=eff_cols,
+        fontsize=8.5 if eff_cols >= 5 else 8.7, ncols=eff_cols,
         handlelength=1.8 if eff_cols >= 5 else 2.0, columnspacing=1.15 if eff_cols >= 5 else 1.4,
     )
     ax.set_title(
-        "(A) Aligned Hardware Utilization Curves", loc="center", fontsize=10.0,
+        "(A) Aligned Hardware Utilization Curves", loc="center", fontsize=10.5,
         fontweight="bold", color="#0F172A", pad=14 + 15 * n_rows,
     )
 
@@ -4333,13 +4388,13 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
     ax.set_ylim(max(n_rows, 1) - 0.5, -0.5)
     if n_rows > 0:
         locs = list(range(0, n_rows, _nice_sm_tick_step(n_rows)))
-        ax.set_yticks(locs, [panel.rows[i] for i in locs], fontsize=7.8)
+        ax.set_yticks(locs, [panel.rows[i] for i in locs], fontsize=8.2)
     else:
         ax.set_yticks([])
     ax.set_xlim(*(panel.span if panel.span[1] > panel.span[0] else (0.0, 1.0)))
-    ax.tick_params(axis="x", labelsize=7.9, colors="#334155")
+    ax.tick_params(axis="x", labelsize=8.3, colors="#334155")
     ax.tick_params(axis="y", colors="#334155")
-    ax.set_ylabel(panel.y_label, fontsize=8.6, fontweight="bold", color="#1E293B")
+    ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
     for s in ("top", "right"):
         ax.spines[s].set_color("#E2E8F0")
     for s in ("left", "bottom"):
@@ -4391,11 +4446,11 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
             ha="right", va="bottom", fontsize=7.6, color="#475569",
         )
         conc_ax.set_title(
-            panel.title, loc="left", fontsize=9.8, fontweight="bold", color="#0F172A", pad=6
+            panel.title, loc="left", fontsize=10.3, fontweight="bold", color="#0F172A", pad=6
         )
     else:
         ax.set_title(
-            panel.title, loc="center", fontsize=10.0, fontweight="bold", color="#0F172A", pad=6
+            panel.title, loc="center", fontsize=10.5, fontweight="bold", color="#0F172A", pad=6
         )
 
 
@@ -4653,8 +4708,17 @@ def _draw_warp_panel(
                 sub_r = pos_b[pos_b["row"] == row_id]
                 if len(sub_r) < PANEL_C_DENSE_MIN_BARS:
                     continue
-                med_px = float(np.median(sub_r["end"] - sub_r["start"])) * px_per_us
-                if med_px >= PANEL_C_DENSE_MAX_MED_PX:
+                durs_r = np.maximum(0.0, sub_r["end"] - sub_r["start"])
+                widths_r = durs_r * px_per_us
+                med_px = float(np.median(widths_r))
+                tot_w = float(widths_r.sum())
+                wide_thresh = 2.0 * PANEL_C_DENSE_MAX_MED_PX
+                wide_share = (
+                    float(widths_r[widths_r >= wide_thresh].sum()) / tot_w
+                    if tot_w > 0.0
+                    else 0.0
+                )
+                if med_px >= PANEL_C_DENSE_MAX_MED_PX or wide_share > 0.5:
                     continue
                 runs = _aggregate_dense_row_bars(sub_r, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol)
                 if not runs:
@@ -4680,11 +4744,43 @@ def _draw_warp_panel(
                             )
 
     if len(bars):
+        # Pre-index sorted level-0 bar starts per row so sliver/sparse widening never overwrites a
+        # subsequent stage on the same row or pulls off-window events into view.
+        nonwait_starts_by_row: dict[int, np.ndarray] = {}
+        any_starts_by_row: dict[int, np.ndarray] = {}
+        if not panel.folded:
+            lvl0_pos = bars[(bars["level"] == 0) & (bars["kind"] >= 0)]
+            if len(lvl0_pos):
+                for r_all in np.unique(lvl0_pos["row"]).tolist():
+                    any_starts_by_row[int(r_all)] = np.sort(
+                        lvl0_pos["start"][lvl0_pos["row"] == r_all]
+                    )
+                nw_mask = np.array(
+                    [not bool(probe.regions[int(k)].waiting) for k in lvl0_pos["kind"].tolist()],
+                    dtype=bool,
+                )
+                lvl0_nw = lvl0_pos[nw_mask]
+                for r_nw in np.unique(lvl0_nw["row"]).tolist():
+                    s_nw = lvl0_nw["start"][lvl0_nw["row"] == r_nw]
+                    nonwait_starts_by_row[int(r_nw)] = np.sort(s_nw)
+
+        def _row_cap_ends(
+            row_i: int, ends_arr: np.ndarray, *, nonwait_only: bool
+        ) -> np.ndarray:
+            src_map = nonwait_starts_by_row if nonwait_only else any_starts_by_row
+            s_sorted = src_map.get(row_i)
+            if s_sorted is None or not len(s_sorted):
+                return np.full(len(ends_arr), x1_ax, dtype=np.float64)
+            nxt_idx = np.searchsorted(s_sorted, ends_arr, side="left")
+            nxt_pos = np.minimum(nxt_idx, len(s_sorted) - 1)
+            nxt_cap = np.where(nxt_idx < len(s_sorted), s_sorted[nxt_pos], x1_ax)
+            return np.minimum(x1_ax, np.maximum(ends_arr, nxt_cap))
+
         for level in np.unique(bars["level"]):
             for kind in np.unique(bars["kind"][(bars["level"] == level) & (bars["kind"] >= 0)]):
                 these = bars[(bars["level"] == level) & (bars["kind"] == kind)]
                 is_wait = bool(probe.regions[kind].waiting)
-                z_base = 2.0 + 0.1 * int(level)
+                z_base = 2.0 + 0.1 * int(level) + (0.0 if is_wait else 0.015)
                 edge_col = "#9C7A4C" if is_wait else "#334155"
                 for row_id in np.unique(these["row"]).tolist():
                     if row_id in dense_rows:
@@ -4697,33 +4793,59 @@ def _draw_warp_panel(
                         h, yc = max(0.16, 0.42 - 0.08 * int(level)), row_id - 0.18
                     else:
                         h, yc = max(0.24, 0.72 - 0.14 * int(level)), float(row_id)
-                    starts, durs = sub["start"], sub["end"] - sub["start"]
+                    starts, ends = sub["start"], sub["end"]
+                    durs = ends - starts
                     yrange = (yc - h / 2.0, h)
+                    vis = (durs > 0.0) & (starts < x1_ax) & (ends > x0_ax)
+                    n_vis = max(1, int(vis.sum()))
+                    pitch_px = plot_w_px / n_vis
+                    min_sliver = (
+                        (not panel.folded)
+                        and int(level) == 0
+                        and (not is_wait)
+                        and pitch_px >= 4.0
+                    )
+                    if min_sliver and vis.any():
+                        cap_nw = _row_cap_ends(int(row_id), ends, nonwait_only=True)
+                        min_us = 1.35 / max(px_per_us, 1e-6)
+                        eff_ends = np.where(
+                            vis, np.maximum(ends, np.minimum(starts + min_us, cap_nw)), ends
+                        )
+                        eff_durs = eff_ends - starts
+                    else:
+                        eff_durs = durs
                     if is_zoom:
-                        wide = (durs * px_per_us) >= 6.0
+                        wide = (eff_durs * px_per_us) >= 6.0
                         if wide.any():
                             ax.broken_barh(
-                                list(zip(starts[wide], durs[wide], strict=True)), yrange,
+                                list(zip(starts[wide], eff_durs[wide], strict=True)), yrange,
                                 facecolors=colours[kind], edgecolors=edge_col,
-                                linewidth=0.45 if is_wait else 0.30, zorder=z_base,
+                                linewidth=0.45 if is_wait else 0.35, zorder=z_base,
                             )
                         if (~wide).any():
                             ax.broken_barh(
-                                list(zip(starts[~wide], durs[~wide], strict=True)), yrange,
+                                list(zip(starts[~wide], eff_durs[~wide], strict=True)), yrange,
                                 facecolors=colours[kind], edgecolors="none",
                                 linewidth=0.0, zorder=z_base,
                             )
                     else:
                         sparse = (
-                            not panel.folded and row_tot_dur.get(row_id, x_span) < 0.01 * x_span
+                            not panel.folded
+                            and int(level) == 0
+                            and row_tot_dur.get(row_id, x_span) < 0.01 * x_span
                         )
-                        draw_durs = (
-                            np.minimum(
-                                np.maximum(durs, 3.2 / max(px_per_us, 1e-6)),
-                                np.maximum(0.0, x1_ax - starts),
+                        if sparse and vis.any():
+                            cap_any = _row_cap_ends(int(row_id), ends, nonwait_only=False)
+                            sp_us = 3.2 / max(px_per_us, 1e-6)
+                            cur_ends = starts + eff_durs
+                            sp_ends = np.where(
+                                vis,
+                                np.maximum(cur_ends, np.minimum(starts + sp_us, cap_any)),
+                                cur_ends,
                             )
-                            if sparse else durs
-                        )
+                            draw_durs = sp_ends - starts
+                        else:
+                            draw_durs = eff_durs
                         ax.broken_barh(
                             list(zip(starts, draw_durs, strict=True)), yrange,
                             facecolors=colours[kind],
@@ -4738,6 +4860,72 @@ def _draw_warp_panel(
                                 (yc + h / 2.0 - 0.06, 0.06), facecolors="#A87E45",
                                 edgecolors="none", linewidth=0.0, zorder=z_base + 0.05,
                             )
+
+        # 1a. Crisp per-tile anti-fusion white dividers on unfolded rows (Panel C & Panel D)
+        if not panel.folded and x1_ax > x0_ax:
+            top_bars = bars[(bars["level"] == 0) & (bars["kind"] >= 0)]
+            t_sep_wide: list[list[tuple[float, float]]] = []
+            t_sep_med: list[list[tuple[float, float]]] = []
+            t_sep_compact: list[list[tuple[float, float]]] = []
+            for row_id in np.unique(top_bars["row"]).tolist() if len(top_bars) else ():
+                if row_id in dense_rows:
+                    continue
+                sub_t = top_bars[top_bars["row"] == row_id]
+                if len(sub_t) < 2:
+                    continue
+                ord_t = np.argsort(sub_t["start"], kind="mergesort")
+                s_arr = sub_t["start"][ord_t].tolist()
+                e_arr = sub_t["end"][ord_t].tolist()
+                k_arr = sub_t["kind"][ord_t].tolist()
+                clipped = [
+                    (max(x0_ax, s), min(x1_ax, e), k)
+                    for s, e, k in zip(s_arr, e_arr, k_arr, strict=True)
+                    if min(x1_ax, e) > max(x0_ax, s)
+                    and (
+                        (min(x1_ax, e) - max(x0_ax, s)) * px_per_us >= 1.2
+                        or not bool(probe.regions[int(k)].waiting)
+                    )
+                ]
+                if len(clipped) < 2:
+                    continue
+                has_s = _has_sub_strip(row_id)
+                h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
+                y_lo, y_hi = yc - h / 2.0, yc + h / 2.0
+                last_x = -math.inf
+                for (ps, pe, pk), (ns, ne, nk) in zip(clipped, clipped[1:], strict=False):
+                    gap_px = (ns - pe) * px_per_us
+                    if not (-1e-6 <= gap_px < 2.2):
+                        continue
+                    if pk != nk and not is_zoom:
+                        continue
+                    local_px = min(pe - ps, ne - ns) * px_per_us
+                    if local_px < 3.4:
+                        continue
+                    x_cut = min(max(0.5 * (pe + ns), x0_ax), x1_ax)
+                    if local_px >= 12.0:
+                        min_gap, bkt = 6.0, t_sep_wide
+                    elif local_px >= 5.5:
+                        min_gap, bkt = 4.2, t_sep_med
+                    else:
+                        min_gap, bkt = 3.4, t_sep_compact
+                    if (x_cut - last_x) * px_per_us >= min_gap:
+                        bkt.append([(x_cut, y_lo), (x_cut, y_hi)])
+                        last_x = x_cut
+            if t_sep_wide:
+                ax.add_collection(LineCollection(
+                    t_sep_wide, colors="#FFFFFF",
+                    linewidths=1.55 if is_zoom else 1.35, zorder=2.085,
+                ))
+            if t_sep_med:
+                ax.add_collection(LineCollection(
+                    t_sep_med, colors="#FFFFFF",
+                    linewidths=1.05 if is_zoom else 0.90, zorder=2.085,
+                ))
+            if t_sep_compact:
+                ax.add_collection(LineCollection(
+                    t_sep_compact, colors="#FFFFFF",
+                    linewidths=0.65, alpha=0.88, zorder=2.085,
+                ))
 
         waits = bars[bars["kind"] == WAIT]
         if len(waits):
@@ -4942,21 +5130,21 @@ def _draw_warp_panel(
     else:
         ax.set_yticks([])
     ax.set_xlim(*(panel.span if panel.span[1] > panel.span[0] else (0.0, 1.0)))
-    ax.tick_params(axis="x", labelsize=7.9, colors="#334155")
+    ax.tick_params(axis="x", labelsize=8.3, colors="#334155")
     ax.tick_params(axis="y", colors="#334155")
-    ax.set_ylabel(panel.y_label, fontsize=8.6, fontweight="bold", color="#1E293B")
+    ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
     x_label_text = panel.x_label
     if not is_zoom and not panel.folded and dense_rows:
         binned_rng = _format_binned_row_ranges(sorted(dense_rows), panel.rows)
         binned_note = f"binned dominant stage on {binned_rng} (raw events in D)"
         x_label_text = f"{x_label_text} · {binned_note}" if x_label_text else binned_note
-    ax.set_xlabel(x_label_text, fontsize=8.4, fontweight="bold", color="#1E293B")
+    ax.set_xlabel(x_label_text, fontsize=8.8, fontweight="bold", color="#1E293B")
     for s in ("top", "right"):
         ax.spines[s].set_color("#E2E8F0")
     for s in ("left", "bottom"):
         ax.spines[s].set_color("#94A3B8")
     ax.set_title(
-        panel.title, loc="center", fontsize=9.9, fontweight="bold",
+        panel.title, loc="center", fontsize=10.4, fontweight="bold",
         color=ZOOM_ACCENT if is_zoom else "#0F172A", pad=6,
     )
 
@@ -4980,12 +5168,12 @@ def _draw_hw_summary_card(
     n_items = len(plotted)
     if n_items <= 4:
         rows_items, row_ys, y_meta = [list(plotted)], [box_y0 + 0.67 * box_h], box_y0 + 0.25 * box_h
-        sw_h_frac, fs_m = 0.26, (9.4 if n_items <= 3 else 8.6)
+        sw_h_frac, fs_m = 0.26, (9.8 if n_items <= 3 else 9.0)
     else:
         split = math.ceil(n_items / 2)
         rows_items = [list(plotted[:split]), list(plotted[split:])]
         row_ys, y_meta = [box_y0 + 0.78 * box_h, box_y0 + 0.48 * box_h], box_y0 + 0.18 * box_h
-        sw_h_frac, fs_m = 0.19, 8.6
+        sw_h_frac, fs_m = 0.19, 9.0
 
     sw_w = 0.0095
     sw_h = min(box_h * sw_h_frac, (sw_w * fig_w) / fig_h)

@@ -1420,13 +1420,9 @@ class _Call:
                             session_start_unix_ns=unix, min_refresh_ns=ref_u,
                             capture_window_mono_ns=cap_win,
                             sampling_complete=complete, truncated=(key in trunc_set),
-                            sampling_error=err_msg,
+                            sampling_error=err_msg, gpu_uuid=key,
+                            sensor_kind=pdata.sensor_kinds.get(key),
                         )
-                        if win is not None:
-                            block.setdefault("kernel_window_ns", [int(win[0]), int(win[1])])
-                        block["gpu_uuid"] = key
-                        if "sensor_kind" not in block and pdata.sensor_kinds.get(key):
-                            block["sensor_kind"] = pdata.sensor_kinds[key]
                 except Exception as gpu_err:  # noqa: BLE001
                     aligned = None
                     block = {
@@ -1449,12 +1445,13 @@ class _Call:
                     "sensor_kind": pdata.sensor_kinds.get(k),
                     "min_refresh_ns": pdata.min_refresh_by_uuid.get(k),
                     "truncated": k in trunc_set, "sample_count": len(arr),
+                    "fields": list(arr.dtype.names or ()),
                     "samples": [
                         {
                             "mono_ns": int(r["mono_ns"]), "unix_ns": int(r["unix_ns"]),
-                            "query_ns": int(r["query_ns"]) if "query_ns" in dnames else 0,
+                            "query_ns": int(r["query_ns"]) if "query_ns" in dnames else None,
                             "sensor_ts_us": (
-                                int(r["sensor_ts_us"]) if "sensor_ts_us" in dnames else 0
+                                int(r["sensor_ts_us"]) if "sensor_ts_us" in dnames else None
                             ),
                             "power_w": float(r["power_w"]) if math.isfinite(r["power_w"]) else None,
                             "power_limit_w": (
@@ -1462,8 +1459,10 @@ class _Call:
                                 if "power_limit_w" in dnames and math.isfinite(r["power_limit_w"])
                                 else None
                             ),
-                            "limit_code": int(r["limit_code"]) if "limit_code" in dnames else 0,
-                            "sensor_code": int(r["sensor_code"]) if "sensor_code" in dnames else 0,
+                            "limit_code": int(r["limit_code"]) if "limit_code" in dnames else None,
+                            "sensor_code": (
+                                int(r["sensor_code"]) if "sensor_code" in dnames else None
+                            ),
                         }
                         for r in arr
                     ],
