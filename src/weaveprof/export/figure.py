@@ -418,6 +418,8 @@ def write(
     hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
     power_block: Mapping[str, Any] | None = None, gpu_labels: Sequence[str] | None = None,
     gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
+    unit_name: str = "SM", lane_group_name: str = "warp",
+    hardware_resolution: str | None = None,
 ) -> dict[str, Any]:
     """Write overview.png at 200 DPI and return structured panel metadata."""
     if not timelines:
@@ -428,7 +430,8 @@ def write(
     right_m = min(RIGHT_M, 0.855) if len(timelines) > 1 else RIGHT_M
     real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm, right_m=right_m)
     panels = layout(
-        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w
+        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w,
+        unit_name=unit_name, lane_group_name=lane_group_name,
     )
     shown_lbl = str(gpu_labels[0]) if gpu_labels and len(gpu_labels) == len(timelines) else str(
         gpu_index
@@ -438,22 +441,32 @@ def write(
         sm_count=sm_count, gpu_windows_ns=gpu_windows_ns, same_execution=same_execution,
     )
     lines = notes(timeline) + flag_notes(flags)
+    hw_obj = getattr(capture, "hardware", None)
+    eff_res = hardware_resolution or getattr(hw_obj, "resolution", "time_series")
     eff_freq = hw_freq_hz
-    if eff_freq is None and capture is not None:
-        hw_obj = getattr(capture, "hardware", None)
-        eff_freq = getattr(hw_obj, "frequency_hz", None) if hw_obj is not None else None
+    if eff_freq is None and hw_obj is not None:
+        eff_freq = getattr(hw_obj, "frequency_hz", None)
     info = _draw(
         panels, timeline, probe, capture, path, lines, hardware, hardware_why, _flagged(flags),
         curves=curves, device_name=device_name, arch=arch, hw_freq_hz=eff_freq,
         n_gpus=max(int(n_gpus), len(timelines)), gpu_index=int(gpu_index),
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
         power=power, power_block=power_block, multi_gpu=multi_gpu,
+        unit_name=unit_name, lane_group_name=lane_group_name,
+        hardware_resolution=eff_res,
     )
     meta = _build_figure_metadata(panels, shown, requested=requested, multi_gpu=multi_gpu)
     meta.update(
         clock_drawn=bool(info.get("clock_drawn")),
         power_drawn=bool(info.get("power_drawn")),
         power_samples=int(info.get("power_samples", 0)),
+        unit_name=unit_name,
+        lane_group_name=lane_group_name,
+        hardware_resolution=eff_res,
+        panel_a_title=info.get("panel_a_title"),
+        main_title=info.get("main_title"),
+        subtitle=info.get("subtitle"),
+        hw_card_texts=list(info.get("hw_card_texts") or []),
     )
     return meta
 
@@ -643,6 +656,8 @@ def layout(
     zoom_window: tuple[float, float] | None = None,
     plot_width_px: float | None = None,
     _async_analysis: "_AsyncAnalysis | None" = None,
+    unit_name: str = "SM",
+    lane_group_name: str = "warp",
 ) -> list[Panel]:
     """Turn the timeline into Panel B (all SMs), Panel C (one SM, unfolded or folded),
     and Panel D (micro-zoom when dense/high-concurrency or folded)."""
@@ -680,7 +695,10 @@ def layout(
     zoom_span = zoom_info[1] if zoom_info is not None else None
     zoom_cta = zoom_info[0] if zoom_info is not None else None
     panels: list[Panel] = [
-        _every_sm(timeline, probe, ctas, sm_count, window, region_hex, zoom_span=zoom_span)
+        _every_sm(
+            timeline, probe, ctas, sm_count, window, region_hex, zoom_span=zoom_span,
+            unit_name=unit_name,
+        )
     ]
     if rep_sm is not None:
         panels.append(
@@ -689,6 +707,7 @@ def layout(
                 zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
                 async_analysis=sm_analysis,
                 zoom_reason=zoom_info[2] if zoom_info is not None else None,
+                unit_name=unit_name, lane_group_name=lane_group_name,
             )
         )
     if zoom_info is not None:
@@ -701,7 +720,8 @@ def layout(
         z_an = sm_analysis if (sm_analysis is not None and z_cta in sm_ctas) else None
         panels.append(
             _one_cta_zoom(
-                timeline, probe, ctas, z_sm, z_cta, z_span, z_reason, z_sel, async_analysis=z_an
+                timeline, probe, ctas, z_sm, z_cta, z_span, z_reason, z_sel, async_analysis=z_an,
+                unit_name=unit_name,
             )
         )
     return panels
@@ -718,8 +738,11 @@ def _one_sm(
     zoom_omitted_reason: str | None = None,
     async_analysis: "_AsyncAnalysis | None" = None,
     zoom_reason: str | None = None,
+    unit_name: str = "SM",
+    lane_group_name: str = "warp",
 ) -> Panel:
     """Panel C: every warp on a representative SM, one real CTA, or concurrent CTA rows."""
+    lanes = f"{lane_group_name}s"
     on_sm = ctas[ctas["sm"] == sm]
     place = _places(on_sm["start"], on_sm["end"])
     n = timeline.warps_per_cta
@@ -761,10 +784,10 @@ def _one_sm(
             )
         ]
         rows = tuple(f"CTA {int(cid)}" for cid in on_sm_use["cta"].tolist())
-        y_label = f"SM {sm} CTA"
+        y_label = f"{unit_name} {sm} CTA"
         title = (
-            f"(C) SM {sm} — {len(on_sm_use)} concurrent CTAs "
-            f"({places}×{n} warps folded{detail_note})"
+            f"(C) {unit_name} {sm} — {len(on_sm_use)} concurrent CTAs "
+            f"({places}×{n} {lanes} folded{detail_note})"
         )
         x_label = (
             "Full-kernel time (µs) — 1 row per CTA; highlighted CTA unfolded in Panel (D)"
@@ -856,16 +879,16 @@ def _one_sm(
 
     role_summary = _format_role_summary(unique_roles)
     if len(on_sm) == 0:
-        title = f"(C) SM {sm} — idle (0 CTAs)"
+        title = f"(C) {unit_name} {sm} — idle (0 CTAs)"
     elif len(on_sm) == 1:
-        title = f"(C) SM {sm} · CTA {int(on_sm['cta'][0])} — {n} warps{role_summary}"
+        title = f"(C) {unit_name} {sm} · CTA {int(on_sm['cta'][0])} — {n} {lanes}{role_summary}"
     elif places >= 2:
         desc = f"{len(on_sm)} concurrent CTAs" if len(on_sm) == places else (
             f"{len(on_sm)} CTAs (peak {places} concurrent)"
         )
-        title = f"(C) SM {sm} — {desc} ({places} × {n} warps){role_summary}"
+        title = f"(C) {unit_name} {sm} — {desc} ({places} × {n} {lanes}){role_summary}"
     else:
-        title = f"(C) SM {sm} — {len(on_sm)} CTAs, {n} warps{role_summary}"
+        title = f"(C) {unit_name} {sm} — {len(on_sm)} CTAs, {n} {lanes}{role_summary}"
     if any(d > 0 for s in strips for _, _, d in s.segments):
         title += " · async depth & issue pins"
     elif strips:
@@ -890,7 +913,7 @@ def _one_sm(
         )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=window, kind="warps",
-        async_strips=strips, y_label=f"SM {sm} warp", x_label=x_label,
+        async_strips=strips, y_label=f"{unit_name} {sm} {lane_group_name}", x_label=x_label,
         zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
         unobserved_rows=frozenset(unobs_all), n_slots=max(1, places),
         cta_envelopes=tuple(unfolded_envelopes) if places >= 2 else (),
@@ -1026,6 +1049,8 @@ def _draw(
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
     power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
     multi_gpu: MultiGpuOverview | None = None,
+    unit_name: str = "SM", lane_group_name: str = "warp",
+    hardware_resolution: str = "time_series",
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 260 DPI."""
     _cache_chosen()
@@ -1036,9 +1061,14 @@ def _draw(
     from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
 
     panel_b = panels[0]
-    plotted_hw = _prepare_hardware_curves(hardware, curves, span=panel_b.span)
+    per_dispatch = hardware_resolution == "per_dispatch"
+    plotted_hw = _prepare_hardware_curves(
+        hardware, curves, span=panel_b.span, resolution=hardware_resolution
+    )
     has_hw = bool(plotted_hw)
-    clock_curve = _prepare_clock_strip(hardware, span=panel_b.span)
+    clock_curve = _prepare_clock_strip(
+        hardware, span=panel_b.span, per_dispatch=per_dispatch, unit_name=unit_name
+    )
     has_clock = clock_curve is not None
     ref_arr = (
         np.asarray(hardware[CLOCK_MAX_CURVE], dtype=np.float64)
@@ -1233,22 +1263,28 @@ def _draw(
     n_sms_disp, wpc = len(panel_b.rows), timeline.warps_per_cta
     dev_part = f" ({device_name})" if device_name else ""
     gpu_part = f" · {n_gpus} GPUs" if n_gpus > 1 else ""
-    main_suffix = f" — {_format_duration_us(dur_us)} · {n_sms_disp} Physical SMs{gpu_part}"
+    units = f"{unit_name}s"
+    lanes = f"{lane_group_name}s"
+    main_suffix = (
+        f" — {_format_duration_us(dur_us)} · {n_sms_disp} Physical {units}{gpu_part}"
+    )
     main_title = f"{probe.kernel}{dev_part}{main_suffix}"
 
     sub_parts = (
         ([arch] if arch else [])
         + ([_format_gpu_scope(gpu_index, n_gpus)] if n_gpus > 1 else [])
         + [
-            f"{n_sms_disp} SMs × {wpc} warps/CTA",
+            f"{n_sms_disp} {units} × {wpc} {lanes}/CTA",
             f"{_total_software_events(timeline):,} software events",
         ]
     )
     panel_c = next((p for p in panels if p.kind == "warps"), None)
     if panel_c is not None and not panel_c.folded and panel_c.unobserved_rows and panel_c.rows:
         probed_w = len(panel_c.rows) - len(panel_c.unobserved_rows)
-        sub_parts.append(f"{probed_w}/{len(panel_c.rows)} warps probed")
-    if hw_freq_hz and hw_freq_hz > 0:
+        sub_parts.append(f"{probed_w}/{len(panel_c.rows)} {lanes} probed")
+    if per_dispatch:
+        sub_parts.append("per-dispatch HW aggregate")
+    elif hw_freq_hz and hw_freq_hz > 0:
         sub_parts.append(f"{hw_freq_hz / 1000:.0f} kHz HW metrics")
     if diagnostic_grade is not None and str(diagnostic_grade).strip().upper() == "F":
         sub_parts.append("low probe granularity (F)")
@@ -1299,7 +1335,7 @@ def _draw(
     if has_hw:
         _draw_curves(
             ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
-            xlim_span=shared_span,
+            xlim_span=shared_span, resolution=hardware_resolution,
         )
     else:
         ax_a.axis("off")
@@ -1315,7 +1351,7 @@ def _draw(
             ax_a.tick_params(labelbottom=False)
         _draw_clock_strip(
             ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref,
-            xlim_span=shared_span,
+            xlim_span=shared_span, per_dispatch=per_dispatch, unit_name=unit_name,
         )
     if ax_power is not None and plotted_power is not None:
         if ax_clock is not None:
@@ -1338,7 +1374,9 @@ def _draw(
     for ax, conc_ax, p in panel_axes:
         p_d = _shift_panel_for_multi_gpu(p, multi_gpu.shown_gpu) if multi_gpu is not None else p
         if p_d.kind == "sm_waterfall":
-            _draw_panel_b(ax, p_d, conc_ax=conc_ax, xlim_span=shared_span)
+            _draw_panel_b(
+                ax, p_d, conc_ax=conc_ax, xlim_span=shared_span, unit_name=unit_name
+            )
         else:
             yt_fs = _choose_ytick_fontsize(len(p_d.rows))
             _draw_warp_panel(
@@ -1353,8 +1391,10 @@ def _draw(
     if has_card:
         hw_card_texts = _draw_hw_summary_card(
             figure, FancyBboxPatch, Rectangle, card_items, dur_us, fig_w, fig_h, card_h_in,
-            n_gpus=n_gpus, gpu_index=gpu_index, hw_freq_hz=hw_freq_hz,
+            n_gpus=n_gpus, gpu_index=gpu_index,
+            hw_freq_hz=None if per_dispatch else hw_freq_hz,
             hardware_alignment_note=hardware_alignment_note,
+            hardware_resolution=hardware_resolution,
         )
 
     panel_a_leg = ax_a.get_legend() if has_hw else None
@@ -1403,9 +1443,11 @@ def _draw(
         ),
         "panel_a_ylim": tuple(float(v) for v in ax_a.get_ylim()) if has_hw else None,
         "power_patches": len(ax_power.patches) if ax_power is not None else 0,
+        "legend1_rows": len(leg1_rows),
+        "hardware_resolution": hardware_resolution,
+        "panel_a_title": str(ax_a.get_title()) if has_hw else None,
         "main_title": str(title_art.get_text()),
         "subtitle": str(sub_art.get_text()),
-        "legend1_rows": len(leg1_rows),
     })
 
     figure.savefig(path, dpi=DPI)

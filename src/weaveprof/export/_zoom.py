@@ -82,6 +82,7 @@ def _one_cta_zoom(
     reason: str,
     selection: str,
     async_analysis: "_AsyncAnalysis | None" = None,
+    unit_name: str = "SM",
 ) -> Panel:
     """Panel D: isolated single-CTA micro-zoom over `[z0, z1]`."""
     n = timeline.warps_per_cta
@@ -146,7 +147,10 @@ def _one_cta_zoom(
         and not (w in explicit and _is_explicit_idle(explicit[w]))
     }
 
-    title = f"(D) Micro-Zoom: CTA {cta} on SM {sm} ({_format_span_us(z0, z1)} · {reason})"
+    title = (
+        f"(D) Micro-Zoom: CTA {cta} on {unit_name} {sm} "
+        f"({_format_span_us(z0, z1)} · {reason})"
+    )
     x_label = (
         f"Zoomed time (µs) — sub-CTA slice of {_format_duration_us(cta_dur_us)} CTA {cta}"
         if is_sub_cta
@@ -154,7 +158,7 @@ def _one_cta_zoom(
     )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=zoom_span, kind="zoom",
-        async_strips=strips, y_label=f"SM {sm} zoom", x_label=x_label,
+        async_strips=strips, y_label=f"{unit_name} {sm} zoom", x_label=x_label,
         zoom_span=zoom_span, zoom_cta=int(cta), zoom_reason=reason, zoom_selection=selection,
         unobserved_rows=frozenset(unobs_set), idle_in_window_rows=frozenset(idle_in_window_set),
         n_slots=1, slot_size=0, panel_sm=int(sm), cta_count=1, row_roles=tuple(row_roles_list),

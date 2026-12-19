@@ -621,6 +621,52 @@ def test_as_root_sudo_mode_runs_collector_directly_without_sudo(tmp_path, tools,
     assert not Path(launched["collector_tmp"]).exists()
 
 
+def test_launch_gives_the_collector_the_vendors_own_sampling_environment(tmp_path, monkeypatch):
+    """A vendor that samples counters from inside the target needs its tool variables in
+    the collector's environment, pointed at the same private scratch dir the trace goes to."""
+    seen = tmp_path / "env.json"
+
+    class SamplingVendor:
+        name = "nvidia"
+        devices_variable = "CUDA_VISIBLE_DEVICES"
+        collector_variables = ("WP_DCS_", "ROCP_TOOL_LIBRARIES")
+
+        def hardware_devices(self, env):
+            return [(0, "GPU-aaaa0000-1111")]
+
+        def collector_command(self, mode, trace_only, env, raw_dir, platform, devices=(), **kw):
+            script = f"import json, os; json.dump(dict(os.environ), open({str(seen)!r}, 'w'))"
+            return [sys.executable, "-c", script]
+
+        def collector_environment(
+            self, mode, trace_only, env, raw_dir, platform, devices=(), output_dir=None
+        ):
+            assert mode == HardwareMode.DIRECT and not trace_only
+            assert devices == [(0, "GPU-aaaa0000-1111")]
+            return {
+                "WP_DCS_OUT": str(output_dir / "wp_dcs.txt"),
+                "ROCP_TOOL_LIBRARIES": "libtool.so",
+            }
+
+    monkeypatch.setattr(capture, "vendor_of", lambda p: SamplingVendor())
+    raw = tmp_path / "out" / capture.RAW_DIR
+    child = os.fork()
+    if child == 0:
+        try:
+            capture.launch(H20, HardwareMode.DIRECT, False, raw, ["true"])
+        finally:
+            os._exit(99)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    env = json.loads(seen.read_text())
+    launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
+    assert env["ROCP_TOOL_LIBRARIES"] == "libtool.so"
+    assert env["WP_DCS_OUT"] == str(Path(launched["collector_tmp"]) / "wp_dcs.txt")
+    assert env["TMPDIR"] == launched["collector_tmp"]
+    capture._cleanup_raw(raw, tmp_path / "out", False)
+    assert not Path(launched["collector_tmp"]).exists()
+
+
 GPU4, GPU6 = 0x1000100000004, 0x1000100000006
 
 
@@ -751,6 +797,7 @@ def test_capture_data_carries_kernel_facts_only():
         "samples",
         "uuids",
         "missing",
+        "resolution",
     ]
     assert KERNEL.names == ("pid", "device", "start", "end", "name")
 
@@ -1877,3 +1924,151 @@ def test_check_metric_set_parses_nsys_help_formats_whole_word_and_handles_errors
         "supported": None,
         "why": "metric set check not supported by vendor",
     }
+
+
+def test_vendor_neutral_platform_defaults_and_backward_compatible_labels():
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export, platforms
+    from weaveprof.export import Selection, figure
+    from weaveprof.model import RunPlan
+
+    h20 = platforms.load("h20")
+    assert (h20.unit_name, h20.lane_group_name, h20.hardware_resolution) == (
+        "SM",
+        "warp",
+        "time_series",
+    )
+    assert HardwareData("src", 1000, {}, {}, ()).resolution == "time_series"
+    assert RunPlan(calls=1).backend is None
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    every_sm, one_sm = figure.layout(timeline, PROBE, shown)
+    assert every_sm.rows == ("SM 0",)
+    assert "per-SM" in every_sm.title
+    assert one_sm.y_label == "SM 0 warp"
+    assert "warps" in one_sm.title
+
+
+def test_custom_unit_lane_labels_reach_layout_and_figure(tmp_path):
+    pytest.importorskip("matplotlib")
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export
+    from weaveprof.export import Selection, figure
+    from weaveprof.platforms.base import HardwareCurve
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    panels = figure.layout(
+        timeline, PROBE, shown, zoom_window=(0.0, 0.2), unit_name="CU", lane_group_name="wave"
+    )
+    assert panels[0].rows == ("CU 0",)
+    assert "per-CU" in panels[0].title and "CU" in panels[0].y_label
+    assert "waves" in panels[1].title
+    assert panels[1].y_label == "CU 0 wave"
+    assert "on CU 0" in panels[2].title and panels[2].y_label == "CU 0 zoom"
+
+    samples = np.zeros(5, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    samples["time"] = np.linspace(0, float(timeline.warps["end"].max()), 5).astype(int)
+    samples["tensor_active_pct"] = [10.0, 20.0, 30.0, 40.0, 50.0]
+    curves = (HardwareCurve(name="tensor_active_pct", metrics=(), label="MFMA %", short="MFMA"),)
+    meta = figure.write(
+        [timeline],
+        PROBE,
+        None,
+        shown,
+        tmp_path / "custom.png",
+        4,
+        samples,
+        curves=curves,
+        unit_name="CU",
+        lane_group_name="wave",
+    )
+    assert meta["unit_name"] == "CU" and meta["lane_group_name"] == "wave"
+    assert "Physical CUs" in meta["main_title"]
+    assert "CUs × 2 waves/CTA" in meta["subtitle"]
+
+
+def test_align_hardware_per_dispatch_is_a_constant_band_and_still_checks_duration():
+    from tests.unit.test_decode import PLAN, two_warps
+    from weaveprof import decode
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    samples = np.zeros(6, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    samples["time"] = np.linspace(0, 200, 6).astype(int)
+    samples["tensor_active_pct"] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+    aligned, block = decode.align_hardware(
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch"
+    )
+    assert aligned is not None and len(aligned) == 2
+    assert list(aligned["time"]) == [0, 200]
+    assert float(aligned["tensor_active_pct"][0]) == pytest.approx(35.0)
+    assert float(aligned["tensor_active_pct"][1]) == pytest.approx(35.0)
+    assert block["resolution"] == "per_dispatch"
+    assert block["sample_period_ns"] is None
+    assert block["available"] is True and block["samples_in_window"] == 6
+    rejected, bad = decode.align_hardware(
+        timeline, (0, 400), samples, "collector", resolution="per_dispatch"
+    )
+    assert rejected is None and bad["alignment_confidence"] == "rejected"
+
+
+def test_per_dispatch_region_hardware_uses_constant_value_without_time_weighting():
+    from tests.unit.test_decode import PLAN, two_warps
+    from weaveprof import decode
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    aligned = np.zeros(2, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    aligned["time"] = [0, 200]
+    aligned["tensor_active_pct"] = [42.0, 42.0]
+    per_region = decode.region_hardware(timeline, aligned, "per_dispatch")
+    assert set(per_region) == set(timeline.refs)
+    assert all(row["tensor_active_pct"] == 42.0 for row in per_region.values())
+
+
+def test_figure_draws_per_dispatch_as_annotated_constant_band_without_khz(tmp_path):
+    pytest.importorskip("matplotlib")
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export
+    from weaveprof.export import Selection, figure
+    from weaveprof.platforms.base import HardwareCurve
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    samples = np.zeros(4, [("time", "<i8"), ("tensor_active_pct", "<f8"), ("sm_clock_mhz", "<f8")])
+    samples["time"] = [0, 60, 120, 200]
+    samples["tensor_active_pct"] = [70.0, 80.0, 80.0, 70.0]
+    samples["sm_clock_mhz"] = [2000.0, 2000.0, 2000.0, 2000.0]
+    curves = (
+        HardwareCurve(name="tensor_active_pct", metrics=(), label="MFMA Active %", short="MFMA"),
+        HardwareCurve(
+            name="sm_clock_mhz", metrics=(), label="CU Clock (MHz)", short="CU Clock", unit="mhz"
+        ),
+    )
+    meta = figure.write(
+        [timeline],
+        PROBE,
+        None,
+        shown,
+        tmp_path / "per_dispatch.png",
+        4,
+        samples,
+        curves=curves,
+        hw_freq_hz=200_000,
+        unit_name="CU",
+        lane_group_name="wave",
+        hardware_resolution="per_dispatch",
+    )
+    assert meta["hardware_resolution"] == "per_dispatch"
+    assert meta["panel_a_title"] == "(A) Per-Dispatch Hardware Aggregate (constant band)"
+    assert "per-dispatch HW aggregate" in meta["subtitle"]
+    assert "kHz" not in meta["subtitle"]
+    assert any("per-dispatch aggregate" in text for text in meta["hw_card_texts"])
+    assert not any("kHz" in text for text in meta["hw_card_texts"])
+    assert meta["clock_drawn"] is True
+    prepared = figure._prepare_hardware_curves(
+        samples, curves, span=(0.0, 0.2), resolution="per_dispatch"
+    )
+    curve = next(c for c in prepared if c.name == "tensor_active_pct")
+    assert "per-dispatch aggregate" in curve.label
+    assert list(curve.times_us) == [0.0, 0.2]
+    assert curve.values.tolist() == [75.0, 75.0] and curve.sample_count == 1

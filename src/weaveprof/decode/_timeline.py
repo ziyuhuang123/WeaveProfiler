@@ -525,6 +525,7 @@ class _Facts:
     group_of_warp: dict[int, str]
     warp_time: np.ndarray  # per row of timeline.warps: end - start
     hardware: np.ndarray | None = None  # aligned samples (`align_hardware`), or None
+    hardware_resolution: str = "time_series"
     flags: tuple[Mapping[str, Any], ...] = ()  # register-spill flags attributed to phases
 
 

@@ -7,7 +7,7 @@ Not responsible for: collecting samples (platforms) or judging them (checks).
 
 import math
 from collections.abc import Collection
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -54,6 +54,7 @@ def align_hardware(
     source: str,
     *,
     reference_columns: Collection[str] = (),
+    resolution: Literal["time_series", "per_dispatch"] = "time_series",
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -71,7 +72,11 @@ def align_hardware(
     and `<= max(ALIGN_PERIOD_FACTOR * sample_period, ALIGN_ABS_FLOOR_NS)`,
     `confidence="low"`). Nothing is stretched, only moved.
     """
-    block: dict[str, Any] = {"available": False, "source": source}
+    block: dict[str, Any] = {
+        "available": False,
+        "source": source,
+        "resolution": resolution,
+    }
     if samples is None:
         block["why"] = "no hardware samples for this GPU"
         return None, block
@@ -85,7 +90,7 @@ def align_hardware(
     abs_err_ns = abs(delta_ns)
     error = abs_err_ns / span * 100.0 if span > 0.0 else float("inf")
     mismatch_pct = round(error, 3)
-    period_ns = _sample_period_ns(samples)
+    period_ns = None if resolution == "per_dispatch" else _sample_period_ns(samples)
     block["alignment_error_pct"] = mismatch_pct
     block["window_duration_mismatch_pct"] = mismatch_pct
     block["duration_delta_ns"] = round(delta_ns, 1)
@@ -153,6 +158,17 @@ def align_hardware(
 
     aligned = samples[inside].copy()
     aligned["time"] = t[inside]
+    if resolution == "per_dispatch":
+        # A per-dispatch aggregate is one constant value for the whole dispatch. Keep it
+        # as a flat two-endpoint band (never interpolated or resampled as a time series).
+        names = [name for name in (aligned.dtype.names or ()) if name != "time"]
+        band = np.zeros(2, dtype=aligned.dtype)
+        band["time"] = [0.0, float(end_bound)]
+        for name in names:
+            vals = np.asarray(aligned[name], dtype=np.float64)
+            finite = vals[np.isfinite(vals)]
+            band[name] = float(np.mean(finite)) if len(finite) else np.nan
+        aligned = band
     block.update(
         available=True,
         samples_in_window=int(inside.sum()),
@@ -385,16 +401,28 @@ def align_power(
     return kept, block
 
 
-def region_hardware(timeline: Timeline, aligned: np.ndarray) -> dict[str, dict[str, Any]]:
+def region_hardware(
+    timeline: Timeline,
+    aligned: np.ndarray,
+    resolution: str = "time_series",
+) -> dict[str, dict[str, Any]]:
     """Per region: each curve's mean while the region ran (question 3 of Spec 1).
 
     The curves are the whole GPU's; a region runs on some warps at a time. So each
     sample is weighted by the share of the region's warps that are inside it at that
     moment: weight = warps inside now / warps that ever run it. A region that no
-    sample falls in gets None."""
+    sample falls in gets None. For a per-dispatch aggregate the constant dispatch
+    value applies to every region (no time weighting is invented)."""
     found = {}
     times = aligned["time"]
     curves = [name for name in aligned.dtype.names if name != "time"]
+    if resolution == "per_dispatch":
+        constant = {}
+        for name in curves:
+            vals = np.asarray(aligned[name], dtype=np.float64)
+            finite = vals[np.isfinite(vals)]
+            constant[name] = float(finite[0]) if len(finite) else None
+        return {ref: dict(constant) for ref in timeline.refs}
     for ref in timeline.refs:
         span = timeline.spans[ref]
         warps = len(np.unique(span["segment"]))

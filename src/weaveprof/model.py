@@ -12,7 +12,7 @@ Each record gets its fields from the change that first produces one.
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -30,6 +30,7 @@ class RunPlan:
     # The collector's markers: before call `first` and after call `last` (counted from 1).
     mark_calls: tuple[int, int] | None = None
     buffer_bytes: int | None = None  # size of the record buffer; None for the original build
+    backend: str | None = None  # target-process runtime backend; None selects the default
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class HardwareData:
     samples: dict[int, Any]
     uuids: dict[int, str]  # physical index -> the device's UUID, to match a process's device
     missing: tuple[str, ...]  # curves of the description that the collection did not have
+    resolution: Literal["time_series", "per_dispatch"] = "time_series"
 
 
 @dataclass(frozen=True)

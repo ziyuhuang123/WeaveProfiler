@@ -159,6 +159,8 @@ def summarize(
     samples aligned to the records (`align_hardware`), each region also gets the
     curves while it ran (`region_hardware`). When `flags` (from `checks.stack_flags`)
     are supplied, matching spill flags are populated into each phase's `flags` list."""
+    hw = getattr(capture, "hardware", None)
+    resolution = getattr(hw, "resolution", "time_series")
     facts = _Facts(
         timeline,
         plan,
@@ -166,6 +168,7 @@ def summarize(
         _groups(timeline, probe),
         timeline.warps["end"] - timeline.warps["start"],
         hardware,
+        resolution,
         tuple(flags),
     )
     return {name: metric(facts) for name, metric in METRICS.items()}

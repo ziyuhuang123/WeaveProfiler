@@ -368,7 +368,11 @@ def _region(facts: _Facts, ref: str):
 
 def _phase_rows(facts: _Facts) -> list[dict]:
     t, rows = facts.timeline, []
-    hardware_by_region = region_hardware(t, facts.hardware) if facts.hardware is not None else {}
+    hardware_by_region = (
+        region_hardware(t, facts.hardware, facts.hardware_resolution)
+        if facts.hardware is not None
+        else {}
+    )
     table = t.nested
     length = table["end"] - table["start"]
     inner = np.zeros(len(table))

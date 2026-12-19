@@ -621,29 +621,31 @@ def _every_sm(
     window: tuple[float, float],
     region_hex: Sequence[str],
     zoom_span: tuple[float, float] | None = None,
+    unit_name: str = "SM",
 ) -> Panel:
     ran = np.unique(ctas["sm"])
     top = int(ran.max()) + 1 if len(ran) else 0
     bars = np.zeros(len(ctas), BAR)
     bars["start"], bars["end"] = ctas["start"] / 1e3, ctas["end"] / 1e3
     bars["kind"] = WAIT - 1
+    units = f"{unit_name}s"
     if sm_count and top > sm_count:
-        rows = tuple(f"SM {sm}" for sm in ran)
+        rows = tuple(f"{unit_name} {sm}" for sm in ran)
         sm_to_row = {int(s): i for i, s in enumerate(ran.tolist())}
         bars["row"] = np.searchsorted(ran, ctas["sm"])
         of = (
-            f"{len(ran)} SMs ran a CTA; their numbers go past the GPU's {sm_count}, so the "
+            f"{len(ran)} {units} ran a CTA; their numbers go past the GPU's {sm_count}, so the "
             f"{max(sm_count - len(ran), 0)} idle ones cannot be placed"
         )
     else:
         n_rows = max(sm_count or 0, top)
-        rows = tuple(f"SM {sm}" for sm in range(n_rows))
+        rows = tuple(f"{unit_name} {sm}" for sm in range(n_rows))
         sm_to_row = {s: s for s in range(n_rows)}
         bars["row"] = ctas["sm"]
         of = (
-            f"{len(ran)} of {sm_count} SMs ran a CTA"
+            f"{len(ran)} of {sm_count} {units} ran a CTA"
             if sm_count
-            else f"{len(ran)} SMs ran a CTA (the SM count of the GPU not given)"
+            else f"{len(ran)} {units} ran a CTA (the {unit_name} count of the GPU not given)"
         )
     panel_b_shares: dict[int, float] | None = (
         {} if len(probe.regions) > LEGEND_FILTER_MIN_REGIONS else None
@@ -653,7 +655,7 @@ def _every_sm(
         out_stage_shares=panel_b_shares,
     )
     return Panel(
-        title=f"(B) {of} — per-SM role-balanced dominant stage & CTA concurrency",
+        title=f"(B) {of} — per-{unit_name} role-balanced dominant stage & CTA concurrency",
         rows=rows,
         bars=bars,
         ticks=_no_ticks(),
@@ -663,7 +665,9 @@ def _every_sm(
         raster_extent=(window[0], window[1], max(len(rows), 1) - 0.5, -0.5),
         concurrency=mean_conc,
         max_concurrency=max_conc,
-        y_label=f"Physical SM ({len(rows)})" if rows else "Physical SM",
+        y_label=(
+            f"Physical {unit_name} ({len(rows)})" if rows else f"Physical {unit_name}"
+        ),
         x_label="",
         zoom_span=zoom_span,
         stage_shares=tuple(sorted(panel_b_shares.items())) if panel_b_shares else (),
@@ -1244,7 +1248,7 @@ def _draw_multi_gpu_panel(
 
 def _draw_panel_b(
     ax: Any, panel: Panel, conc_ax: Any | None = None,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, unit_name: str = "SM",
 ) -> None:
     """Panel B: top aligned CTAs/SM concurrency waveform strip + 1-row-per-SM waterfall."""
     from matplotlib.collections import LineCollection
@@ -1357,9 +1361,9 @@ def _draw_panel_b(
             conc_ax.spines[s].set_color("#94A3B8")
         conc_ax.set_xlim(*final_xlim)
         if top_tick <= 1:
-            cue = "Hue = stage · 1 CTA/SM max"
+            cue = f"Hue = stage · 1 CTA/{unit_name} max"
         elif top_tick <= PANEL_B_MAX_SUBLANES:
-            cue = f"Hue = stage · {top_tick} stacked CTA lanes/SM"
+            cue = f"Hue = stage · {top_tick} stacked CTA lanes/{unit_name}"
         else:
             cue = (
                 f"Hue = stage · {PANEL_B_MAX_SUBLANES - 1} CTA lanes"

@@ -155,6 +155,7 @@ def _prepare_hardware_curves(
     samples: np.ndarray | None,
     curves: Sequence[Any] = (),
     span: tuple[float, float] | None = None,
+    resolution: str = "time_series",
 ) -> list[PlottedCurve]:
     """Select, style and summarize hardware curves, auto-hiding near-zero link curves."""
     if samples is None or not len(samples):
@@ -191,6 +192,22 @@ def _prepare_hardware_curves(
             continue
         label, short = _normalize_curve_display(name, *meta.get(name, (None, None)))
         color, ls, lw, order = _curve_style(name, idx)
+        if resolution == "per_dispatch":
+            if span is not None and span[1] > span[0]:
+                disp_t = np.array([float(span[0]), float(span[1])], dtype=np.float64)
+            else:
+                disp_t = np.array([float(plot_times[0]), float(plot_times[-1])], dtype=np.float64)
+            disp_v = np.full(2, mean, dtype=np.float64)
+            label = f"{label} (per-dispatch aggregate)"
+            prepared.append((
+                order,
+                PlottedCurve(
+                    name=name, label=label, short=short, times_us=disp_t, values=disp_v,
+                    color=color, linestyle=ls, linewidth=lw,
+                    peak=peak, mean=mean, sample_count=1,
+                ),
+            ))
+            continue
         disp_t, disp_v = _bin_curve_for_display(plot_times, plot_vals)
         prepared.append((
             order,
@@ -205,9 +222,10 @@ def _prepare_hardware_curves(
 
 
 def _prepare_clock_strip(
-    samples: np.ndarray | None, span: tuple[float, float] | None = None
+    samples: np.ndarray | None, span: tuple[float, float] | None = None,
+    *, per_dispatch: bool = False, unit_name: str = "SM",
 ) -> PlottedCurve | None:
-    """The SM clock (MHz) curve for the strip under Panel A, or None when not collected.
+    """The compute-unit clock (MHz) curve for the strip under Panel A, or None when not collected.
 
     `peak` holds the boost reference clock when known (else the observed peak) and `label`
     the summary-card statistics; the reference itself is never invented."""
@@ -234,13 +252,24 @@ def _prepare_clock_strip(
     mean = float(np.mean(mhz))
     raw_count = int(len(mhz))
     peak_raw = float(np.max(mhz))
-    disp_t, disp_mhz = _bin_curve_for_display(times_us, mhz)
+    if per_dispatch:
+        disp_t = (
+            np.array([float(span[0]), float(span[1])], dtype=np.float64)
+            if span is not None and span[1] > span[0]
+            else np.array([float(times_us[0]), float(times_us[-1])], dtype=np.float64)
+        )
+        disp_mhz = np.full(2, mean, dtype=np.float64)
+        raw_count = 1
+    else:
+        disp_t, disp_mhz = _bin_curve_for_display(times_us, mhz)
     stats = f": mean {mean:,.0f} MHz"
     if ref is not None:
         stats += f" ({100.0 * mean / ref:.0f}% of boost)"
+    if per_dispatch:
+        stats += " · per-dispatch aggregate"
     return PlottedCurve(
-        name=CLOCK_CURVE, label=stats, short="SM Clock", times_us=disp_t, values=disp_mhz,
-        color=CLOCK_COLOR, linestyle="-", linewidth=1.35,
+        name=CLOCK_CURVE, label=stats, short=f"{unit_name} Clock", times_us=disp_t,
+        values=disp_mhz, color=CLOCK_COLOR, linestyle="-", linewidth=1.35,
         peak=ref if ref is not None else peak_raw, mean=mean,
         sample_count=raw_count,
     )
@@ -249,16 +278,29 @@ def _prepare_clock_strip(
 def _draw_clock_strip(
     ax: Any, clock: PlottedCurve, span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, has_ref: bool = False,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, *, per_dispatch: bool = False,
+    unit_name: str = "SM",
 ) -> None:
-    """Compact SM clock strip sharing Panel A's time axis, with the boost reference dashed."""
-    mk = "o" if len(clock.times_us) < 2 else None
-    ax.plot(
-        clock.times_us, clock.values, color=clock.color, linewidth=clock.linewidth,
-        marker=mk, markersize=2.8, label="SM Clock (MHz)", zorder=3,
-    )
+    """Compact clock strip sharing Panel A's time axis, with the boost reference dashed."""
     finite = clock.values[np.isfinite(clock.values)]
     lo, hi = float(np.min(finite)), float(np.max(finite))
+    if per_dispatch:
+        x0, x1 = float(clock.times_us[0]), float(clock.times_us[-1])
+        value = float(clock.values[0])
+        band = max(0.5, 0.004 * max(value, 1.0))
+        ax.fill_between(
+            [x0, x1], value - band, value + band, color=clock.color, alpha=0.14, zorder=2
+        )
+        ax.hlines(
+            value, x0, x1, color=clock.color, linewidth=clock.linewidth + 0.35, zorder=3,
+            label=f"{unit_name} Clock (MHz) · per-dispatch aggregate",
+        )
+    else:
+        mk = "o" if len(clock.times_us) < 2 else None
+        ax.plot(
+            clock.times_us, clock.values, color=clock.color, linewidth=clock.linewidth,
+            marker=mk, markersize=2.8, label=f"{unit_name} Clock (MHz)", zorder=3,
+        )
     if has_ref:
         ax.axhline(
             clock.peak, color="#64748B", linestyle="--", linewidth=0.95, zorder=2,
@@ -272,7 +314,7 @@ def _draw_clock_strip(
     ax.set_xlim(*_eff_xlim(span, xlim_span))
     ax.set_ylim(y0, y1)
     ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
-    ax.set_ylabel("SM MHz", fontsize=8.0, fontweight="bold", color="#1E293B")
+    ax.set_ylabel(f"{unit_name} MHz", fontsize=8.0, fontweight="bold", color="#1E293B")
     ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -543,15 +585,33 @@ def _draw_run_power_strip(
 def _draw_curves(
     ax: Any, plotted: Sequence[PlottedCurve], span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, n_cols: int = 4,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, resolution: str = "time_series",
 ) -> None:
     peak_max = 100.0
-    for c in plotted:
-        ax.plot(
-            c.times_us, c.values, color=c.color, linestyle=c.linestyle,
-            linewidth=c.linewidth, label=c.label, zorder=3,
+    if resolution == "per_dispatch":
+        x0, x1 = (
+            (float(span[0]), float(span[1]))
+            if span[1] > span[0]
+            else (float(plotted[0].times_us[0]), float(plotted[0].times_us[-1]))
         )
-        peak_max = max(peak_max, c.peak)
+        for c in plotted:
+            value = float(c.mean)
+            band = max(0.5, 0.008 * max(value, 1.0))
+            ax.fill_between(
+                [x0, x1], value - band, value + band, color=c.color, alpha=0.14, zorder=2
+            )
+            ax.hlines(
+                value, x0, x1, colors=c.color, linestyles=c.linestyle,
+                linewidth=c.linewidth + 0.35, label=c.label, zorder=3,
+            )
+            peak_max = max(peak_max, value)
+    else:
+        for c in plotted:
+            ax.plot(
+                c.times_us, c.values, color=c.color, linestyle=c.linestyle,
+                linewidth=c.linewidth, label=c.label, zorder=3,
+            )
+            peak_max = max(peak_max, c.peak)
     ax.axhline(100.0, color="#94A3B8", linestyle=":", linewidth=0.75, alpha=0.85, zorder=1)
     if span[1] > span[0]:
         ax.axvline(span[1], color="#64748B", linestyle="--", linewidth=0.8, alpha=0.75, zorder=2)
@@ -576,8 +636,13 @@ def _draw_curves(
         fontsize=8.5 if eff_cols >= 5 else 8.7, ncols=eff_cols,
         handlelength=1.8 if eff_cols >= 5 else 2.0, columnspacing=1.15 if eff_cols >= 5 else 1.4,
     )
+    title_a = (
+        "(A) Per-Dispatch Hardware Aggregate (constant band)"
+        if resolution == "per_dispatch"
+        else "(A) Aligned Hardware Utilization Curves"
+    )
     ax.set_title(
-        "(A) Aligned Hardware Utilization Curves", loc="center", fontsize=10.5,
+        title_a, loc="center", fontsize=10.5,
         fontweight="bold", color="#0F172A", pad=14 + 15 * n_rows,
     )
 
@@ -586,6 +651,7 @@ def _draw_hw_summary_card(
     fig: Any, fancy_box_cls: Any, rect_cls: Any, plotted: Sequence[PlottedCurve], dur_us: float,
     fig_w: float, fig_h: float, card_h_in: float, *, n_gpus: int = 1, gpu_index: int = 0,
     hw_freq_hz: int | None = None, hardware_alignment_note: str | None = None,
+    hardware_resolution: str = "time_series",
 ) -> list[str]:
     """Unified bottom Hardware Summary Card with grid alignment & per-slot truncation."""
     from matplotlib.text import Text as _MplText
@@ -630,6 +696,8 @@ def _draw_hw_summary_card(
             is_tensor = "tensor" in item.name.lower()
             if item.name.endswith(("_mhz", "_w")):
                 stats_sfx = item.label
+            elif hardware_resolution == "per_dispatch":
+                stats_sfx = f": {item.mean:.1f}% (per-dispatch aggregate)"
             elif is_tensor and item.peak == 0.0:
                 stats_sfx = ": 0.0% (no activity)"
             elif is_tensor and item.peak < 0.05:
@@ -649,10 +717,13 @@ def _draw_hw_summary_card(
     max_samples = max((c.sample_count for c in plotted), default=0)
     gpu_scope = _format_gpu_scope(gpu_index, n_gpus)
     meta_parts = [f"Hardware Summary (0–{_format_duration_us(dur_us)})", gpu_scope]
-    if max_samples > 0:
-        meta_parts.append(f"{max_samples:,} samples")
-    if hw_freq_hz and hw_freq_hz > 0:
-        meta_parts.append(f"{hw_freq_hz / 1000:.0f} kHz")
+    if hardware_resolution == "per_dispatch":
+        meta_parts.append("per-dispatch aggregate")
+    else:
+        if max_samples > 0:
+            meta_parts.append(f"{max_samples:,} samples")
+        if hw_freq_hz and hw_freq_hz > 0:
+            meta_parts.append(f"{hw_freq_hz / 1000:.0f} kHz")
     align_note = str(hardware_alignment_note).strip() if hardware_alignment_note else ""
     if align_note:
         meta_parts.append(align_note)

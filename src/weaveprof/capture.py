@@ -520,6 +520,7 @@ def launch(
             else:
                 frequency_hz = valid_override or platform.metric_frequency_hz
         orig_env = dict(os.environ)
+        orig_env.pop("SUDO_USER", None)
         restore = _prologue("from weaveprof import capture; capture._restore_env()")
         if elevate:
             env_file = raw_dir / ENV_FILE
@@ -551,6 +552,14 @@ def launch(
                 *command,
             ]
             collector_env = {**orig_env, "TMPDIR": str(scratch.path)}
+        extra_env = getattr(vendor, "collector_environment", None)
+        if extra_env is not None:
+            collector_env.update(
+                extra_env(
+                    mode, trace_only, orig_env, raw_dir, platform, devices,
+                    output_dir=scratch.path,
+                )
+            )
         seen = {
             "visible_devices": orig_env.get(vendor.devices_variable),
             "hardware_devices": devices,
