@@ -9,6 +9,7 @@ Not responsible for: deciding whether to elevate (the caller passes `HardwareMod
 or choosing GPUs (read from `CUDA_VISIBLE_DEVICES` inside the run).
 """
 
+import contextlib
 import ctypes
 import os
 import pwd
@@ -18,6 +19,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -90,7 +92,24 @@ _DEFAULT_CURVES = (
         label="NVLink RX (Ingress) %",
         short="NVLink RX",
     ),
+    HardwareCurve(
+        name="sm_clock_mhz",
+        metrics=("GPC Clock Frequency [MHz]",),
+        unit="mhz",
+        label="SM Clock (MHz)",
+        short="SM Clock",
+    ),
 )
+
+# Derived columns added next to the collected curves when the boost SM clock is known
+CLOCK_CURVE = "sm_clock_mhz"
+CLOCK_MAX_CURVE = "sm_clock_max_mhz"
+EFFECTIVE_TENSOR_CURVE = "effective_tensor_pct"
+TENSOR_CURVE = "tensor_active_pct"
+_NVML_LIB = "libnvidia-ml.so.1"
+_NVML_CLOCK_SM = 1
+NVML_TIMEOUT_S = 2.0
+_HZ_AS_MHZ_MEDIAN = 1e5  # a "MHz" metric whose median exceeds this is stored in Hz
 
 _AMPERE_MAIN = ("HMMA", "IMMA", "DMMA", "LDGSTS")
 _ADA_MAIN = ("HMMA", "IMMA", "DMMA", "QMMA", "LDGSTS")
@@ -1050,7 +1069,10 @@ def _hardware(
                 valid &= seen
             if np.any(valid):
                 table[curve.name][valid] = total[valid] * curve.scale
+            if curve.unit == "mhz":
+                _normalize_mhz(table[curve.name])
         samples[index] = table
+    samples = _with_effective_tensor(samples, platform, devices)
     missing = tuple(
         c.name
         for c in platform.curves
@@ -1072,6 +1094,122 @@ def _hardware(
         {index: _uuid(uuid) for index, uuid in devices},
         missing,
     )
+
+
+def _normalize_mhz(column: np.ndarray) -> None:
+    """Convert a clock column stored in Hz (despite its "[MHz]" metric name) to MHz in place."""
+    finite = column[np.isfinite(column) & (column > 0)]
+    if len(finite) and float(np.median(finite)) > _HZ_AS_MHZ_MEDIAN:
+        column /= 1e6
+
+
+def _with_effective_tensor(
+    samples: dict[int, np.ndarray], platform: Platform, devices: Sequence[tuple[int, str]]
+) -> dict[int, np.ndarray]:
+    """Add the boost SM clock and `tensor active x clock / boost clock` columns when both the
+    SM clock curve and the boost clock are known; otherwise return the samples unchanged."""
+    names = {c.name for c in platform.curves}
+    if CLOCK_CURVE not in names or TENSOR_CURVE not in names or not samples:
+        return samples
+    if not any(
+        (np.isfinite(t[CLOCK_CURVE]) & (t[CLOCK_CURVE] > 0)).any()
+        for t in samples.values() if len(t)
+    ):
+        return samples
+    boost = _sm_max_clocks_mhz([uuid for _, uuid in devices])
+    if not boost:
+        return samples
+    out: dict[int, np.ndarray] = {}
+    for index, uuid in devices:
+        table = samples[index]
+        extra = np.empty(len(table), np.dtype(
+            table.dtype.descr + [(CLOCK_MAX_CURVE, "<f8"), (EFFECTIVE_TENSOR_CURVE, "<f8")]
+        ))
+        for name in table.dtype.names or ():
+            extra[name] = table[name]
+        f_max = boost.get(_uuid(uuid), float("nan"))
+        extra[CLOCK_MAX_CURVE] = f_max
+        eff = np.full(len(table), np.nan, dtype=np.float64)
+        if np.isfinite(f_max) and f_max > 0:
+            clk, ten = table[CLOCK_CURVE], table[TENSOR_CURVE]
+            ok = np.isfinite(clk) & (clk > 0) & np.isfinite(ten) & (ten >= 0)
+            eff[ok] = ten[ok] * clk[ok] / f_max
+        extra[EFFECTIVE_TENSOR_CURVE] = eff
+        out[index] = extra
+    return out
+
+
+def _sm_max_clocks_mhz(
+    uuids: Sequence[str], timeout_s: float = NVML_TIMEOUT_S
+) -> dict[str, float]:
+    """Boost SM clock (MHz) per normalized UUID, isolated behind a bounded daemon thread.
+
+    Optional: an absent library, hung driver call, or failed query yields `{}` cleanly.
+    """
+    want = {_uuid(u) for u in uuids if _uuid(u)}
+    if not want:
+        return {}
+    box: dict[str, dict[str, float]] = {}
+
+    def _worker() -> None:
+        box["out"] = _query_sm_max_clocks_mhz(want)
+
+    worker = threading.Thread(target=_worker, name="weaveprof-nvml-clock", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.01, float(timeout_s)))
+    return {} if worker.is_alive() else box.get("out", {})
+
+
+def _query_sm_max_clocks_mhz(want: set[str]) -> dict[str, float]:
+    try:
+        lib = ctypes.CDLL(_NVML_LIB)
+    except OSError:
+        return {}
+    init = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+    if init is None:
+        return {}
+    init.argtypes, init.restype = [], ctypes.c_int
+    if init() != 0:
+        return {}
+    found: dict[str, float] = {}
+    try:
+        get_count = getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount
+        get_count.argtypes, get_count.restype = [ctypes.POINTER(ctypes.c_uint)], ctypes.c_int
+        by_index = (
+            getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or lib.nvmlDeviceGetHandleByIndex
+        )
+        by_index.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        by_index.restype = ctypes.c_int
+        lib.nvmlDeviceGetUUID.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+        lib.nvmlDeviceGetUUID.restype = ctypes.c_int
+        lib.nvmlDeviceGetMaxClockInfo.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+        ]
+        lib.nvmlDeviceGetMaxClockInfo.restype = ctypes.c_int
+        count = ctypes.c_uint()
+        if get_count(ctypes.byref(count)) != 0:
+            return {}
+        for i in range(count.value):
+            if want <= found.keys():
+                break
+            handle, text = ctypes.c_void_p(), ctypes.create_string_buffer(96)
+            if by_index(ctypes.c_uint(i), ctypes.byref(handle)) != 0:
+                continue
+            if lib.nvmlDeviceGetUUID(handle, text, ctypes.c_uint(96)) != 0:
+                continue
+            key = _uuid(text.value.decode(errors="replace"))
+            mhz = ctypes.c_uint()
+            if key in want and lib.nvmlDeviceGetMaxClockInfo(
+                handle, ctypes.c_int(_NVML_CLOCK_SM), ctypes.byref(mhz)
+            ) == 0 and mhz.value > 0:
+                found[key] = float(mhz.value)
+    except Exception:  # noqa: BLE001 - an optional reference clock never fails a capture
+        return found
+    finally:
+        with contextlib.suppress(Exception):
+            lib.nvmlShutdown.argtypes, lib.nvmlShutdown.restype = [], ctypes.c_int
+            lib.nvmlShutdown()
+    return found
 
 
 def _no_collection(raw_dir: Path) -> Rejected:

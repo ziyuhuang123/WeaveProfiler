@@ -668,7 +668,9 @@ def test_gpu_metrics_are_read_as_the_descriptions_curves(tmp_path):
     assert first["tensor_active_pct"].tolist() == [40.0, 44.0, 48.0]
     assert first["sm_active_pct"].tolist() == [11.0, 12.0, 13.0]
     assert first["memory_bw_pct"].tolist() == [25.0, 27.0, 29.0]
-    assert np.isnan(first["link_tx_pct"]).all() and hw.missing == ("link_tx_pct", "link_rx_pct")
+    assert np.isnan(first["link_tx_pct"]).all() and hw.missing == (
+        "link_tx_pct", "link_rx_pct", "sm_clock_mhz",
+    )
     assert hw.samples[6]["sm_active_pct"].tolist() == [111.0, 112.0, 113.0]
     assert not raw.exists()
 
