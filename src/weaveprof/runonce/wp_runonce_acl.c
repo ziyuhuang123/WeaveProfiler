@@ -91,38 +91,61 @@ static void note(int rc, const char *format, ...) {
         if (rc_ != 0) { note(rc_, #fn " returned %d", rc_); return g_rc; }   \
     } while (0)
 
-/* The n-th comma/space separated number of a list, or -1 when it has no n-th entry. */
+static int is_sep(char c) {
+    return c == ' ' || c == ',' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* The n-th comma/space separated number of a list, or -1 when it has no n-th entry.
+ * Only whole-digit tokens count, the same filter the engine's Python parser applies,
+ * so both ends read one list the same way. */
 static int nth_number(const char *text, int n) {
     if (!text || n < 0) return -1;
     int index = 0;
     const char *p = text;
     while (*p) {
-        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n') p++;
+        while (is_sep(*p)) p++;
         if (!*p) break;
-        char *end = NULL;
-        long value = strtol(p, &end, 10);
-        if (end == p) return -1;
-        if (index == n) return (int)value;
+        const char *tok = p;
+        while (*p && !is_sep(*p)) p++;
+        const char *c = tok;
+        while (c < p && *c >= '0' && *c <= '9') c++;
+        if (c != p) continue;
+        if (index == n) return (int)strtol(tok, NULL, 10);
         index++;
-        p = end;
     }
     return -1;
 }
 
-/* The physical card a runtime ordinal names. ASCEND_VISIBLE_DEVICES is the container's
- * card list and ASCEND_RT_VISIBLE_DEVICES selects from it BY POSITION, so ordinal n is
- * card visible[selected[n]]. Reading the two the other way round swaps the cards under
- * an unsorted selection (1,0 over 4,7). With no card list the runtime numbers the
- * physical cards themselves. -1 means the ordinal names no card: never card 0.
- * This is the same mapping the engine's device identity and power sampler use, so the
- * uuid written here matches the card the power samples are keyed on. */
+/* The physical card a runtime ordinal names, by the same four-quadrant rule as the
+ * engine's Python _device_identities(): with a container card list
+ * (ASCEND_VISIBLE_DEVICES) the selection (ASCEND_RT_VISIBLE_DEVICES) indexes it BY
+ * POSITION - visible[selected[ordinal]], or visible[ordinal] when nothing selects;
+ * without a card list the selection names the physical cards themselves, and with
+ * neither variable the runtime ordinal is the physical card. Reading the two lists
+ * the other way round swaps the cards under an unsorted selection (1,0 over 4,7).
+ * An index past either list is -1: the ordinal names no card, never card 0. */
 static int physical_card(int ordinal) {
+    if (ordinal < 0) return -1;
     const char *visible = getenv("ASCEND_VISIBLE_DEVICES");
     const char *selected = getenv("ASCEND_RT_VISIBLE_DEVICES");
-    if (!visible || !*visible) return ordinal;
-    int logical = (selected && *selected) ? nth_number(selected, ordinal) : ordinal;
-    if (logical < 0) return -1;
-    return nth_number(visible, logical);
+    int has_visible = nth_number(visible, 0) >= 0;
+    int has_selected = nth_number(selected, 0) >= 0;
+    if (has_visible) {
+        int logical = has_selected ? nth_number(selected, ordinal) : ordinal;
+        if (logical < 0) return -1;
+        return nth_number(visible, logical);
+    }
+    if (has_selected) return nth_number(selected, ordinal);
+    return ordinal;
+}
+
+/* The uuid of the card a runtime ordinal names: ascend-{physical} when the mapping
+ * names a card, else ascend-unknown-{ordinal}. wp_open reports it and the engine's
+ * Python DeviceIdentity.uuid spells it the same, byte for byte. */
+void wp_card_uuid(int ordinal, char *uuid) {
+    int card = physical_card(ordinal);
+    if (card >= 0) snprintf(uuid, 33, "ascend-%d", card);
+    else snprintf(uuid, 33, "ascend-unknown-%d", ordinal);
 }
 
 const char *wp_error(void) { return g_err; }
@@ -161,9 +184,7 @@ int wp_open(int *ordinal, char *uuid, char *bus) {
     *ordinal = (int)dev;
     /* The card's physical identity, never the per-process ordinal: two runs on
      * different cards both call their first card 0. */
-    int card = physical_card((int)dev);
-    if (card >= 0) snprintf(uuid, 33, "ascend-%d", card);
-    else snprintf(uuid, 33, "ascend-unknown-%d", (int)dev);
+    wp_card_uuid((int)dev, uuid);
     bus[0] = 0;
     g_owner = getpid();
     g_opened = 1;

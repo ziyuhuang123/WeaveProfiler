@@ -123,6 +123,28 @@ def test_folding_never_merges_two_kernels_that_are_not_one_computation():
     ]
 
 
+def test_folding_an_unmeasured_engine_never_claims_a_measured_limit():
+    """Astra R4 P1-1: [32, None] is not 32. Only when every engine really reported a
+    number is the strictest of them a measured limit; one silent engine leaves the
+    folded resource unmeasured rather than dressed up as the other engine's number."""
+    from weaveprof.checks._binary import _max_known
+
+    assert _max_known([32, None]) is None
+    assert _max_known([None, 32]) is None
+    assert _max_known([None, None]) is None
+    assert _max_known([]) is None
+    assert _max_known([32, 48]) == 48
+    assert _max_known([0, 0]) == 0  # a measured zero is still a measurement
+    p = platforms.load("h20").model_copy(update={"kernel_engine_suffixes": ("_aic", "_aiv")})
+    parts = [
+        _engine("k_aic"),
+        Instance(Path("k.o"), "k_aiv", "arch0", None, 0, {"MAIN": 6}, frozenset()),
+    ]
+    (k,) = [i for i in _fold_engines(parts, p) if i.name == "k"]
+    assert k.registers is None and k.shared == 0
+    assert k.instructions == {"MAIN": 10}
+
+
 def test_per_dispatch_metrics_are_placed_without_inventing_a_time_series():
     samples = np.zeros(2, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
     samples["time"] = [1_000_000, 1_500_000]

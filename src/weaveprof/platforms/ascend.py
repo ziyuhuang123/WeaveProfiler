@@ -145,27 +145,28 @@ class DeviceIdentity:
 def _device_identities(env: Mapping[str, str]) -> list[DeviceIdentity]:
     """The cards a run can see, in runtime-ordinal order, with their physical ids.
 
-    `ASCEND_VISIBLE_DEVICES` is the container's card list; `ASCEND_RT_VISIBLE_DEVICES`
-    selects from it by position, so the runtime ordinal is the position in the selection
-    and the card is `visible[selected[position]]`. Reading the two the other way round
-    swaps the cards whenever the selection is not sorted (`1,0` over `4,7`). An ordinal
-    naming no card of the list gets `-1`, never card 0: attributing another card's work
-    to this run is worse than saying the card is unknown.
+    The same four-quadrant rule `wp_runonce_acl.c::physical_card()` applies, so the
+    uuid the target records and the uuid a sensor is keyed on always name one card:
+    with a container card list (`ASCEND_VISIBLE_DEVICES`), the selection
+    (`ASCEND_RT_VISIBLE_DEVICES`) indexes it by position - `visible[selected[ordinal]]`,
+    or `visible[ordinal]` when nothing selects; without a card list the selection names
+    the physical cards themselves, and with neither variable the runtime ordinal is the
+    physical card. Reading the two lists the other way round swaps the cards whenever
+    the selection is not sorted (`1,0` over `4,7`). An index past either list gets `-1`,
+    never card 0: attributing another card's work to this run is worse than saying the
+    card is unknown.
     """
     visible = _ints(env.get("ASCEND_VISIBLE_DEVICES", ""))
-    selected = _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", "")) or (
-        list(range(len(visible))) if visible else [0]
-    )
-    return [
-        DeviceIdentity(
-            runtime_ordinal=ordinal,
-            physical_device_id=(
-                visible[logical] if visible and logical < len(visible) else _UNKNOWN_DEVICE
-            ),
-            collector_device_id=logical,
-        )
-        for ordinal, logical in enumerate(selected)
-    ]
+    selected = _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+    found = []
+    for ordinal in range(len(selected) or len(visible) or 1):
+        logical = selected[ordinal] if selected else ordinal
+        if visible:
+            phys = visible[logical] if 0 <= logical < len(visible) else _UNKNOWN_DEVICE
+        else:
+            phys = logical if logical >= 0 else _UNKNOWN_DEVICE
+        found.append(DeviceIdentity(ordinal, phys, logical))
+    return found
 
 
 def _runtime_devices(env: Mapping[str, str]) -> list[tuple[int, int, str]]:
@@ -452,8 +453,11 @@ class Ascend:
     def read(
         self, raw_dir: Path, platform: Platform, visible_devices: str | None,
         devices: Sequence[tuple[int, str]] = (), frequency_hz: int | None = None,
-        output_dir: Path | None = None,
+        output_dir: Path | None = None, targets: Sequence[tuple[str, int]] = (),
     ) -> CaptureData:
+        # `targets` is accepted for call-signature compatibility with sibling branches
+        # that name (kernel, device) pairs; this reader already bounds the traced range
+        # by the run-once mark and attributes each dispatch by its own device ordinal.
         source = output_dir if output_dir is not None else raw_dir
         prof = sorted(source.glob("PROF_*"))
         if not prof:
@@ -1013,7 +1017,9 @@ def _parse_disassembly(text: str) -> dict[str, tuple[dict[str, int], tuple[Op, .
 
     The disassembler prints `<not available>` for every word of a target it has no
     decoder for; that is a missing decoder, not an empty function, so the function is
-    left out rather than reported as zero instructions.
+    left out rather than reported as zero instructions. The marker may follow the raw
+    machine-code bytes in the second column, so both columns are checked: a `<not`
+    mnemonic is never a measurement.
     """
     found: dict[str, tuple[dict[str, int], tuple[Op, ...]]] = {}
     name: str | None = None
@@ -1050,7 +1056,13 @@ def _parse_disassembly(text: str) -> dict[str, tuple[dict[str, int], tuple[Op, .
         if name is None or not (insn := _INSN_LINE.match(line)):
             continue
         fields = insn.group(2).split("\t")
-        if insn.group(2).startswith("<") or len(fields) < 2 or not fields[1].strip():
+        if (
+            insn.group(2).lstrip().startswith("<")
+            or len(fields) < 2
+            or not fields[1].strip()
+            or fields[1].strip().startswith("<")
+            or "<not available>" in insn.group(2)
+        ):
             undecodable = True
             continue
         mnemonic = fields[1].split()[0].split(".")[0]

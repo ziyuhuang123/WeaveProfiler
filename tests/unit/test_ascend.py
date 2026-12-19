@@ -89,7 +89,14 @@ def test_runtime_ordinals_map_through_the_containers_device_list():
     assert _runtime_devices({"ASCEND_VISIBLE_DEVICES": "6,7"}) == [
         (0, 6, "ascend-6"), (1, 7, "ascend-7"),
     ]
-    assert _runtime_devices({}) == [(0, -1, "ascend-unknown-0")]
+    # Without a card list the selection names the physical cards themselves, and with
+    # neither variable the runtime ordinal is the physical card - the same four-quadrant
+    # rule wp_runonce_acl.c::physical_card() applies, so both ends spell one card alike.
+    assert _runtime_devices({"ASCEND_RT_VISIBLE_DEVICES": "1"}) == [(0, 1, "ascend-1")]
+    assert _runtime_devices({}) == [(0, 0, "ascend-0")]
+    assert _runtime_devices({"ASCEND_VISIBLE_DEVICES": "", "ASCEND_RT_VISIBLE_DEVICES": ""}) == [
+        (0, 0, "ascend-0"),
+    ]
 
 
 def test_an_ordinal_outside_the_device_list_is_unknown_not_card_zero():
@@ -1127,6 +1134,45 @@ def test_a_target_the_disassembler_cannot_decode_reports_no_instructions():
     assert ascend._parse_disassembly(text) == {}
 
 
+def test_a_not_available_marker_beside_the_machine_code_column_is_not_a_mnemonic():
+    """Astra R4 P0-1: with the raw bytes printed first, the marker sits in the second
+    tab column; parsing it as a mnemonic fabricated a measured `{"<not": 1}`."""
+    text = "0000 <k>:\n  0: 00 00 00 00\t<not available>\n"
+    assert ascend._parse_disassembly(text) == {}
+    # One decoded word does not rescue a function the decoder gave up on mid-body.
+    mixed = (
+        "0000 <k>:\n"
+        "  0: 07200001\tmov\tr0, #1\n"
+        "  4: 00 00 00 00\t<not available>\n"
+    )
+    assert ascend._parse_disassembly(mixed) == {}
+    # Leading whitespace before the marker, and an empty mnemonic column, are the same
+    # missing decoder, never instructions.
+    assert ascend._parse_disassembly("0000 <k>:\n  0: \t<not available>\n") == {}
+    assert ascend._parse_disassembly("0000 <k>:\n  0: 00 00 00 00\t\n") == {}
+
+
+def test_an_undecodable_function_is_never_reported_as_disassembled():
+    """The structure gate's instruction_evidence follows what the parser really decoded:
+    a function left out for a missing decoder is `unavailable`, never `disassembled`."""
+    from tests.unit.test_decode import PLAN
+    from weaveprof import checks
+    from weaveprof.model import Instance
+
+    text = "0000 <k>:\n  0: 00 00 00 00\t<not available>\n"
+    counts, code = ascend._parse_disassembly(text).get("k", ({}, ()))
+    assert counts == {} and "<not" not in counts
+    instance = Instance(Path("k.o"), "k", "dav-c220", None, None, counts, frozenset(), code)
+    launch = dc_replace(_timeline(1000), block=(1, 1, 1), dynamic_shared=0)
+    found = checks.structure(checks.Evidence(
+        probe=None, plan=PLAN, tolerance=None, warmup=0,
+        original=({}, {}), instrumented=({}, {}), records={"0": launch},
+        platform=P, kernel=(instance, instance),
+    ))
+    assert found.summary["instruction_evidence"] == "unavailable"
+    assert found.summary["coverage"] == "none"
+
+
 def test_an_image_without_function_bounds_yields_no_instance_to_gate_on(tmp_path, monkeypatch):
     """No symbol table: there is no way to say which function holds a probe, so the
     reader returns nothing and the structure gate rejects the run instead of guessing
@@ -1184,4 +1230,136 @@ def test_the_acl_core_keeps_the_device_the_target_already_chose(tmp_path):
     out, _err = run({"WP_FAKE_DEVICE": "5", "ASCEND_VISIBLE_DEVICES": "4,7",
                      "ASCEND_RT_VISIBLE_DEVICES": "0"})
     assert "open=0 ordinal=5 uuid=ascend-unknown-5" in out
+
+
+# --- Astra R4 P0-2: one four-quadrant card rule, Python and compiled C alike ----
+
+
+# (ASCEND_VISIBLE_DEVICES, ASCEND_RT_VISIBLE_DEVICES, runtime ordinal, expected uuid):
+# both unset/empty, RT only, VISIBLE only, an unsorted selection, and both kinds of
+# out-of-range index (past the card list, and past the selection's logical index).
+_CARD_MATRIX = [
+    (None, None, 0, "ascend-0"),
+    ("", "", 0, "ascend-0"),
+    (None, "1", 0, "ascend-1"),
+    ("6,7", None, 0, "ascend-6"),
+    ("6,7", None, 1, "ascend-7"),
+    ("4,7", "1,0", 0, "ascend-7"),
+    ("4,7", "1,0", 1, "ascend-4"),
+    ("6", "0,1", 1, "ascend-unknown-1"),
+    ("4,7", "5", 0, "ascend-unknown-0"),
+]
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+def test_python_and_the_compiled_c_core_name_one_card_the_same(tmp_path):
+    """The engine's Python identity and wp_runonce_acl.c's physical_card() must agree
+    byte for byte on every quadrant: a run's recorded uuid and its power samples key
+    on one card, never on two different spellings of the same ordinal."""
+    data = Path(__file__).parent.parent / "data" / "runonce"
+    program = tmp_path / "card_uuid"
+    subprocess.run(
+        ["cc", "-std=gnu99", "-o", str(program), str(data / "card_uuid.c"),
+         str(Path(runonce.__file__).with_name("wp_runonce_acl.c")), "-ldl"],
+        check=True,
+    )
+    base = {
+        k: v for k, v in os.environ.items()
+        if k not in ("ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
+    }
+    for visible, selected, ordinal, expected in _CARD_MATRIX:
+        env = dict(base)
+        for name, value in (("ASCEND_VISIBLE_DEVICES", visible),
+                            ("ASCEND_RT_VISIBLE_DEVICES", selected)):
+            if value is not None:
+                env[name] = value
+        identities = ascend._device_identities(env)
+        assert ordinal < len(identities), (visible, selected, ordinal)
+        py_uuid = identities[ordinal].uuid
+        assert py_uuid == expected, (visible, selected, ordinal)
+        done = subprocess.run(
+            [str(program), str(ordinal)], env=env, capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        c_uuid = done.stdout.strip()
+        assert c_uuid.encode() == py_uuid.encode(), (visible, selected, ordinal)
+
+
+# --- Astra R4 P1-1: an unmeasured engine is never folded into a measured limit --
+
+
+def test_a_mix_kernel_with_one_unmeasured_engine_is_not_reported_as_measured():
+    """[32, None] folded into 32 would let occupancy call the registers measured while
+    one engine of the MIX kernel reported nothing: the fold must stay None."""
+    from weaveprof import checks
+    from weaveprof.checks._binary import _fold_engines
+    from weaveprof.model import Instance
+
+    parts = [
+        Instance(Path("k.o"), "k_mix_aic", "dav-c220", 32, 0, {"vadd": 4}, frozenset()),
+        Instance(Path("k.o"), "k_mix_aiv", "dav-c220", None, 0, {"vadd": 6}, frozenset()),
+    ]
+    (folded,) = _fold_engines(parts, P)
+    assert folded.registers is None and folded.shared == 0
+    launch = dc_replace(_timeline(1000), block=(1, 1, 1), dynamic_shared=0)
+    found = checks.occupancy(checks.Evidence(
+        probe=None, plan=None, tolerance=None, warmup=0,
+        original=({}, {}), instrumented=({}, {}), records={"0": launch},
+        platform=P, kernel=(folded, folded),
+    ))
+    assert found.summary["registers"] == {"orig": None, "inst": None}
+    assert found.summary["resource_evidence"]["registers"] == "not_reported_by_toolchain"
+    assert "not by a measured resource" in found.summary["resource_note"]
+
+
+# --- Astra R4 P1-2: per-dispatch rows must name the profiled launch itself ------
+
+
+def test_per_dispatch_rows_naming_another_launch_are_rejected():
+    """Window [100, 200], target dispatch 7, a row at 150 naming dispatch 8: unique
+    but wrong is still another launch, and its metrics are never placed."""
+    samples = np.zeros(1, dtype=[
+        ("time", "<i8"), ("device", "<i8"), ("dispatch_id", "<i8"), ("sm_active_pct", "<f8"),
+    ])
+    samples["time"], samples["device"] = [150], [0]
+    samples["dispatch_id"], samples["sm_active_pct"] = [8], [40.0]
+    aligned, block = decode.align_hardware(
+        None, (100, 200), samples, "collector", resolution="per_dispatch",
+        expected_dispatch_id=7,
+    )
+    assert aligned is None and block["alignment_confidence"] == "rejected"
+    assert "dispatch_id 8" in block["why"] and "7" in block["why"]
+    # The same rows for the launch they really name are kept.
+    ok, block_ok = decode.align_hardware(
+        None, (100, 200), samples, "collector", resolution="per_dispatch",
+        expected_dispatch_id=8, expected_device=0,
+    )
+    assert ok is not None and block_ok["alignment_confidence"] == "ok"
+    # A wrong device is refused the same way.
+    none_dev, block_dev = decode.align_hardware(
+        None, (100, 200), samples, "collector", resolution="per_dispatch",
+        expected_device=1,
+    )
+    assert none_dev is None and block_dev["alignment_confidence"] == "rejected"
+    assert "device 0" in block_dev["why"]
+
+
+def test_per_dispatch_metadata_columns_are_not_metric_curves():
+    """Every real metric NaN while pid / end_time / correlation_id are finite integers:
+    the metadata names the row, it is not a measurement, so the capture is not_collected."""
+    samples = np.zeros(1, dtype=[
+        ("time", "<i8"), ("pid", "<i8"), ("end_time", "<i8"), ("dispatch_id", "<i8"),
+        ("correlation_id", "<i8"), ("device", "<i8"), ("sm_active_pct", "<f8"),
+    ])
+    samples["time"] = [150]
+    samples["pid"], samples["end_time"], samples["correlation_id"] = [4242], [200], [7]
+    samples["dispatch_id"], samples["device"] = [7], [0]
+    samples["sm_active_pct"] = [np.nan]
+    aligned, block = decode.align_hardware(
+        None, (100, 200), samples, "collector", resolution="per_dispatch",
+        expected_dispatch_id=7, expected_device=0,
+    )
+    assert aligned is None and not block["available"]
+    assert block["not_collected"] and "all NaN" in block["why"]
+    assert block["dispatch_id"] == 7 and block["device"] == 0
 

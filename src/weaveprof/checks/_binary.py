@@ -434,13 +434,16 @@ def _fold_engines(instances: Sequence[Instance], platform: Platform) -> list[Ins
 
 
 def _max_known(values) -> int | None:
-    """The strictest limit the engines really reported; None when none reported one.
+    """The strictest limit every engine really reported; None when any did not.
 
-    An unmeasured resource is not a zero: folding it into a max would let an engine
-    that reported nothing pass as an engine that uses nothing.
+    An unmeasured resource is not a zero: folding `[32, None]` into 32 would report a
+    measured limit for an engine that reported nothing, so the fold stays None unless
+    every engine reported a number. An empty group has no limit to report either.
     """
-    known = [v for v in values if v is not None]
-    return max(known) if known else None
+    known = list(values)
+    if not known or any(v is None for v in known):
+        return None
+    return max(known)
 
 
 def _tag(site) -> int:

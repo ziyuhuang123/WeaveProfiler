@@ -50,10 +50,21 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
 _PER_DISPATCH_IDENTITY = ("device", "dispatch_id")
 
 
+# Columns that name a row, never a metric: a finite pid or end_time is not a
+# measurement of the kernel, and must not make an all-NaN capture look sampled.
+_HARDWARE_METADATA = frozenset({"time", "pid", "end_time", "dispatch_id", "correlation_id"})
+
+
+_PER_DISPATCH_METADATA = _HARDWARE_METADATA | {"device"}
+
+
 def _align_per_dispatch(
     window_ns: tuple[int, int] | None,
     samples: np.ndarray | None,
     block: dict[str, Any],
+    *,
+    expected_dispatch_id: int | None = None,
+    expected_device: int | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """Place the per-dispatch rows that really belong to the profiled launch.
 
@@ -61,7 +72,9 @@ def _align_per_dispatch(
     not a high-frequency time series. Only rows inside the target window are this
     launch's: a row outside it measures another launch and is refused, never moved onto
     this kernel's axis. Rows that disagree about which device or dispatch they name are
-    ambiguous and refused as a whole. What is kept stays discrete; nothing is
+    ambiguous and refused as a whole, and when the caller knows the profiled launch's
+    dispatch id or device, rows naming a different one are refused too - a unique but
+    wrong identity is still another launch. What is kept stays discrete; nothing is
     interpolated into a fake curve.
     """
     block["resolution"] = "per_dispatch"
@@ -86,8 +99,17 @@ def _align_per_dispatch(
         return None, block
     kept = samples[inside]
     names = samples.dtype.names or ()
+    expected = {"device": expected_device, "dispatch_id": expected_dispatch_id}
     for column in _PER_DISPATCH_IDENTITY:
+        want = expected[column]
         if column not in names:
+            if want is not None:
+                block["why"] = (
+                    f"the rows in the window carry no {column} column to verify "
+                    f"the profiled launch's {want}: the launch is not identified"
+                )
+                block["alignment_confidence"] = "rejected"
+                return None, block
             continue
         values = sorted({int(v) for v in kept[column].tolist()})
         if len(values) != 1:
@@ -98,9 +120,16 @@ def _align_per_dispatch(
             block["alignment_confidence"] = "rejected"
             return None, block
         block[column] = values[0]
+        if want is not None and values[0] != want:
+            block["why"] = (
+                f"the rows in the window name {column} {values[0]}, not the profiled "
+                f"launch's {want}: another launch's metrics are never placed on this kernel"
+            )
+            block["alignment_confidence"] = "rejected"
+            return None, block
     aligned = kept.copy()
     aligned["time"] = times[inside] - start
-    curve_names = [n for n in names if n != "time" and n not in _PER_DISPATCH_IDENTITY]
+    curve_names = [n for n in names if n not in _PER_DISPATCH_METADATA]
     if not curve_names or not any(np.isfinite(aligned[n]).any() for n in curve_names):
         block["why"] = "not collected: per-dispatch metric values are all NaN"
         block["not_collected"] = True
@@ -122,6 +151,8 @@ def align_hardware(
     *,
     reference_columns: Collection[str] = (),
     resolution: str = "time_series",
+    expected_dispatch_id: int | None = None,
+    expected_device: int | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -137,11 +168,16 @@ def align_hardware(
     alignment skew), then duration agreement is checked against `ALIGN_LIMIT_PCT` (1%,
     `confidence="ok"`) or the short-kernel joint tolerance (`<= ALIGN_RELAXED_LIMIT_PCT`
     and `<= max(ALIGN_PERIOD_FACTOR * sample_period, ALIGN_ABS_FLOOR_NS)`,
-    `confidence="low"`). Nothing is stretched, only moved.
+    `confidence="low"`). Nothing is stretched, only moved. When the caller knows the
+    profiled launch's dispatch id or device, rows naming a different one are rejected
+    (`confidence="rejected"`) rather than placed on this kernel's axis.
     """
     block: dict[str, Any] = {"available": False, "source": source}
     if resolution == "per_dispatch":
-        return _align_per_dispatch(window_ns, samples, block)
+        return _align_per_dispatch(
+            window_ns, samples, block,
+            expected_dispatch_id=expected_dispatch_id, expected_device=expected_device,
+        )
     if samples is None:
         block["why"] = "no hardware samples for this GPU"
         return None, block
@@ -183,6 +219,26 @@ def align_hardware(
         block["samples_in_window"] = 0
         block["not_collected"] = True  # treated the same as a GPU with no metrics at all (code 2)
         return None, block
+    for column, expected in (
+        ("dispatch_id", expected_dispatch_id), ("device", expected_device),
+    ):
+        if expected is None:
+            continue
+        if column not in (samples.dtype.names or ()):
+            block["alignment_confidence"] = "rejected"
+            block["why"] = (
+                f"the samples in the window carry no {column} column to verify "
+                f"the profiled launch's {expected}: the launch is not identified"
+            )
+            return None, block
+        values = sorted({int(v) for v in samples[column][inside].tolist()})
+        if len(values) != 1 or values[0] != expected:
+            block["alignment_confidence"] = "rejected"
+            block["why"] = (
+                f"the samples in the window name {column} {values}, not the profiled "
+                f"launch's {expected}: another launch's metrics are never placed on this kernel"
+            )
+            return None, block
     curve_names = [name for name in (samples.dtype.names or ()) if name != "time"]
     ref_set = set(reference_columns)
     sampled_names = [name for name in curve_names if name not in ref_set]

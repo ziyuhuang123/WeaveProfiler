@@ -674,6 +674,28 @@ def test_samples_on_both_sides_of_the_window_are_said_to_be_a_gap():
     assert "both before and after" in block["why"] and "gap" in block["why"]
 
 
+def test_time_series_samples_naming_another_launch_are_rejected():
+    """When the caller knows the profiled launch's device or dispatch id, in-window
+    rows naming a different one are another launch's metrics, never placed."""
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(t.warps["end"].max())
+    dtype = np.dtype([
+        ("time", "<i8"), ("device", "<i8"), ("dispatch_id", "<i8"), ("sm_active_pct", "<f8"),
+    ])
+    samples = np.zeros(3, dtype)
+    samples["time"] = [last // 4, last // 2, 3 * last // 4]
+    samples["device"], samples["dispatch_id"], samples["sm_active_pct"] = [0], [7], [40.0]
+    aligned, block = decode.align_hardware(t, (0, last), samples, "s", expected_dispatch_id=8)
+    assert aligned is None and block["alignment_confidence"] == "rejected"
+    assert "dispatch_id [7]" in block["why"]
+    none_dev, block_dev = decode.align_hardware(t, (0, last), samples, "s", expected_device=1)
+    assert none_dev is None and block_dev["alignment_confidence"] == "rejected"
+    ok, block_ok = decode.align_hardware(
+        t, (0, last), samples, "s", expected_dispatch_id=7, expected_device=0,
+    )
+    assert ok is not None and block_ok["alignment_confidence"] == "ok"
+
+
 def test_a_regions_curves_are_weighted_by_how_many_of_its_warps_are_in_it():
     """Two warps run the region: one over [0, 10), one over [5, 15). A sample at t has
     weight 1/2 when one of them is inside, 1 when both are, 0 when none. With the
