@@ -6,6 +6,7 @@ with the two-argument contract so no test runs vendor programs or `sudo`.
 
 import json
 import os
+import sys
 
 import pytest
 
@@ -429,7 +430,9 @@ def test_engine_reports_python_weaveprof_and_core_dependencies(machine, home):
     assert set(engine) == {"weaveprof", "python", "executable", "dependencies", "warnings"}
     assert engine["weaveprof"]
     assert engine["python"] == declared.python_version()
-    assert engine["executable"].endswith("python")
+    # The executable is the objective fact `sys.executable`, whatever the interpreter
+    # is named (a venv's may be `python3`): the doctor reports it, not a spelling of it.
+    assert engine["executable"] == sys.executable
     assert set(engine["dependencies"]) == set(declared.CORE_PACKAGES)
     assert all(engine["dependencies"][pkg] for pkg in declared.CORE_PACKAGES)
     assert engine["warnings"] == []
