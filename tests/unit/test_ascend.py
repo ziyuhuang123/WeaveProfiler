@@ -1363,3 +1363,148 @@ def test_per_dispatch_metadata_columns_are_not_metric_curves():
     assert block["not_collected"] and "all NaN" in block["why"]
     assert block["dispatch_id"] == 7 and block["device"] == 0
 
+
+# --- Astra R5 P1-1 / P1-2: production dispatch identity & unified reference/metadata ---
+
+
+def test_per_dispatch_identity_columns_without_expected_identity_are_rejected():
+    """Astra R5 P1-1 direct counterexample: a row carries dispatch_id=8, and the caller
+    passes no independent expected_dispatch_id -> refused rather than trusted blindly."""
+    samples = np.zeros(1, dtype=[
+        ("time", "<i8"), ("device", "<i8"), ("dispatch_id", "<i8"), ("sm_active_pct", "<f8"),
+    ])
+    samples["time"], samples["device"] = [150], [0]
+    samples["dispatch_id"], samples["sm_active_pct"] = [8], [40.0]
+    aligned, block = decode.align_hardware(
+        None, (100, 200), samples, "collector", resolution="per_dispatch",
+    )
+    assert aligned is None and block["alignment_confidence"] == "rejected"
+    assert "no independent target launch" in block["why"]
+
+
+def test_pipeline_hardware_wires_expected_dispatch_and_device_in_production():
+    """Astra R5 P1-1 production call chain: _Call._hardware passes expected_device
+    and independent launch dispatch_id into decode.align_hardware."""
+    from types import SimpleNamespace
+
+    from weaveprof.formats.vocab import HardwareMode
+    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.pipeline import _Call
+
+    pipe = _Call.__new__(_Call)
+    pipe.hardware = HardwareMode.DIRECT
+    timeline = _timeline(100)
+    processes = {
+        "0": SimpleNamespace(result={"pid": 1234, "device": {"uuid": "ascend-0", "ordinal": 0}})
+    }
+    probe = SimpleNamespace(launch=0)
+
+    def _run_with(row_device: int, row_did: int, launch_map: dict[tuple[int, int, int], int]):
+        samples = np.zeros(1, dtype=[
+            ("time", "<i8"), ("device", "<i8"), ("dispatch_id", "<i8"), ("sm_active_pct", "<f8"),
+        ])
+        samples["time"], samples["device"] = [150], [row_device]
+        samples["dispatch_id"], samples["sm_active_pct"] = [row_did], [55.0]
+        hw = HardwareData(
+            source="collector",
+            frequency_hz=0,
+            samples={0: samples},
+            uuids={0: "ascend-0"},
+            missing=(),
+            resolution="per_dispatch",
+            launch_dispatch_ids=launch_map,
+        )
+        data = CaptureData(
+            source="collector", visible_devices="0", kernels=np.zeros(0),
+            names=(), mangled=(), hardware=hw, session_start_mono_ns=0, session_start_unix_ns=0,
+        )
+        return pipe._hardware(
+            (processes, data), "k", {"0": timeline}, probe, None,
+            windows={"0": (100, 200)},
+        )["0"]
+
+    # Wrong dispatch_id (8 vs target launch 7) is rejected by production _hardware().
+    bad_did, blk_did = _run_with(0, 8, {(0, 100, 200): 7})
+    assert bad_did is None and blk_did["alignment_confidence"] == "rejected"
+    assert "dispatch_id 8" in blk_did["why"]
+    # Missing independent launch dispatch_id is also rejected (never trusted blindly).
+    no_did, blk_no = _run_with(0, 8, {})
+    assert no_did is None and blk_no["alignment_confidence"] == "rejected"
+    assert "no independent target launch dispatch_id" in blk_no["why"]
+    # Wrong device (1 vs GPU 0) is rejected.
+    bad_dev, blk_dev = _run_with(1, 7, {(0, 100, 200): 7})
+    assert bad_dev is None and blk_dev["alignment_confidence"] == "rejected"
+    assert "device 1" in blk_dev["why"]
+    # Matching device and dispatch_id pass cleanly.
+    ok, blk_ok = _run_with(0, 7, {(0, 100, 200): 7})
+    assert ok is not None and blk_ok["available"] and blk_ok["alignment_confidence"] == "ok"
+
+
+def test_reference_and_metadata_columns_never_satisfy_per_dispatch_or_time_series():
+    """Astra R5 P1-2 exact counterexamples: finite reference or identity-metadata columns
+    must never mask all-NaN real metrics in either per_dispatch or time_series mode."""
+    pd_samples = np.zeros(1, dtype=[
+        ("time", "<i8"), ("device", "<i8"), ("dispatch_id", "<i8"),
+        ("sm_active_pct", "<f8"), ("ref", "<f8"),
+    ])
+    pd_samples["time"], pd_samples["device"], pd_samples["dispatch_id"] = [150], [0], [7]
+    pd_samples["sm_active_pct"], pd_samples["ref"] = [np.nan], [100.0]
+    aligned_pd, blk_pd = decode.align_hardware(
+        None, (100, 200), pd_samples, "collector",
+        reference_columns=("ref",), resolution="per_dispatch",
+        expected_dispatch_id=7, expected_device=0,
+    )
+    assert aligned_pd is None and not blk_pd["available"] and blk_pd["not_collected"]
+    assert blk_pd["_reference_curves"] == ("ref",)
+
+    ts_samples = np.zeros(2, dtype=[
+        ("time", "<i8"), ("pid", "<i8"), ("end_time", "<i8"), ("dispatch_id", "<i8"),
+        ("correlation_id", "<i8"), ("device", "<i8"), ("sm_active_pct", "<f8"), ("ref", "<f8"),
+    ])
+    ts_samples["time"] = [120, 180]
+    ts_samples["pid"], ts_samples["end_time"] = [4242, 4242], [200, 200]
+    ts_samples["dispatch_id"], ts_samples["correlation_id"], ts_samples["device"] = (
+        [7, 7], [7, 7], [0, 0]
+    )
+    ts_samples["sm_active_pct"], ts_samples["ref"] = [np.nan, np.nan], [100.0, 100.0]
+    tl = _timeline(100)
+    aligned_ts, blk_ts = decode.align_hardware(
+        tl, (100, 200), ts_samples, "collector",
+        reference_columns=("ref",), resolution="time_series",
+        expected_dispatch_id=7, expected_device=0,
+    )
+    assert aligned_ts is None and not blk_ts["available"] and blk_ts["not_collected"]
+    assert blk_ts["_reference_curves"] == ("ref",)
+
+    # With a real finite measurement, metadata columns still stay out of `curves`.
+    ts_samples["sm_active_pct"] = [45.0, 55.0]
+    ok_ts, blk_ok = decode.align_hardware(
+        tl, (100, 200), ts_samples, "collector",
+        reference_columns=("ref",), resolution="time_series",
+        expected_dispatch_id=7, expected_device=0,
+    )
+    assert ok_ts is not None and blk_ok["available"]
+    assert set(blk_ok["curves"]) == {"sm_active_pct", "ref"}
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+def test_unset_env_multi_card_ordinal_matches_c_physical_card(tmp_path):
+    """With neither Ascend env var set, ordinal 5 resolves to ascend-5 in both C and Python."""
+    data = Path(__file__).parent.parent / "data" / "runonce"
+    program = tmp_path / "card_uuid_ord5"
+    subprocess.run(
+        ["cc", "-std=gnu99", "-o", str(program), str(data / "card_uuid.c"),
+         str(Path(runonce.__file__).with_name("wp_runonce_acl.c")), "-ldl"],
+        check=True,
+    )
+    base = {
+        k: v for k, v in os.environ.items()
+        if k not in ("ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
+    }
+    py_id = ascend._device_identity(base, 5)
+    assert py_id.uuid == "ascend-5"
+    enumerated = ascend._device_identities(base, host_cards=range(8))
+    assert enumerated[5].uuid == "ascend-5"
+    done = subprocess.run([str(program), "5"], env=base, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == py_id.uuid

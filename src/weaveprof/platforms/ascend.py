@@ -142,7 +142,24 @@ class DeviceIdentity:
         return f"ascend-{self.physical_device_id}"
 
 
-def _device_identities(env: Mapping[str, str]) -> list[DeviceIdentity]:
+def _device_identity(env: Mapping[str, str], ordinal: int) -> DeviceIdentity:
+    """One runtime ordinal's physical card identity under the four-quadrant rule."""
+    visible = _ints(env.get("ASCEND_VISIBLE_DEVICES", ""))
+    selected = _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+    if selected:
+        logical = selected[ordinal] if 0 <= ordinal < len(selected) else _UNKNOWN_DEVICE
+    else:
+        logical = ordinal
+    if visible:
+        phys = visible[logical] if 0 <= logical < len(visible) else _UNKNOWN_DEVICE
+    else:
+        phys = logical if logical >= 0 else _UNKNOWN_DEVICE
+    return DeviceIdentity(ordinal, phys, logical)
+
+
+def _device_identities(
+    env: Mapping[str, str], *, host_cards: Sequence[int] = ()
+) -> list[DeviceIdentity]:
     """The cards a run can see, in runtime-ordinal order, with their physical ids.
 
     The same four-quadrant rule `wp_runonce_acl.c::physical_card()` applies, so the
@@ -154,19 +171,20 @@ def _device_identities(env: Mapping[str, str]) -> list[DeviceIdentity]:
     physical card. Reading the two lists the other way round swaps the cards whenever
     the selection is not sorted (`1,0` over `4,7`). An index past either list gets `-1`,
     never card 0: attributing another card's work to this run is worse than saying the
-    card is unknown.
+    card is unknown. When neither variable is set and the caller passes the host's
+    physical card ids (`host_cards`), every card on the host is enumerated so an
+    arbitrary pre-selected runtime ordinal `n` resolves to `ascend-n` just as the C
+    runtime does.
     """
     visible = _ints(env.get("ASCEND_VISIBLE_DEVICES", ""))
     selected = _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", ""))
-    found = []
-    for ordinal in range(len(selected) or len(visible) or 1):
-        logical = selected[ordinal] if selected else ordinal
-        if visible:
-            phys = visible[logical] if 0 <= logical < len(visible) else _UNKNOWN_DEVICE
-        else:
-            phys = logical if logical >= 0 else _UNKNOWN_DEVICE
-        found.append(DeviceIdentity(ordinal, phys, logical))
-    return found
+    if selected or visible:
+        ordinals: Sequence[int] = range(len(selected) or len(visible))
+    elif host_cards:
+        ordinals = sorted({int(c) for c in host_cards if int(c) >= 0}) or [0]
+    else:
+        ordinals = (0,)
+    return [_device_identity(env, ordinal) for ordinal in ordinals]
 
 
 def _runtime_devices(env: Mapping[str, str]) -> list[tuple[int, int, str]]:
@@ -399,7 +417,16 @@ class Ascend:
         return True, f"msprof at {found}"
 
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
-        return [(ordinal, uuid) for ordinal, _phys, uuid in _runtime_devices(env)]
+        host_cards = (
+            [d["id"] for d in _smi_devices()]
+            if not _ints(env.get("ASCEND_VISIBLE_DEVICES", ""))
+            and not _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+            else ()
+        )
+        return [
+            (d.runtime_ordinal, d.uuid)
+            for d in _device_identities(env, host_cards=host_cards)
+        ]
 
     def power_scope(
         self, env: Mapping[str, str] | None = None, *, wide: bool = False
@@ -488,7 +515,7 @@ class Ascend:
             if len(rows):
                 samples[ordinal] = rows
                 uuids[ordinal] = identity.get(
-                    ordinal, DeviceIdentity(ordinal, _UNKNOWN_DEVICE, ordinal).uuid
+                    ordinal, _device_identity(os.environ, ordinal).uuid
                 )
                 labels.append(label)
                 rates.append(rate)
@@ -558,13 +585,17 @@ class Ascend:
         identities = _device_identities(scope)
         if scope.get(HW_DEVICES_ENV, "first") == "all":
             visible = _ints(scope.get("ASCEND_VISIBLE_DEVICES", ""))
+            selected = _ints(scope.get("ASCEND_RT_VISIBLE_DEVICES", ""))
             cards = visible or [d["id"] for d in _smi_devices()]
             # Every card of the scope, each keyed by its own physical identity and the
             # runtime ordinal the selection list really assigns it - never its position
             # in the card list, which swaps the cards under an unsorted selection.
             known = {d.physical_device_id: d for d in identities if d.physical_device_id >= 0}
+            unscoped = not visible and not selected
             identities = [
-                known.get(card) or DeviceIdentity(-1, card, -1) for card in cards
+                known.get(card)
+                or (DeviceIdentity(card, card, card) if unscoped else DeviceIdentity(-1, card, -1))
+                for card in cards
             ]
         elif len(identities) > 1 and scope.get(HW_DEVICES_ENV, "first") == "first":
             identities = identities[:1]

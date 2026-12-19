@@ -848,6 +848,36 @@ def _resolve_recorded_windows(
     return resolved
 
 
+def _expected_dispatch_id(
+    data: Any,
+    hw: Any,
+    device_index: int,
+    window: tuple[int, int] | None,
+    *,
+    pid: int | None = None,
+) -> int | None:
+    """Resolve the independent target launch's `dispatch_id`, or None when unavailable."""
+    if window is None:
+        return None
+    key = (int(device_index), int(window[0]), int(window[1]))
+    launch_map = getattr(hw, "launch_dispatch_ids", None)
+    if launch_map and key in launch_map:
+        return int(launch_map[key])
+    kernels = getattr(data, "kernels", None)
+    names = getattr(getattr(kernels, "dtype", None), "names", None) or ()
+    if kernels is None or "dispatch_id" not in names:
+        return None
+    mask = (kernels["start"] == key[1]) & (kernels["end"] == key[2])
+    if pid is not None and "pid" in names:
+        mask = mask & (kernels["pid"] == int(pid))
+    if "device" in names:
+        dev_mask = mask & (kernels["device"] == key[0])
+        if dev_mask.any():
+            mask = dev_mask
+    dids = sorted({int(v) for v in kernels["dispatch_id"][mask].tolist()})
+    return dids[0] if len(dids) == 1 else None
+
+
 def _recorded_window(
     data, mangled: str, pid: int, probe: ProbeSpec, timeline,
     marked_calls: int, recorded_offset: int | None, device: int | None = None,
@@ -1674,7 +1704,18 @@ class _Call:
             s_arr = hw.samples[index]
             s_names = set(getattr(getattr(s_arr, "dtype", None), "names", None) or ())
             s_refs = ref_cols & s_names
-            kw = {"reference_columns": s_refs} if s_refs else {}
+            kw: dict[str, Any] = {}
+            if s_refs:
+                kw["reference_columns"] = s_refs
+            if "device" in s_names:
+                kw["expected_device"] = index
+            if "dispatch_id" in s_names:
+                proc = processes.get(gpu)
+                res = proc.result if proc is not None else {}
+                proc_pid = int(res["pid"]) if "pid" in res else None
+                expected_did = _expected_dispatch_id(data, hw, index, window, pid=proc_pid)
+                if expected_did is not None:
+                    kw["expected_dispatch_id"] = expected_did
             aligned, block = decode.align_hardware(
                 timeline, window, s_arr, hw.source,
                 resolution=getattr(hw, "resolution", "time_series"), **kw

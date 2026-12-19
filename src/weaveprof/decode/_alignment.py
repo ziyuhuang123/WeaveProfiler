@@ -58,11 +58,23 @@ _HARDWARE_METADATA = frozenset({"time", "pid", "end_time", "dispatch_id", "corre
 _PER_DISPATCH_METADATA = _HARDWARE_METADATA | {"device"}
 
 
+def _metric_columns(
+    names: tuple[str, ...], reference_columns: Collection[str]
+) -> tuple[list[str], list[str], tuple[str, ...]]:
+    """Separate real metric curves from row-identity metadata and static references."""
+    curve_names = [name for name in names if name not in _PER_DISPATCH_METADATA]
+    ref_set = set(reference_columns)
+    sampled_names = [name for name in curve_names if name not in ref_set]
+    ref_in_curves = tuple(name for name in curve_names if name in ref_set)
+    return curve_names, sampled_names, ref_in_curves
+
+
 def _align_per_dispatch(
     window_ns: tuple[int, int] | None,
     samples: np.ndarray | None,
     block: dict[str, Any],
     *,
+    reference_columns: Collection[str] = (),
     expected_dispatch_id: int | None = None,
     expected_device: int | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
@@ -71,11 +83,11 @@ def _align_per_dispatch(
     A per-dispatch collector reports each launch's utilization as a single summary row,
     not a high-frequency time series. Only rows inside the target window are this
     launch's: a row outside it measures another launch and is refused, never moved onto
-    this kernel's axis. Rows that disagree about which device or dispatch they name are
-    ambiguous and refused as a whole, and when the caller knows the profiled launch's
-    dispatch id or device, rows naming a different one are refused too - a unique but
-    wrong identity is still another launch. What is kept stays discrete; nothing is
-    interpolated into a fake curve.
+    this kernel's axis. Rows that carry `device` or `dispatch_id` columns must both agree
+    internally and match an independent expected identity supplied by the caller - a
+    unique but unverified or wrong identity is still another launch. Reference columns
+    and row-identity metadata never satisfy the finite-measurement check. What is kept
+    stays discrete; nothing is interpolated into a fake curve.
     """
     block["resolution"] = "per_dispatch"
     if samples is None or not len(samples):
@@ -100,6 +112,7 @@ def _align_per_dispatch(
     kept = samples[inside]
     names = samples.dtype.names or ()
     expected = {"device": expected_device, "dispatch_id": expected_dispatch_id}
+    present_values: dict[str, int] = {}
     for column in _PER_DISPATCH_IDENTITY:
         want = expected[column]
         if column not in names:
@@ -120,6 +133,7 @@ def _align_per_dispatch(
             block["alignment_confidence"] = "rejected"
             return None, block
         block[column] = values[0]
+        present_values[column] = values[0]
         if want is not None and values[0] != want:
             block["why"] = (
                 f"the rows in the window name {column} {values[0]}, not the profiled "
@@ -127,10 +141,20 @@ def _align_per_dispatch(
             )
             block["alignment_confidence"] = "rejected"
             return None, block
+    for column, value in present_values.items():
+        if expected[column] is None:
+            block["why"] = (
+                f"the rows in the window carry {column} {value}, but no independent "
+                f"target launch {column} was supplied to verify it: the launch is not identified"
+            )
+            block["alignment_confidence"] = "rejected"
+            return None, block
     aligned = kept.copy()
     aligned["time"] = times[inside] - start
-    curve_names = [n for n in names if n not in _PER_DISPATCH_METADATA]
-    if not curve_names or not any(np.isfinite(aligned[n]).any() for n in curve_names):
+    curve_names, sampled_names, ref_in_curves = _metric_columns(names, reference_columns)
+    if ref_in_curves:
+        block["_reference_curves"] = ref_in_curves
+    if not sampled_names or not any(np.isfinite(aligned[n]).any() for n in sampled_names):
         block["why"] = "not collected: per-dispatch metric values are all NaN"
         block["not_collected"] = True
         return None, block
@@ -176,7 +200,9 @@ def align_hardware(
     if resolution == "per_dispatch":
         return _align_per_dispatch(
             window_ns, samples, block,
-            expected_dispatch_id=expected_dispatch_id, expected_device=expected_device,
+            reference_columns=reference_columns,
+            expected_dispatch_id=expected_dispatch_id,
+            expected_device=expected_device,
         )
     if samples is None:
         block["why"] = "no hardware samples for this GPU"
@@ -239,10 +265,10 @@ def align_hardware(
                 f"launch's {expected}: another launch's metrics are never placed on this kernel"
             )
             return None, block
-    curve_names = [name for name in (samples.dtype.names or ()) if name != "time"]
-    ref_set = set(reference_columns)
-    sampled_names = [name for name in curve_names if name not in ref_set]
-    if ref_in_curves := tuple(name for name in curve_names if name in ref_set):
+    curve_names, sampled_names, ref_in_curves = _metric_columns(
+        samples.dtype.names or (), reference_columns
+    )
+    if ref_in_curves:
         block["_reference_curves"] = ref_in_curves
     if not sampled_names or not any(
         np.isfinite(samples[name][inside]).any() for name in sampled_names

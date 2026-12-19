@@ -10,6 +10,7 @@ Each record gets its fields from the change that first produces one.
 """
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,9 @@ class HardwareData:
     # "time_series": high-frequency sampled curves on a shared clock; "per_dispatch":
     # one aggregate metric row per kernel dispatch (never a fabricated high-frequency series).
     resolution: str = "time_series"
+    # Optional independent launch -> dispatch_id map keyed by (device_index, start_ns, end_ns)
+    # on the collector's clock, for collectors whose sample rows carry a `dispatch_id` column.
+    launch_dispatch_ids: Mapping[tuple[int, int, int], int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
