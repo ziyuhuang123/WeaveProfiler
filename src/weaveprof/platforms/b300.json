@@ -14,6 +14,7 @@
   "metric_set": "gb11x",
   "metric_frequency_hz": 200000,
   "metric_frequency_secondary_hz": 20000,
+  "power_min_refresh_ns": 90000000,
   "curves": [
     {
       "name": "tensor_active_pct",

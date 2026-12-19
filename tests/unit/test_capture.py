@@ -742,6 +742,8 @@ def test_capture_data_carries_kernel_facts_only():
         "names",
         "mangled",
         "hardware",
+        "session_start_mono_ns",
+        "session_start_unix_ns",
     ]
     assert [f.name for f in dataclasses.fields(HardwareData)] == [
         "source",
