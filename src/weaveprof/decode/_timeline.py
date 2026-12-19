@@ -1,0 +1,552 @@
+"""Records to times: the record layout, per-warp rates, and region/wait pairing.
+
+Responsible for: reading `records.bin`, fitting each warp's cycles-to-nanoseconds line,
+pairing region begins with ends and waits with issues, and the `Impossible` bound errors.
+Not responsible for: aligning collector samples, or computing summary metrics.
+"""
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from weaveprof.formats import records
+from weaveprof.formats.feedback import Problem
+from weaveprof.formats.probe import (
+    ProbeSpec,
+)
+from weaveprof.formats.vocab import Action, Check
+from weaveprof.frontends.base import InjectionPlan, RecorderConstants, SiteKind
+from weaveprof.model import (
+    CROSS_WARP_JITTER_NS,
+    RATE_NONE,
+    RATE_OTHERS,
+    RATE_OWN,
+    RATE_SM_FIT,
+    Timeline,
+    local_async_ctas,
+)
+
+END = 0x8000_0000
+
+
+_FIRST = 3  # records 0..2 of a segment: header, entry anchor, its cycle counter
+
+
+WARP = np.dtype(
+    [
+        ("segment", "<i8"),
+        ("cta", "<i8"),
+        ("warp", "<i8"),
+        ("sm", "<i8"),
+        ("start", "<f8"),
+        ("end", "<f8"),
+        ("closed", "?"),
+        ("lost", "<i8"),
+        ("records", "<i8"),
+        ("launches", "<i8"),
+        ("unwrapped", "?"),
+        ("stale", "?"),
+        ("start_cycles", "<i8"),
+        ("rate", "<f8"),
+        ("rate_from", "<i1"),
+    ]
+)
+
+
+_FIT_MIN_WARPS = 3
+
+
+_FIT_MIN_SPAN_NS = 10_000.0
+
+
+_GLOBAL_TIMER_STEP_NS = 32.0
+
+
+_CROSS_WARP_JITTER_NS = CROSS_WARP_JITTER_NS
+
+
+SPAN = np.dtype(
+    [("segment", "<i8"), ("start", "<f8"), ("end", "<f8"), ("slot", "<u4"), ("parent", "<i8")]
+)
+
+
+NEST = np.dtype(
+    [("ref", "<i8"), ("segment", "<i8"), ("start", "<f8"), ("end", "<f8"), ("parent", "<i8")]
+)
+
+
+ISSUE = np.dtype([("segment", "<i8"), ("time", "<f8"), ("slot", "<u4")])
+
+
+_PAIRS = {
+    SiteKind.REGION_BEGIN: SiteKind.REGION_END,
+    SiteKind.WAIT_BEGIN: SiteKind.WAIT_END,
+}
+
+
+class Impossible(Exception):
+    """A number this module computed lies outside a bound its own arithmetic proves.
+
+    Raised, never written into the summary. A bound that is provable is a statement
+    about the engine, so breaking one means the engine is broken and not that the
+    input was bad -- and this exception is the one place entitled to say so. It
+    carries its own `Problem` and its own `next`, and `pipeline.profile` routes it
+    (`except decode.Impossible`, before the catch-all) so that the sentence comes
+    from here. It used to be said by that catch-all for every exception, which could
+    not know it; that handler now claims nothing, and the claim moved here, where it
+    is true. Still code 3, and still not a `Rejected`: nothing about the input needs
+    changing.
+
+    The numbers are carried twice on purpose: formatted into the message, because a
+    run that prints only "impossible" costs the next reader the whole derivation
+    again, and as numbers in `measured`, so that reader does not have to parse them
+    back out of prose.
+
+    `check=ENVIRONMENT` is borrowed, and this is the THIRD place that borrows it:
+    a vendor module's missing-collection problem and `pipeline`'s catch-all are
+    the other two, and the three borrow it for three different reasons. There the
+    fact really is about the surroundings of the run; in the catch-all it is borrowed
+    because nothing can be known at all. Here is the sharpest of the three: this step
+    KNOWS the cause -- the engine's own arithmetic broke -- and borrows a value that
+    says "surroundings" only because `Check` has no value for "the engine itself".
+    Not "borrowed because unknown" but "borrowed although known", which is what makes
+    this site the argument for adding that value (after the first version).
+
+    `who="user"` is NOT borrowed here, unlike in the catch-all: an engine that broke
+    its own bound cannot be fixed by an agent changing its input, so a person is
+    genuinely the one to tell. `action=NONE` is true as well -- the engine suggests
+    nothing -- since what has to change is the engine.
+    """
+
+    def __init__(self, what: str, measured: dict[str, Any] | None = None) -> None:
+        super().__init__(what)
+        self.measured = measured or {}
+
+    def problem(self) -> Problem:
+        """The one problem this failure is reported as."""
+        return Problem(
+            check=Check.ENVIRONMENT,
+            what=f"the engine broke a bound its own arithmetic proves: {self}",
+            measured=self.measured,
+            action=Action.NONE,
+            who="user",
+        )
+
+    @property
+    def next(self) -> str:
+        """What to do about it: the one sentence feedback.json ends with."""
+        return (
+            "Tell the user the engine broke a bound its own arithmetic proves, so none "
+            "of this run's numbers are used; the numbers behind it are in `measured`. "
+            "Changing the input will not help."
+        )
+
+
+# How much slack the bounds below allow. Their sums run over millions of records, so
+# the last bits differ; the one break of these bounds we have seen was four orders of
+# magnitude (a group reporting 1640617.6% waiting), not one part in a million.
+_SLACK = 1e-6
+
+
+def _kept(value: float) -> float | str:
+    """A number for `measured`, or the word for it when it is not finite.
+
+    [measured, pydantic 2.14.4] `model_dump_json` writes a non-finite float as `null`,
+    and the file still parses, so a reader sees `"part": null` and cannot tell whether
+    the number was missing or was `nan`. The word survives, and arithmetic on a word
+    fails where someone does it, which is visible; `null` is not. Of the three ways
+    this could have gone -- invalid JSON, a silent `null`, or an exception while
+    writing the report -- the measured one is the middle, and it is the one that does
+    not announce itself.
+    """
+    return value if math.isfinite(value) else str(value)  # "nan", "inf", "-inf"
+
+
+def _at_most(part: float, whole: float, what: str, where: str = "") -> None:
+    """`part` cannot exceed `whole`, by the way both were computed."""
+    part, whole = float(part), float(whole)
+    if part <= whole + abs(whole) * _SLACK + _SLACK:
+        return
+    times = f", {part / whole:.6g}x" if whole else ""
+    measured: dict[str, Any] = {
+        "bound": "at_most",
+        "part": _kept(part),
+        "whole": _kept(whole),
+        "over_by": _kept(part - whole),
+    }
+    if whole:
+        measured["times"] = _kept(part / whole)
+    if where:
+        measured["where"] = where
+    measured["slack"] = _SLACK
+    raise Impossible(
+        f"{what}{f' ({where})' if where else ''}: {part:.6g} is more than {whole:.6g} "
+        f"(over by {part - whole:.6g}{times})",
+        measured,
+    )
+
+
+def _at_least(value: float, floor: float, what: str, where: str = "") -> None:
+    """`value` cannot fall below `floor`, by the way both were computed."""
+    value, floor = float(value), float(floor)
+    if value >= floor - abs(floor) * _SLACK - _SLACK:
+        return
+    measured: dict[str, Any] = {
+        "bound": "at_least",
+        "value": _kept(value),
+        "floor": _kept(floor),
+        "under_by": _kept(floor - value),
+    }
+    if where:
+        measured["where"] = where
+    measured["slack"] = _SLACK
+    raise Impossible(
+        f"{what}{f' ({where})' if where else ''}: {value:.6g} is below {floor:.6g} "
+        f"(under by {floor - value:.6g})",
+        measured,
+    )
+
+
+def _many(n: int, word: str) -> str:
+    """ "1 warp", "2 warps". These strings are read when something has gone wrong."""
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _exactly(got: int, want: int, what: str, where: str = "") -> None:
+    """Parts that must add up to a whole, by the way they were counted."""
+    if got == want:
+        return
+    # No slack: this one compares integers for equality, so there is no threshold to
+    # report. The other two allow `_SLACK`, and a reader cannot see that from the
+    # sentence, which is why they carry it and this one must not.
+    measured: dict[str, Any] = {"bound": "exactly", "got": got, "want": want, "off_by": got - want}
+    if where:
+        measured["where"] = where
+    raise Impossible(
+        f"{what}{f' ({where})' if where else ''}: {got} instead of {want} (off by {got - want})",
+        measured,
+    )
+
+
+def read_timeline(
+    records_file: Path, constants: RecorderConstants, plan: InjectionPlan
+) -> Timeline:
+    """Decode one GPU's record buffer. Unpaired or out-of-order records are
+    counted in the timeline, not raised: judging them is the records check's."""
+    raw = records_file.read_bytes()
+    buffer = records.split(raw, constants.segment_log2, constants.n_segments)
+    return timeline_of(buffer, constants.warps_per_cta, plan)
+
+
+def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan) -> Timeline:
+    """One GPU's records, decoded into its timeline (Spec 4.1 item 5).
+
+    Does: give every warp that opened a segment its own line from cycles to nanoseconds
+    (where a rate can come from is the ordered list in this module's docstring); pair
+    each region's begin with its end, and each wait of an async operation with its
+    issue, within a warp and across warps; group the warps by the declarations they
+    actually executed; and work out the software numbers of the summary.
+    Does not: judge any of it (`checks`) or show it (`export`). Where the arithmetic
+    proves a bound on a number it raises `Impossible` rather than writing the number
+    out, which is this module's rule and applies here like everywhere in it.
+
+    `warps_per_cta` is the recorded launch's, as the recorder wrote it down, and it is
+    the only thing that turns a segment's number into a CTA and a warp within it: a
+    segment is one warp, and nothing in the buffer says which CTA it belonged to.
+    """
+    opened = np.nonzero(buffer.state != 0)[0]
+    flat = buffer.records.reshape(-1)
+    size = buffer.records.shape[1]
+    base = opened * size
+    count = _record_count(buffer, opened)
+    # Closed with its exit anchor: the last two records are the anchor and its cycle count. A
+    # full segment is marked closed too, but has no room for them: its last records are probes.
+    last = base + np.maximum(count - 1, 2)
+    closed = (
+        (count >= _FIRST + 2)
+        & (flat["tag"][last - 1] == records.TAG_CLOSE)
+        & (flat["tag"][last] == records.TAG_CLOCK)
+    )
+    # Each warp's line from cycles to ns: the entry anchor and, if there is one, the exit anchor.
+    # The global timer counts ns since the epoch (about 1.8e18): subtract the earliest entry as
+    # integers first, or a float64 would keep it only to the nearest 256 ns.
+    wall0 = flat["clock"][base + 1].astype(np.int64)
+    origin = wall0.min() if len(opened) else 0
+    t0 = (wall0 - origin).astype(np.float64)
+    t1 = np.where(closed, flat["clock"][last - 1].astype(np.int64) - origin, 0).astype(np.float64)
+    c0 = flat["clock"][base + 2].astype(np.int64)
+    c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
+    sm = flat["aux"][base + 1].astype(np.int64)
+    rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
+    # The probes' records, all warps after one another, in each warp's order.
+    stop = np.where(closed, count - 2, count)
+    lengths = np.maximum(stop - _FIRST, 0)
+    row = np.repeat(np.arange(len(opened)), lengths)
+    offset = np.arange(lengths.sum()) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+    chosen = flat[base[row] + _FIRST + offset]
+    cycles = chosen["clock"].astype(np.int64)
+    time = t0[row] + (cycles - c0[row]) * rate[row]
+    tags = chosen["tag"]
+    same = row[1:] == row[:-1]
+    # Before changing this mask, or anything that makes `c0` vary inside one warp,
+    # note numpy temporary elision: `cycles` above may be modified in place by
+    # `cycles - c0[row]` on an affected numpy build, and this line still gets the
+    # right answer only because `same` selects pairs within one warp (where the
+    # same `c0` is subtracted from both sides in int64, so it cancels). Widening
+    # the mask across warps or letting `c0` vary within a warp breaks that
+    # cancellation and silently corrupts `out_of_order`.
+    backwards = np.nonzero((np.diff(cycles) < 0) & same)[0]
+    first_out_of_order = (
+        (int(tags[backwards[0]]), int(tags[backwards[0] + 1])) if len(backwards) else None
+    )
+    warps = np.zeros(len(opened), WARP)
+    warps["segment"] = opened
+    warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
+    warps["sm"] = sm
+    warps["start"] = t0
+    end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
+    warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
+    warps["closed"], warps["lost"], warps["records"] = closed, buffer.lost[opened], lengths
+    warps["launches"] = buffer.launches[opened]
+    warps["unwrapped"], warps["stale"] = buffer.unwrapped[opened], buffer.stale[opened]
+    warps["start_cycles"], warps["rate"], warps["rate_from"] = c0, rate, rate_from
+
+    tag_of = {
+        (mark.ref, mark.kind): site.id | (0 if site.before else END)
+        for site in plan.sites
+        for mark in site.marks
+    }
+    spans, unpaired, nested, refs = {}, {}, [], []
+    for (ref, kind), begin in sorted(tag_of.items()):
+        if kind not in _PAIRS:
+            continue
+        pairs, lost = _pair(tags, begin, tag_of[(ref, _PAIRS[kind])], row)
+        span = np.zeros(len(pairs), SPAN)
+        span["segment"] = opened[row[pairs[:, 0]]]
+        span["start"], span["end"] = time[pairs[:, 0]], time[pairs[:, 1]]
+        span["slot"] = chosen["aux"][pairs[:, 0]]
+        span["parent"] = -1
+        spans[ref], unpaired[ref] = span, lost
+        if kind == SiteKind.REGION_BEGIN:
+            nested.append((len(refs), pairs, span))
+            refs.append(ref)
+    table = _nest(nested)
+    for index, ref in enumerate(refs):
+        spans[ref]["parent"] = table["parent"][table["ref"] == index]
+    unknown = int((~np.isin(tags, np.fromiter(tag_of.values(), np.uint32, len(tag_of)))).sum())
+    issues = {}
+    for (ref, kind), tag in sorted(tag_of.items()):
+        if kind == SiteKind.ISSUE:
+            hit = np.nonzero(tags == tag)[0]
+            issue = np.zeros(len(hit), ISSUE)
+            issue["segment"], issue["time"] = opened[row[hit]], time[hit]
+            issue["slot"] = chosen["aux"][hit]
+            issues[ref.rsplit("/", 1)[0]] = issue
+    waits_without_issue, back_to_back = {}, {}
+    for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
+        waits, issue = _waits_of(spans, op), issues.get(op, np.zeros(0, ISSUE))
+        loc_ctas = local_async_ctas(waits, issue, warps_per_cta)
+        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta, loc_ctas).sum())
+        back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
+    return Timeline(
+        warps_per_cta,
+        warps,
+        spans,
+        table,
+        tuple(refs),
+        issues,
+        unpaired,
+        len(backwards),
+        unknown,
+        waits_without_issue,
+        first_out_of_order,
+        back_to_back,
+        buffer.grid,
+        buffer.block,
+        len(buffer.state),
+        buffer.dynamic_shared if any(buffer.grid) else None,
+    )
+
+
+def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
+    """All waits on one async operation, from all its wait points, in time order in each warp."""
+    found = [span for ref, span in spans.items() if ref.startswith(op + "/wait/")]
+    waits = np.concatenate(found) if found else np.zeros(0, SPAN)
+    return waits[np.lexsort((waits["start"], waits["segment"]))]
+
+
+def _async_scope(
+    segments: np.ndarray, warps_per_cta: int, local_ctas: frozenset[int]
+) -> np.ndarray:
+    """Encode pairing scope: odd `(seg << 1) | 1` for warp-local CTAs, even `cta << 1` for CTA."""
+    ctas = segments // warps_per_cta
+    if not local_ctas:
+        return ctas << 1
+    is_loc = np.isin(ctas, list(local_ctas))
+    return np.where(is_loc, (segments << 1) | 1, ctas << 1)
+
+
+def _beyond_issues(
+    waits: np.ndarray,
+    issue: np.ndarray,
+    warps_per_cta: int,
+    local_ctas: frozenset[int] = frozenset(),
+) -> np.ndarray:
+    """Which waits have no issue to pair with: a warp's k-th wait on slot s, when its
+    pairing scope issued fewer than k on s. `waits` in time order within each warp."""
+    issued = _counts(
+        _key(_async_scope(issue["segment"], warps_per_cta, local_ctas), issue["slot"]),
+        _key(_async_scope(waits["segment"], warps_per_cta, local_ctas), waits["slot"]),
+    )
+    return _rank_within(_key(waits["segment"], waits["slot"])) >= issued
+
+
+def _back_to_back(issue: np.ndarray, waits: np.ndarray, warps_per_cta: int) -> int:
+    """Issues on a slot of a CTA that come right after another issue on that slot, with
+    no wait on it ending in between. A slot is refilled only once it was waited for, so
+    with a declared `slot` this is an issue point that runs more often than the slot is
+    filled. Issue and wait times are on different warps' lines: a wait ending at the
+    very time of the issue counts as before it."""
+    cta = np.concatenate([issue["segment"], waits["segment"]]) // warps_per_cta
+    slot = np.concatenate([issue["slot"], waits["slot"]]).astype(np.int64)
+    time = np.concatenate([issue["time"], waits["end"]])
+    is_issue = np.concatenate([np.ones(len(issue), bool), np.zeros(len(waits), bool)])
+    order = np.lexsort((is_issue, time, slot, cta))
+    kind, cta, slot = is_issue[order], cta[order], slot[order]
+    same = (cta[1:] == cta[:-1]) & (slot[1:] == slot[:-1])
+    return int((kind[1:] & kind[:-1] & same).sum())
+
+
+def _rates(closed, t0, t1, c0, c1, sm) -> tuple[np.ndarray, np.ndarray]:
+    """Each warp's ns per cycle and where it came from (see the module's description)."""
+    rate = np.full(len(t0), 1.0)
+    rate_from = np.full(len(t0), RATE_NONE, np.int8)
+    own = closed & (c1 > c0)
+    rate[own] = (t1 - t0)[own] / (c1 - c0)[own]
+    rate_from[own] = RATE_OWN
+    fit, reliable = _sm_rates(sm, t0, c0)
+    use = ~own & reliable
+    rate[use], rate_from[use] = fit[use], RATE_SM_FIT
+    known = rate_from <= RATE_SM_FIT
+    if known.any() and (~known).any():
+        rate[~known], rate_from[~known] = np.median(rate[known]), RATE_OTHERS
+    return rate, rate_from
+
+
+def _sm_rates(sm: np.ndarray, t: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per warp: the slope of its SM's line through the entry anchors of all warps that
+    started there (global time in ns against cycles), and whether there were enough of
+    them, far enough apart, to trust it."""
+    if not len(sm):
+        return np.zeros(0), np.zeros(0, bool)
+    ids, at = np.unique(sm, return_inverse=True)
+    at = at.ravel()
+    n = np.bincount(at).astype(float)
+    c = c.astype(float)
+    dc = c - (np.bincount(at, c) / n)[at]
+    dt = t - (np.bincount(at, t) / n)[at]
+    sxx, sxy = np.bincount(at, dc * dc), np.bincount(at, dc * dt)
+    slope = np.divide(sxy, sxx, out=np.full(len(ids), np.nan), where=sxx > 0)
+    low, high = np.full(len(ids), np.inf), np.full(len(ids), -np.inf)
+    np.minimum.at(low, at, t)
+    np.maximum.at(high, at, t)
+    reliable = (n >= _FIT_MIN_WARPS) & (high - low >= _FIT_MIN_SPAN_NS) & (slope > 0)
+    return slope[at], reliable[at]
+
+
+def _record_count(buffer: records.Buffer, opened: np.ndarray) -> np.ndarray:
+    """Where each opened warp's records end. A closed segment's header says so. A
+    segment left open (the kernel stopped by trap or exit) still holds the count
+    of its last hand-over or opening; the buffer was cleared before the call, so
+    its records end at the first all-zero one (probe ids start at 1)."""
+    count = buffer.count[opened].astype(np.int64)
+    for i in np.nonzero(buffer.state[opened] == records.STATE_OPEN)[0]:
+        rows = buffer.records[opened[i]]
+        empty = np.nonzero((rows["tag"][count[i] :] == 0) & (rows["clock"][count[i] :] == 0))[0]
+        count[i] += empty[0] if len(empty) else len(rows) - count[i]
+    return count
+
+
+def _pair(tags: np.ndarray, begin: int, end: int, row: np.ndarray) -> tuple[np.ndarray, int]:
+    """Positions of (begin, end) records that make an execution, and how many were left over."""
+    at = np.nonzero((tags == begin) | (tags == end))[0]
+    is_end = tags[at] == end
+    ok = ~is_end[:-1] & is_end[1:] & (row[at[:-1]] == row[at[1:]])
+    first = np.nonzero(ok)[0]
+    return np.stack([at[first], at[first + 1]], axis=1), int(len(at) - 2 * len(first))
+
+
+def _nest(nested: list[tuple[int, np.ndarray, np.ndarray]]) -> np.ndarray:
+    """All region executions in one table, each with the row of the execution
+    it is directly inside. Several may share a begin or an end record (UI 2.5):
+    then the longer one is the outer one."""
+    if not nested:
+        return np.zeros(0, NEST)
+    table = np.concatenate([np.zeros(len(span), NEST) for _, _, span in nested])
+    table["ref"] = np.concatenate([np.full(len(span), ref) for ref, _, span in nested])
+    for field in ("segment", "start", "end"):
+        table[field] = np.concatenate([span[field] for _, _, span in nested])
+    opens = np.concatenate([pairs[:, 0] for _, pairs, _ in nested])
+    closes = np.concatenate([pairs[:, 1] for _, pairs, _ in nested])
+    n = len(table)
+    # Events in record order; at one record, outer begins first and inner ends first.
+    # Two executions meet at one record only when they share a probe (UI 2.5): on a
+    # shared begin the one that closes later is outer, so begins sort by -close; on a
+    # shared end the one that opened later is inner, so ends sort by -open.
+    position = np.concatenate([opens, closes])
+    kind = np.concatenate([np.zeros(n), np.ones(n)])
+    tie = np.concatenate([-closes, -opens])
+    order = np.lexsort((tie, kind, position))
+    step = np.where(order < n, 1, -1)
+    depth_before = np.cumsum(step) - step
+    rank = np.empty(2 * n, np.int64)
+    rank[order] = np.arange(2 * n)
+    depth = depth_before[rank[:n]]
+    table["parent"] = -1
+    for level in range(1, int(depth.max(initial=0)) + 1):
+        inner, outer = np.nonzero(depth == level)[0], np.nonzero(depth == level - 1)[0]
+        outer = outer[np.argsort(rank[outer])]
+        found = np.searchsorted(rank[outer], rank[inner]) - 1
+        table["parent"][inner] = np.where(found >= 0, outer[np.maximum(found, 0)], -1)
+    return table
+
+
+@dataclass
+class _Facts:
+    """What every metric works from: the timeline, the inputs, and the groups."""
+
+    timeline: Timeline
+    plan: InjectionPlan
+    probe: ProbeSpec
+    group_of_warp: dict[int, str]
+    warp_time: np.ndarray  # per row of timeline.warps: end - start
+    hardware: np.ndarray | None = None  # aligned samples (`align_hardware`), or None
+    flags: tuple[Mapping[str, Any], ...] = ()  # register-spill flags attributed to phases
+
+
+def _key(major: np.ndarray, slot: np.ndarray) -> np.ndarray:
+    """One integer for a (segment or CTA, slot) pair."""
+    return major.astype(np.int64) * (1 << 32) + slot.astype(np.int64)
+
+
+def _rank_within(keys: np.ndarray) -> np.ndarray:
+    """For keys whose equal values come in time order: 0, 1, 2 … within each value."""
+    order = np.argsort(keys, kind="stable")
+    ordered = keys[order]
+    starts = (
+        np.concatenate([[0], np.nonzero(ordered[1:] != ordered[:-1])[0] + 1]) if len(keys) else []
+    )
+    sizes = np.diff(np.append(starts, len(keys))).astype(np.int64)
+    rank = np.empty(len(keys), np.int64)
+    rank[order] = np.arange(len(keys)) - np.repeat(np.asarray(starts, np.int64), sizes)
+    return rank
+
+
+def _counts(pool: np.ndarray, keys: np.ndarray) -> np.ndarray:
+    """How many values of `pool` equal each value of `keys`."""
+    ordered = np.sort(pool)
+    return np.searchsorted(ordered, keys, "right") - np.searchsorted(ordered, keys, "left")

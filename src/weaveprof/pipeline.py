@@ -912,28 +912,16 @@ class _Call:
             runs, extra = _with_kernel_times(runs, names, probe, run_names=_TIMED_RUN_NAMES)
 
         first_only = _hw_devices_first(spec)
-        timelines = {
-            gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
-            for gpu, p in run6[0].items()
-        }
-        recorded_windows = _resolve_recorded_windows(
+        timelines, recorded_windows, hardware_rows = self._decode_recording_run(
             run6,
+            final,
+            plan,
             kernel[1].name,
-            timelines,
-            probe,
-            marked_calls=marked_calls,
-            recorded_offset=recorded_offset,
-        )
-        hardware_rows = self._hardware(
-            run6,
-            kernel[1].name,
-            timelines,
             probe,
             hardware_why,
             first_only=first_only,
             marked_calls=marked_calls,
             recorded_offset=recorded_offset,
-            windows=recorded_windows,
             platform=platform,
         )
         retry_missing = _retryable_hardware_missing(hardware_rows)
@@ -977,28 +965,16 @@ class _Call:
                     raise _fallback_failure(
                         "run6-record-lowfreq", failed, retry_failed
                     ) from retry_failed
-            timelines = {
-                gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
-                for gpu, p in run6[0].items()
-            }
-            recorded_windows = _resolve_recorded_windows(
+            timelines, recorded_windows, hardware_rows = self._decode_recording_run(
                 run6,
+                final,
+                plan,
                 kernel[1].name,
-                timelines,
-                probe,
-                marked_calls=marked_calls,
-                recorded_offset=recorded_offset,
-            )
-            hardware_rows = self._hardware(
-                run6,
-                kernel[1].name,
-                timelines,
                 probe,
                 hardware_why,
                 first_only=first_only,
                 marked_calls=marked_calls,
                 recorded_offset=recorded_offset,
-                windows=recorded_windows,
                 platform=platform,
             )
         missing = _hardware_env_failures(hardware_rows)
@@ -1434,6 +1410,51 @@ class _Call:
             for i, p in enumerate(by_ordinal)
         }
         return processes, data
+
+    def _decode_recording_run(
+        self,
+        run6,
+        final,
+        plan,
+        mangled: str,
+        probe: ProbeSpec,
+        why: str | None,
+        *,
+        first_only: bool,
+        marked_calls: int,
+        recorded_offset: int | None,
+        platform: Platform | None,
+    ) -> tuple[dict[str, Any], dict[str, tuple[int, int]], dict[str, tuple[Any, dict[str, Any]]]]:
+        """Decode one recording run into its timelines, recorded windows and hardware rows.
+
+        The first capture and the low-frequency retry read exactly these three things in
+        this order, so one path serves both and they cannot drift apart.
+        """
+        timelines = {
+            gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
+            for gpu, p in run6[0].items()
+        }
+        windows = _resolve_recorded_windows(
+            run6,
+            mangled,
+            timelines,
+            probe,
+            marked_calls=marked_calls,
+            recorded_offset=recorded_offset,
+        )
+        rows = self._hardware(
+            run6,
+            mangled,
+            timelines,
+            probe,
+            why,
+            first_only=first_only,
+            marked_calls=marked_calls,
+            recorded_offset=recorded_offset,
+            windows=windows,
+            platform=platform,
+        )
+        return timelines, windows, rows
 
     def _hardware(
         self,

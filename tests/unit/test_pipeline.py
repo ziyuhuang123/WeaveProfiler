@@ -781,7 +781,7 @@ def test_a_number_outside_a_bound_the_engine_can_prove_is_code_3_with_its_number
 ):
     """A violated internal arithmetic invariant ends the call with code 3 and diagnostics."""
     source, inputs, out, _ = call
-    monkeypatch.setattr(pipeline.decode, "_time_of", lambda *args: 0.0)
+    monkeypatch.setattr(pipeline.decode._statistics, "_time_of", lambda *args: 0.0)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
     assert result.code == ExitCode.INTERNAL and result.who is None
     assert "Impossible" in result.error, result.error
@@ -847,7 +847,7 @@ def test_a_bound_the_engine_proves_is_reported_by_the_step_that_proved_it(call, 
     this test would notice.
     """
     source, inputs, out, _ = call
-    monkeypatch.setattr(pipeline.decode, "_time_of", lambda *args: 0.0)
+    monkeypatch.setattr(pipeline.decode._statistics, "_time_of", lambda *args: 0.0)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
     assert result.code == ExitCode.INTERNAL and result.who is None  # the keystone, kept
     feedback = json.loads((out / "feedback.json").read_text())
@@ -1712,6 +1712,58 @@ def test_high_freq_missed_window_retries_once_at_secondary_freq_and_passes(call,
     )
     assert summary["per_gpu"][0]["hardware"]["available"] is True
     assert draw_kwargs[-1]["hw_freq_hz"] == 20000
+
+
+def test_capture_and_low_freq_retry_decode_through_one_path(call, monkeypatch):
+    """The first capture and the low-frequency retry read timelines, recorded windows and
+    hardware rows through the same helper, over the same GPU labels, so the two cannot
+    drift apart."""
+    source, inputs, out, _ = call
+    monkeypatch.setattr(
+        pipeline.capture,
+        "available",
+        lambda platform, mode: (mode == HardwareMode.SUDO, "sudo ready"),
+    )
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    real_runner_run = pipeline.runner.run
+
+    def fake_runner(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+        outcome = real_runner_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+        if out_dir.name in ("run6-record", "run6-record-lowfreq"):
+            raw = out_dir / pipeline.capture.RAW_DIR
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+        return outcome
+
+    def fake_read(platform, out_dir, sudo_cleanup=False):
+        (proc_dir,) = out_dir.glob("process-*")
+        pid = json.loads((proc_dir / "result.json").read_text())["pid"]
+        low = out_dir.name == "run6-record-lowfreq"
+        return _make_hw_capture([(pid, "u0")], 20000 if low else 200000, in_window=low)
+
+    real_decode = pipeline._Call._decode_recording_run
+    decoded: list[dict] = []
+
+    def spy_decode(self, run6, *args, **kwargs):
+        timelines, windows, rows = real_decode(self, run6, *args, **kwargs)
+        assert set(timelines) == set(rows) and set(windows) <= set(timelines)
+        decoded.append(
+            {
+                "gpus": sorted(timelines),
+                "available": [r[1].get("available") for _, r in sorted(rows.items())],
+            }
+        )
+        return timelines, windows, rows
+
+    monkeypatch.setattr(pipeline.runner, "run", fake_runner)
+    monkeypatch.setattr(pipeline.capture, "read", fake_read)
+    monkeypatch.setattr(pipeline._Call, "_decode_recording_run", spy_decode)
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert result.code == ExitCode.PASS, result.error
+    assert len(decoded) == 2
+    assert decoded[0]["gpus"] == decoded[1]["gpus"] == ["0"]
+    assert decoded[0]["available"] == [False]  # 200 kHz missed the window
+    assert decoded[1]["available"] == [True]  # 20 kHz aligned
 
 
 def test_low_freq_retry_skips_at_secondary_and_does_not_loop_when_still_empty(call, monkeypatch):

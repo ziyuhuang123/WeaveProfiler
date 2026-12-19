@@ -1,24 +1,45 @@
-"""The output check (UI 1.6)."""
+"""The output check (UI 1.6).
+
+The array plumbing lives in `_output_arrays` and the comparison arithmetic in
+`_output_compare`; this module keeps the gate, its problems, and the stateful-call
+agreement check, and re-exports every name the two siblings own.
+"""
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
-
-import numpy as np
 
 from weaveprof.checks._common import (
     CheckResult,
     Evidence,
-    Process,
     Run,
     _absent,
     _blocking,
     _Found,
     _problem,
 )
+from weaveprof.checks._output_arrays import _TORCH as _TORCH
+
+# Re-exported so every existing `module.<name>` reference keeps working.
+from weaveprof.checks._output_arrays import _Array as _Array
+from weaveprof.checks._output_arrays import _dtype_of as _dtype_of
+from weaveprof.checks._output_arrays import _index as _index
+from weaveprof.checks._output_arrays import _is_nonzero as _is_nonzero
+from weaveprof.checks._output_arrays import _is_numeric_dtype as _is_numeric_dtype
+from weaveprof.checks._output_arrays import _larger as _larger
+from weaveprof.checks._output_arrays import _load as _load
+from weaveprof.checks._output_arrays import _load_once as _load_once
+from weaveprof.checks._output_arrays import _number as _number
+from weaveprof.checks._output_arrays import _Saved as _Saved
+from weaveprof.checks._output_arrays import _saved as _saved
+from weaveprof.checks._output_arrays import _Stats as _Stats
+from weaveprof.checks._output_arrays import _values as _values
+from weaveprof.checks._output_compare import _degenerate_kind as _degenerate_kind
+from weaveprof.checks._output_compare import _difference as _difference
+from weaveprof.checks._output_compare import _float_near as _float_near
+from weaveprof.checks._output_compare import _int64_difference as _int64_difference
+from weaveprof.checks._output_compare import _size_mismatch as _size_mismatch
 from weaveprof.formats.run import Tolerance
 from weaveprof.formats.vocab import Action, Check
 
@@ -181,6 +202,7 @@ def _evaluate_output(
         a_arrs: dict[int, _Array],
         a1: _Array,
         check_diff: bool,
+        seen: dict[Path, _Array],
     ) -> tuple[tuple[int, dict[str, Any]] | None, set[int]]:
         first_hit: tuple[int, dict[str, Any]] | None = None
         calls_seen: set[int] = set()
@@ -189,7 +211,7 @@ def _evaluate_output(
                 if name not in saved[call] or call not in a_arrs:
                     continue
                 calls_seen.add(call)
-                cand = _load(saved[call][name])
+                cand = _load_once(saved[call][name], seen)
                 ref = a_arrs[call]
                 bw = _difference(ref, cand, None)
                 inst_stats.record(ref, bw, gpu_id, name)
@@ -324,6 +346,7 @@ def _evaluate_output(
             name for name in a[early] if all(name in a[c] and name in b[c] for c in a_calls)
         ]
         for name in common_names:
+            seen: dict[Path, _Array] = {}
             a_arrs = {c: _load(a[c][name]) for c in a_calls}
             b_arrs = {c: _load(b[c][name]) for c in a_calls}
             a1, b1 = a_arrs[early], b_arrs[early]
@@ -380,12 +403,12 @@ def _evaluate_output(
             diff_call = within_hit[0] if within_hit is not None else late
 
             inst_problem_found, _ = _compare_runs(
-                inst_saved_runs, name, gpu, a_arrs, a1, not (across or within)
+                inst_saved_runs, name, gpu, a_arrs, a1, not (across or within), seen
             )
             rec_problem_found: tuple[int, dict[str, Any]] | None = None
             if rec_target is not None:
                 rec_problem_found, rec_calls_seen = _compare_runs(
-                    [rec_target], name, gpu, a_arrs, a1, not (across or within)
+                    [rec_target], name, gpu, a_arrs, a1, not (across or within), seen
                 )
                 if expected_rec_call in rec_calls_seen:
                     recorded_tensors_checked += 1
@@ -400,6 +423,7 @@ def _evaluate_output(
                 *((c, a_arrs[c]) for c in a_calls),
                 recorded=recorded,
                 recorded_call=expected_rec_call if rec_saved is not None else None,
+                seen=seen,
             )
             if within and not across and again:
                 recorded_ok = False
@@ -654,9 +678,15 @@ def _instrumented_agrees(
     *calls,
     recorded: Run | None = None,
     recorded_call: int | None = None,
+    seen: dict[Path, _Array] | None = None,
 ) -> bool:
     """Whether every instrumented run (and planned call of recorded run 6) agrees with the
-    original's outputs for `name` on every call that the run saved: what a stateful call does."""
+    original's outputs for `name` on every call that the run saved: what a stateful call does.
+
+    `seen` carries the arrays the run-to-run comparison already read for this name, so a
+    large output is not read from disk a second time just to ask the same question again.
+    """
+    loaded = {} if seen is None else seen
     for run in evidence.instrumented:
         if gpu not in run:
             return False
@@ -666,7 +696,7 @@ def _instrumented_agrees(
                 continue
             if name not in saved[call]:
                 return False
-            if _difference(original, _load(saved[call][name]), evidence.tolerance):
+            if _difference(original, _load_once(saved[call][name], loaded), evidence.tolerance):
                 return False
     if recorded is not None and recorded_call is not None:
         if gpu not in recorded:
@@ -677,449 +707,9 @@ def _instrumented_agrees(
             if (
                 orig_ref is None
                 or name not in saved[recorded_call]
-                or _difference(orig_ref, _load(saved[recorded_call][name]), evidence.tolerance)
+                or _difference(
+                    orig_ref, _load_once(saved[recorded_call][name], loaded), evidence.tolerance
+                )
             ):
                 return False
     return True
-
-
-@dataclass(frozen=True)
-class _Saved:
-    path: Path
-    dtype: str
-    shape: tuple[int, ...]
-    nbytes: int | None = None  # what the helper said it copied; None when it said nothing
-
-
-@dataclass(frozen=True)
-class _Array:
-    raw: bytes
-    dtype: str
-    shape: tuple[int, ...]
-    nbytes: int | None = None
-
-
-@dataclass
-class _Stats:
-    """Compact bitwise error summary aggregated across compared output pairs."""
-
-    max_abs_diff: int | float = 0.0
-    max_rel_diff: float = 0.0
-    elements_differing: int = 0
-    total: int = 0
-    has_numeric: bool = False
-    max_abs_at: tuple[str, str] | None = None
-    max_rel_at: tuple[str, str] | None = None
-    bytes_elements_differing: int = 0
-    bytes_total: int = 0
-    bytes_outputs_differing: list[dict[str, str]] = field(default_factory=list)
-    shape_or_dtype_mismatches: list[dict[str, Any]] = field(default_factory=list)
-    size_mismatches: list[dict[str, Any]] = field(default_factory=list)
-
-    @property
-    def has_diff(self) -> bool:
-        return (
-            self.elements_differing > 0
-            or self.bytes_elements_differing > 0
-            or bool(self.shape_or_dtype_mismatches)
-            or bool(self.size_mismatches)
-        )
-
-    def record(self, ref: _Array, diff: dict[str, Any] | None, gpu: str, output: str) -> None:
-        if diff is not None and (size := diff.get("size_mismatch")) is not None:
-            entry = {"gpu": gpu, "output": output, **size}
-            if entry not in self.size_mismatches:
-                self.size_mismatches.append(entry)
-            return
-        if diff is not None and "dtype" in diff and "shape" in diff:
-            entry = {
-                "gpu": gpu,
-                "output": output,
-                "dtype": diff["dtype"],
-                "shape": diff["shape"],
-            }
-            if entry not in self.shape_or_dtype_mismatches:
-                self.shape_or_dtype_mismatches.append(entry)
-            return
-        n = math.prod(ref.shape)
-        is_bytes = (diff is not None and diff.get("compared") == "bytes") or (
-            diff is None and not _is_numeric_dtype(ref.dtype)
-        )
-        if is_bytes:
-            self.bytes_total += n
-            if diff is not None:
-                self.bytes_elements_differing += int(diff["elements_differing"])
-                loc = {"gpu": gpu, "output": output}
-                if loc not in self.bytes_outputs_differing:
-                    self.bytes_outputs_differing.append(loc)
-            return
-        self.has_numeric = True
-        self.total += n
-        if diff is None:
-            return
-        self.elements_differing += int(diff["elements_differing"])
-        raw_abs = diff["max_abs_diff"]
-        abs_val: int | float = (
-            raw_abs
-            if isinstance(raw_abs, int) and not isinstance(raw_abs, bool)
-            else float(raw_abs)
-        )
-        rel_val = float(diff["max_rel_diff"])
-        if _larger(abs_val, self.max_abs_diff):
-            self.max_abs_diff = abs_val
-            self.max_abs_at = (gpu, output)
-        if _larger(rel_val, self.max_rel_diff):
-            self.max_rel_diff = rel_val
-            self.max_rel_at = (gpu, output)
-
-    def to_dict(self, *, include_location: bool = True) -> dict[str, Any]:
-        bytes_only = self.total == 0 and self.bytes_total > 0
-        show_numeric = self.has_numeric and not bytes_only
-        out: dict[str, Any] = {
-            "max_abs_diff": _number(self.max_abs_diff) if show_numeric else None,
-            "max_rel_diff": _number(self.max_rel_diff) if show_numeric else None,
-            "elements_differing": self.elements_differing,
-            "of": self.total,
-        }
-        if include_location:
-            if self.max_abs_at is not None and _is_nonzero(self.max_abs_diff):
-                out["max_abs_gpu"], out["max_abs_output"] = self.max_abs_at
-            if self.max_rel_at is not None and _is_nonzero(self.max_rel_diff):
-                out["max_rel_gpu"], out["max_rel_output"] = self.max_rel_at
-        if self.bytes_total > 0:
-            out["bytes_elements_differing"] = self.bytes_elements_differing
-            out["bytes_of"] = self.bytes_total
-            if self.bytes_outputs_differing and include_location:
-                out["bytes_outputs_differing"] = list(self.bytes_outputs_differing)
-            if bytes_only and not self.shape_or_dtype_mismatches:
-                out["compared"] = "bytes"
-        if self.shape_or_dtype_mismatches:
-            out["shape_or_dtype_mismatches"] = list(self.shape_or_dtype_mismatches)
-        if self.size_mismatches:
-            out["size_mismatches"] = list(self.size_mismatches)
-        return out
-
-
-def _larger(candidate: int | float, current: int | float) -> bool:
-    c_nan = isinstance(candidate, float) and math.isnan(candidate)
-    cur_nan = isinstance(current, float) and math.isnan(current)
-    if c_nan:
-        return not cur_nan
-    if cur_nan:
-        return False
-    return candidate > current
-
-
-def _is_nonzero(value: int | float) -> bool:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value != 0
-    return value > 0.0 or math.isnan(value)
-
-
-def _saved(process: Process) -> dict[int, dict[str, _Saved]]:
-    """The outputs one process saved: call number -> output name -> where it is."""
-    return {
-        int(call): {
-            name: _Saved(
-                process.directory / entry["file"],
-                entry["dtype"],
-                tuple(entry["shape"]),
-                entry.get("bytes"),
-            )
-            for name, entry in outputs.items()
-        }
-        for call, outputs in process.result.get("outputs", {}).items()
-    }
-
-
-def _load(saved: _Saved) -> _Array:
-    return _Array(saved.path.read_bytes(), saved.dtype, saved.shape, saved.nbytes)
-
-
-# Element types as the helper writes them (torch's names, or an array interface's
-# typestr) that numpy reads directly.
-_TORCH = {
-    "torch.float64": "<f8",
-    "torch.float32": "<f4",
-    "torch.float16": "<f2",
-    "torch.int64": "<i8",
-    "torch.int32": "<i4",
-    "torch.int16": "<i2",
-    "torch.int8": "|i1",
-    "torch.uint64": "<u8",
-    "torch.uint32": "<u4",
-    "torch.uint16": "<u2",
-    "torch.uint8": "|u1",
-    "torch.bool": "|b1",
-}
-
-
-def _dtype_of(dtype: str) -> np.dtype | None:
-    if dtype == "torch.bfloat16":
-        return None
-    try:
-        kind = np.dtype(_TORCH.get(dtype, dtype))
-    except TypeError:
-        return None
-    return kind if kind.kind in "fiub" else None
-
-
-def _is_numeric_dtype(dtype: str) -> bool:
-    return dtype == "torch.bfloat16" or _dtype_of(dtype) is not None
-
-
-def _values(array: _Array) -> np.ndarray | None:
-    """The elements as float64, or None for a type numpy cannot read (fp8, complex)."""
-    if array.dtype == "torch.bfloat16":  # the top half of a float32
-        return (np.frombuffer(array.raw, "<u2").astype(np.uint32) << 16).view("<f4").astype(float)
-    kind = _dtype_of(array.dtype)
-    return np.frombuffer(array.raw, kind).astype(float) if kind is not None else None
-
-
-def _int64_difference(
-    a: _Array,
-    b: _Array,
-    kind: np.dtype,
-    same: np.ndarray,
-    tolerance: Tolerance | None,
-) -> dict[str, Any] | None:
-    """Exact comparison for 64-bit integer arrays without float64 precision loss."""
-    raw_a = np.frombuffer(a.raw, kind)
-    raw_b = np.frombuffer(b.raw, kind)
-    if kind.kind == "u":
-        ua = np.asarray(raw_a, dtype=np.uint64)
-        ub = np.asarray(raw_b, dtype=np.uint64)
-        exact_diff = np.where(ua >= ub, ua - ub, ub - ua)
-        abs_a = ua
-    else:
-        ia = np.asarray(raw_a, dtype=np.int64)
-        ib = np.asarray(raw_b, dtype=np.int64)
-        sign_bit = np.uint64(1 << 63)
-        ua = ia.view(np.uint64) ^ sign_bit
-        ub = ib.view(np.uint64) ^ sign_bit
-        exact_diff = np.where(ua >= ub, ua - ub, ub - ua)
-        with np.errstate(over="ignore"):
-            abs_a = np.where(ia >= 0, ia.astype(np.uint64), np.uint64(0) - ia.view(np.uint64))
-
-    if tolerance is not None and (tolerance.atol > 0.0 or tolerance.rtol > 0.0):
-        atol, rtol = tolerance.atol, tolerance.rtol
-        if math.isinf(atol):
-            return None
-        diff_f = exact_diff.astype(np.float64)
-        with np.errstate(over="ignore", invalid="ignore"):
-            rhs_f = atol + rtol * abs_a.astype(np.float64)
-        margin = 1e-12
-        finite_rhs = np.isfinite(rhs_f)
-        def_near = (~same) & finite_rhs & (diff_f < rhs_f * (1.0 - margin) - margin)
-        def_far = (~same) & finite_rhs & (diff_f > rhs_f * (1.0 + margin) + margin)
-        same = same | def_near
-        uncertain = np.flatnonzero((~same) & (~def_far))
-        if len(uncertain):
-            f_atol = Fraction(atol)
-            rtol_inf = math.isinf(rtol)
-            f_rtol = None if rtol_inf else Fraction(rtol)
-            for idx in uncertain.tolist():
-                d_val = int(exact_diff[idx])
-                r_val = int(abs_a[idx])
-                if rtol_inf:
-                    if r_val > 0 or Fraction(d_val) <= f_atol:
-                        same[idx] = True
-                elif Fraction(d_val) <= f_atol + f_rtol * r_val:
-                    same[idx] = True
-    if same.all():
-        return None
-    differ = ~same
-    n = math.prod(a.shape)
-    masked_diff = np.where(differ, exact_diff, np.uint64(0))
-    at = int(np.argmax(masked_diff))
-    nonzero_ref = differ & (abs_a != 0)
-    if nonzero_ref.any():
-        with np.errstate(divide="ignore", invalid="ignore"):
-            relative = np.where(
-                nonzero_ref,
-                exact_diff.astype(np.float64) / abs_a.astype(np.float64),
-                -1.0,
-            )
-        max_float = float(relative.max())
-        candidates = np.flatnonzero(nonzero_ref & (relative >= max_float * (1.0 - 1e-12)))
-        best_idx = int(candidates[0])
-        best_num = int(exact_diff[best_idx])
-        best_den = int(abs_a[best_idx])
-        for idx in candidates[1:].tolist():
-            cand_num = int(exact_diff[idx])
-            cand_den = int(abs_a[idx])
-            if cand_num * best_den > best_num * cand_den:
-                best_idx = idx
-                best_num = cand_num
-                best_den = cand_den
-        rel_at = best_idx
-        max_rel = float(best_num / best_den)
-    else:
-        rel_at = int(np.argmax(differ))
-        max_rel = 0.0
-    return {
-        "elements_differing": int(differ.sum()),
-        "of": n,
-        "max_abs_diff": int(exact_diff[at]),
-        "max_rel_diff": _number(max_rel),
-        "at": _index(at, a.shape),
-        "values": [int(raw_a[at]), int(raw_b[at])],
-        "max_rel_at": _index(rel_at, a.shape),
-        "max_rel_values": [int(raw_a[rel_at]), int(raw_b[rel_at])],
-    }
-
-
-def _float_near(x: np.ndarray, y: np.ndarray, tolerance: Tolerance) -> np.ndarray:
-    """Overflow-safe `|x - y| <= atol + rtol * |x|` on finite elements."""
-    both_finite = np.isfinite(x) & np.isfinite(y)
-    atol, rtol = tolerance.atol, tolerance.rtol
-    if math.isinf(atol):
-        return both_finite
-    if math.isinf(rtol):
-        return both_finite & ((x != 0) | (np.abs(y) <= atol))
-    with np.errstate(invalid="ignore", over="ignore"):
-        raw_gap = np.abs(x - y)
-        rhs = atol + rtol * np.abs(x)
-        direct = both_finite & np.isfinite(raw_gap) & np.isfinite(rhs) & (raw_gap <= rhs)
-        need_scale = both_finite & (~np.isfinite(raw_gap) | ~np.isfinite(rhs))
-        if not need_scale.any():
-            return direct
-        scale = np.where(need_scale, np.maximum(np.maximum(np.abs(x), np.abs(y)), 1.0), 1.0)
-        scaled_gap = np.abs(x / scale - y / scale)
-        scaled_rhs = (atol / scale) + rtol * np.abs(x / scale)
-        return direct | (need_scale & (scaled_gap <= scaled_rhs))
-
-
-def _size_mismatch(array: _Array) -> dict[str, Any] | None:
-    """Whether one saved output holds fewer (or more) bytes than it declares.
-
-    Two runs truncated the same way agree bit for bit, so equality alone cannot say the
-    output is whole: the bytes on disk must match both the helper's declared `bytes` and
-    the length the declared shape and dtype imply.
-    """
-    kind = _dtype_of(array.dtype)
-    expected = math.prod(array.shape) * kind.itemsize if kind is not None else None
-    actual = len(array.raw)
-    if (array.nbytes is not None and actual != array.nbytes) or (
-        expected is not None and actual != expected
-    ):
-        return {
-            "size_mismatch": {
-                "bytes_actual": actual,
-                "bytes_declared": array.nbytes,
-                "bytes_expected": expected,
-                "dtype": array.dtype,
-                "shape": list(array.shape),
-            }
-        }
-    return None
-
-
-def _difference(a: _Array, b: _Array, tolerance: Tolerance | None) -> dict[str, Any] | None:
-    """None when equal: bit for bit, or within the tolerance. Otherwise where and by how much.
-
-    `a` is the reference output and `b` is the output being checked against it, so both the
-    relative tolerance bound and the reported relative difference scale by `|a|`.
-    """
-    for array in (a, b):
-        if (bad := _size_mismatch(array)) is not None:
-            return bad
-    if (a.dtype, a.shape) != (b.dtype, b.shape) or len(a.raw) != len(b.raw):
-        return {"dtype": [a.dtype, b.dtype], "shape": [list(a.shape), list(b.shape)]}
-    if a.raw == b.raw:
-        return None
-    n = math.prod(a.shape)
-    same = (
-        np.frombuffer(a.raw, np.uint8).reshape(n, -1)
-        == np.frombuffer(b.raw, np.uint8).reshape(n, -1)
-    ).all(axis=1)
-    kind = _dtype_of(a.dtype)
-    if kind is not None and kind.kind in "iu" and kind.itemsize >= 8:
-        return _int64_difference(a, b, kind, same, tolerance)
-    x, y = _values(a), _values(b)
-    if tolerance and x is not None and y is not None:
-        same |= _float_near(x, y, tolerance) | (np.isnan(x) & np.isnan(y))
-    if same.all():
-        return None
-    differ = ~same
-    found: dict[str, Any] = {"elements_differing": int(differ.sum()), "of": n}
-    if (
-        x is None or y is None
-    ):  # a type numpy cannot read: compared bit for bit, any tolerance aside
-        at = int(np.argmax(differ))
-        return {**found, "first_at": _index(at, a.shape), "compared": "bytes"}
-    both_finite = np.isfinite(x) & np.isfinite(y)
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        raw_gap = np.abs(x - y)
-        gap = np.where(differ, np.where(both_finite, raw_gap, np.inf), 0.0)
-        gap = np.nan_to_num(gap, nan=np.inf, posinf=np.inf, neginf=np.inf)
-        scale_rel = np.where(both_finite & (x != 0), np.maximum(np.abs(x), np.abs(y)), 1.0)
-        scaled_rel = np.abs(x / scale_rel - y / scale_rel) / np.abs(x / scale_rel)
-        direct_rel = np.where(x != 0, raw_gap / np.abs(x), 0.0)
-        finite_rel = np.where(x == 0, 0.0, np.where(np.isfinite(raw_gap), direct_rel, scaled_rel))
-        relative = np.where(differ, np.where(both_finite, finite_rel, np.inf), 0.0)
-        relative = np.nan_to_num(relative, nan=np.inf, posinf=np.inf, neginf=np.inf)
-    at = int(np.argmax(np.where(differ, gap, -1.0)))
-    rel_at = int(np.argmax(np.where(differ, relative, -1.0)))
-    return {
-        **found,
-        "max_abs_diff": _number(gap[at]),
-        "max_rel_diff": _number(relative[rel_at]),
-        "at": _index(at, a.shape),
-        "values": [_number(x[at]), _number(y[at])],
-        "max_rel_at": _index(rel_at, a.shape),
-        "max_rel_values": [_number(x[rel_at]), _number(y[rel_at])],
-    }
-
-
-def _degenerate_kind(array: _Array) -> str | None:
-    """Return `'all_zero'` or `'all_nan'` for a non-empty degenerate tensor, else None."""
-    n = math.prod(array.shape)
-    raw = array.raw
-    if n <= 0 or not raw:
-        return None
-    if raw[0] == 0 and raw.count(0) == len(raw):
-        return "all_zero"
-    if array.dtype in ("torch.float8_e4m3fn", "torch.float8_e5m2"):
-        if len(raw) != n:
-            return None
-        mag0 = raw[0] & 0x7F
-        nan_ok = (mag0 == 0x7F) if array.dtype == "torch.float8_e4m3fn" else (mag0 > 0x7C)
-        if mag0 != 0 and not nan_ok:
-            return None
-        mag = np.frombuffer(raw, dtype=np.uint8) & np.uint8(0x7F)
-        if mag0 == 0:
-            return "all_zero" if bool((mag == 0).all()) else None
-        is_nan = (mag == 0x7F) if array.dtype == "torch.float8_e4m3fn" else (mag > 0x7C)
-        return "all_nan" if bool(is_nan.all()) else None
-    is_bf16 = array.dtype == "torch.bfloat16"
-    kind = None if is_bf16 else _dtype_of(array.dtype)
-    elem_size = 2 if is_bf16 else (kind.itemsize if kind is not None and kind.kind == "f" else 0)
-    if not elem_size or len(raw) != n * elem_size:
-        return None
-    first_vals = _values(_Array(raw[:elem_size], array.dtype, (1,)))
-    if first_vals is None or not len(first_vals):
-        return None
-    first_val = float(first_vals[0])
-    if first_val == 0.0:
-        vals = _values(array)
-        return "all_zero" if vals is not None and bool(np.all(vals == 0.0)) else None
-    if math.isnan(first_val):
-        view = np.frombuffer(raw, dtype=np.dtype(f"V{elem_size}"))
-        if bool(np.all(view == view[0])):
-            return "all_nan"
-        vals = _values(array)
-        return "all_nan" if vals is not None and bool(np.all(np.isnan(vals))) else None
-    return None
-
-
-def _index(flat: int, shape: tuple[int, ...]) -> list[int]:
-    return [int(i) for i in np.unravel_index(flat, shape)] if shape else []
-
-
-def _number(value: int | float) -> int | float | str:
-    """An int or float JSON can hold: inf and nan as text, exact ints preserved."""
-    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
-        return int(value)
-    value = float(value)
-    return value if math.isfinite(value) else str(value)

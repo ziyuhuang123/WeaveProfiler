@@ -182,6 +182,26 @@ def test_runs_of_the_original_that_differ_are_the_users_to_judge(tmp_path):
     assert problem.where == "run.json:/tolerance" and problem.measured["at"] == [2, 3]
 
 
+def test_each_saved_output_is_read_once_per_name_not_once_per_question(tmp_path, monkeypatch):
+    """The run-to-run comparison and the stateful-call agreement check ask about the same
+    saved files. An output can be hundreds of megabytes, so each is read from disk once
+    per name, and the answer is unchanged."""
+    found = evidence(tmp_path)
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def counting(self):
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    result = checks.output(found)
+    assert result.passed
+    twice = sorted({p.name for p in reads if reads.count(p) > 1})
+    assert twice == [], f"read more than once: {twice}"
+    assert len(reads) == 6  # two original runs x two calls, plus the instrumented run
+
+
 def test_outputs_flipping_between_two_results_are_not_called_stateful(tmp_path):
     """UI 1.6: a kernel jumping between two results (AMD MegaMoE) must not be
     taken for a stateful call; that needs both runs to agree call for call."""
