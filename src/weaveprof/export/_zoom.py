@@ -45,6 +45,8 @@ from weaveprof.export._panel_b import (
     _places,
 )
 from weaveprof.export._typography import (
+    DEFAULT_LABELS,
+    Labels,
     _build_warp_rows,
     _format_binned_row_ranges,
     _format_duration_us,
@@ -82,6 +84,7 @@ def _one_cta_zoom(
     reason: str,
     selection: str,
     async_analysis: "_AsyncAnalysis | None" = None,
+    labels: Labels = DEFAULT_LABELS,
 ) -> Panel:
     """Panel D: isolated single-CTA micro-zoom over `[z0, z1]`."""
     n = timeline.warps_per_cta
@@ -111,7 +114,8 @@ def _one_cta_zoom(
     explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=n)
     rows_list, row_roles_list, unobs_set, _ = _build_warp_rows(
         timeline, probe, [cta], explicit, bars, strips,
-        row_offset=0, cta_prefix=None, active_rows=cta_active_rows,
+        row_offset=0, cta_prefix=None, active_rows=cta_active_rows, lane=labels.lane_token,
+        lane_names=labels.lane_names,
     )
     window_drawn_rows: set[int] = set(bars["row"].tolist()) if len(bars) else set()
     if len(ticks):
@@ -146,15 +150,19 @@ def _one_cta_zoom(
         and not (w in explicit and _is_explicit_idle(explicit[w]))
     }
 
-    title = f"(D) Micro-Zoom: CTA {cta} on SM {sm} ({_format_span_us(z0, z1)} · {reason})"
+    title = (
+        f"(D) Micro-Zoom: {labels.block} {cta} on {labels.unit} {sm} "
+        f"({_format_span_us(z0, z1)} · {reason})"
+    )
     x_label = (
-        f"Zoomed time (µs) — sub-CTA slice of {_format_duration_us(cta_dur_us)} CTA {cta}"
+        f"Zoomed time (µs) — sub-{labels.block} slice of {_format_duration_us(cta_dur_us)} "
+        f"{labels.block} {cta}"
         if is_sub_cta
-        else "Zoomed time (µs) — isolated single-CTA detail"
+        else f"Zoomed time (µs) — isolated single-{labels.block} detail"
     )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=zoom_span, kind="zoom",
-        async_strips=strips, y_label=f"SM {sm} zoom", x_label=x_label,
+        async_strips=strips, y_label=f"{labels.unit} {sm} zoom", x_label=x_label,
         zoom_span=zoom_span, zoom_cta=int(cta), zoom_reason=reason, zoom_selection=selection,
         unobserved_rows=frozenset(unobs_set), idle_in_window_rows=frozenset(idle_in_window_set),
         n_slots=1, slot_size=0, panel_sm=int(sm), cta_count=1, row_roles=tuple(row_roles_list),
@@ -212,6 +220,7 @@ def _cap_to_iters(
     max_iters: int = ZOOM_CAP_ITERS,
     prefer_steady: bool = False,
     anchor_time: float | None = None,
+    block: str = "CTA",
 ) -> tuple[int, tuple[float, float], str, str]:
     """Slice a bounded-iteration window anchored on interior peak wait or steady-state midpoint."""
     n_it = len(its)
@@ -238,11 +247,11 @@ def _cap_to_iters(
                 else "persistent-kernel peak-wait window"
             )
         else:
-            prefix = base_label or "peak-wait CTA"
+            prefix = base_label or f"peak-wait {block}"
             reason = (
-                f"{prefix}, sub-CTA {cap}-iter slice"
+                f"{prefix}, sub-{block} {cap}-iter slice"
                 if identified_iters
-                else f"{prefix}, sub-CTA dense slice"
+                else f"{prefix}, sub-{block} dense slice"
             )
         selection = "peak_wait_window"
     elif anchor_time is not None:
@@ -254,11 +263,11 @@ def _cap_to_iters(
                 else "persistent-kernel crushed-subphase window"
             )
         else:
-            prefix = base_label or "selected CTA"
+            prefix = base_label or f"selected {block}"
             reason = (
-                f"{prefix}, sub-CTA {cap}-iter slice"
+                f"{prefix}, sub-{block} {cap}-iter slice"
                 if identified_iters
-                else f"{prefix}, sub-CTA dense slice"
+                else f"{prefix}, sub-{block} dense slice"
             )
         selection = "crushed_subphase_window"
     else:
@@ -270,11 +279,11 @@ def _cap_to_iters(
                 else "persistent-kernel steady-state window"
             )
         else:
-            prefix = base_label or "selected CTA"
+            prefix = base_label or f"selected {block}"
             reason = (
-                f"{prefix}, sub-CTA {cap}-iter slice"
+                f"{prefix}, sub-{block} {cap}-iter slice"
                 if identified_iters
-                else f"{prefix}, sub-CTA dense slice"
+                else f"{prefix}, sub-{block} dense slice"
             )
         selection = "steady_state_window"
 
@@ -320,6 +329,7 @@ def _pick_micro_zoom_window(
     window: tuple[float, float],
     zoom_window: tuple[float, float] | None = None,
     plot_width_px: float = 2400.0,
+    labels: Labels = DEFAULT_LABELS,
 ) -> tuple[tuple[int, tuple[float, float], str, str] | None, str | None]:
     """Deterministically choose `(cta_id, (z0, z1), reason, selection)` for Panel D."""
     on_sm = ctas[ctas["sm"] == sm]
@@ -331,7 +341,7 @@ def _pick_micro_zoom_window(
         span_z = (float(zoom_window[0]), float(zoom_window[1]))
         return (cta_id, span_z, "explicit window", "explicit"), None
     if not len(on_sm) or x_span <= 0.0:
-        return None, "no CTAs on representative SM"
+        return None, f"no {labels.block}s on representative {labels.unit}"
 
     wpc = max(1, timeline.warps_per_cta)
     sm_ctas = {int(c) for c in on_sm["cta"].tolist()}
@@ -520,6 +530,7 @@ def _pick_micro_zoom_window(
                 c_id, c_e, its, waits, window,
                 identified_iters=is_ident, is_persistent=is_persistent,
                 base_label=base_label, max_iters=k_slice, prefer_steady=True,
+                block=labels.block,
             )
             if _overlaps_crushed(cand[1]):
                 return cand
@@ -528,7 +539,7 @@ def _pick_micro_zoom_window(
                 c_id, c_e, its, waits, window,
                 identified_iters=is_ident, is_persistent=is_persistent,
                 base_label=base_label, max_iters=k_slice, prefer_steady=True,
-                anchor_time=c_starts[len(c_starts) // 2],
+                anchor_time=c_starts[len(c_starts) // 2], block=labels.block,
             )
             if _overlaps_crushed(cand2[1]):
                 return cand2
@@ -538,7 +549,7 @@ def _pick_micro_zoom_window(
             c_id, c_e, c_starts, waits, window,
             identified_iters=True, is_persistent=is_persistent,
             base_label=base_label, max_iters=k_crushed, prefer_steady=True,
-            anchor_time=c_starts[len(c_starts) // 2],
+            anchor_time=c_starts[len(c_starts) // 2], block=labels.block,
         )
 
     def _still_crushed_at_full_cta(c_id: int, c_s: float, c_e: float) -> bool:
@@ -550,7 +561,7 @@ def _pick_micro_zoom_window(
 
     cands = _collect_cands(0.4) or _collect_cands(0.0)
     if not cands:
-        return None, "no candidate CTA with sufficient events"
+        return None, f"no candidate {labels.block} with sufficient events"
 
     if len(cands) >= 2:
         plateau = _steady_state_interval(ctas, window)
@@ -576,11 +587,14 @@ def _pick_micro_zoom_window(
             chosen = max(
                 pool, key=lambda it: (w_ratios[it[0]], -abs(0.5 * (it[1] + it[2]) - mid_t), -it[0])
             )
-            reason, selection = "peak-wait CTA", "peak_wait"
+            reason, selection = f"peak-wait {labels.block}", "peak_wait"
         else:
             ordered = sorted(pool, key=lambda it: (it[2] - it[1], it[0]))
             chosen = ordered[len(ordered) // 2]
-            reason = "steady-state p50 CTA" if steady_cands else "median-duration CTA"
+            reason = (
+                f"steady-state p50 {labels.block}" if steady_cands
+                else f"median-duration {labels.block}"
+            )
             selection = "steady_state_p50" if steady_cands else "median_duration"
 
         c_id, c_s, c_e, its, is_ident = chosen
@@ -596,9 +610,13 @@ def _pick_micro_zoom_window(
             return _cap_to_iters(
                 c_id, c_e, its, _cta_waits(c_id), window,
                 identified_iters=is_ident, is_persistent=False, base_label=reason,
+                block=labels.block,
             ), None
         if (c_e - c_s) > 0.75 * x_span and not folded:
-            return None, "selected CTA spans >75% of kernel without enough iterations to slice"
+            return None, (
+                f"selected {labels.block} spans >75% of kernel "
+                "without enough iterations to slice"
+            )
         pad = min(0.05, (c_e - c_s) * 0.04) if (c_e - c_s) < 1.0 else max(0.05, (c_e - c_s) * 0.04)
         span_c = (max(window[0], c_s - pad), min(window[1], c_e + pad))
         return (c_id, span_c, reason, selection), None
@@ -609,17 +627,19 @@ def _pick_micro_zoom_window(
         (c_e - c_s) > 0.70 * x_span or _still_crushed_at_full_cta(c_id, c_s, c_e)
     ):
         return _slice_crushed_window(
-            c_id, c_e, its, is_ident, is_persistent=is_persistent, base_label="selected CTA"
+            c_id, c_e, its, is_ident, is_persistent=is_persistent,
+            base_label=f"selected {labels.block}",
         ), None
     if len(its) > ZOOM_SINGLE_CTA_CAP_THRESHOLD:
         return _cap_to_iters(
             c_id, c_e, its, _cta_waits(c_id), window,
-            identified_iters=is_ident, is_persistent=is_persistent, base_label="selected CTA",
+            identified_iters=is_ident, is_persistent=is_persistent,
+            base_label=f"selected {labels.block}", block=labels.block,
         ), None
     if (c_e - c_s) <= 0.70 * x_span:
         pad = min(0.05, (c_e - c_s) * 0.04) if (c_e - c_s) < 1.0 else max(0.05, (c_e - c_s) * 0.04)
         span_c = (max(window[0], c_s - pad), min(window[1], c_e + pad))
-        return (c_id, span_c, "active CTA window", "active_cta"), None
+        return (c_id, span_c, f"active {labels.block} window", "active_cta"), None
     burst = (its[-1] - its[0]) if its else 0.0
     if 0.0 < burst <= 0.65 * x_span:
         pad = burst * 0.04
@@ -628,9 +648,10 @@ def _pick_micro_zoom_window(
     if len(its) > ZOOM_CAP_ITERS:
         return _cap_to_iters(
             c_id, c_e, its, _cta_waits(c_id), window,
-            identified_iters=is_ident, is_persistent=is_persistent, base_label="selected CTA",
+            identified_iters=is_ident, is_persistent=is_persistent,
+            base_label=f"selected {labels.block}", block=labels.block,
         ), None
-    return None, "single CTA already fills window without >32 iterations"
+    return None, f"single {labels.block} already fills window without >32 iterations"
 
 
 def _draw_warp_panel(

@@ -10,6 +10,7 @@ Each record gets its fields from the change that first produces one.
 """
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,10 @@ class RunPlan:
     # The collector's markers: before call `first` and after call `last` (counted from 1).
     mark_calls: tuple[int, int] | None = None
     buffer_bytes: int | None = None  # size of the record buffer; None for the original build
+    # Which target-process helper backend maps the record buffer and drives the device
+    # runtime. "default" is the fixed-address driver core; a platform may name another
+    # (e.g. a dynamically loaded device-runtime core). The runner writes it into plan.json.
+    backend: str = "default"
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,12 @@ class HardwareData:
     samples: dict[int, Any]
     uuids: dict[int, str]  # physical index -> the device's UUID, to match a process's device
     missing: tuple[str, ...]  # curves of the description that the collection did not have
+    # "time_series": high-frequency sampled curves on a shared clock; "per_dispatch":
+    # one aggregate metric row per kernel dispatch (never a fabricated high-frequency series).
+    resolution: str = "time_series"
+    # Optional independent launch -> dispatch_id map keyed by (device_index, start_ns, end_ns)
+    # on the collector's clock, for collectors whose sample rows carry a `dispatch_id` column.
+    launch_dispatch_ids: Mapping[tuple[int, int, int], int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -202,8 +213,10 @@ class Instance:
     file: Path
     name: str  # the full name the compiled file and the collector's trace use
     arch: str | None  # the architecture this code is for; None if the file does not say
-    registers: int  # per thread
-    shared: int  # static shared memory per CTA, in bytes; what the launch adds is not in it
+    registers: int | None  # per thread; None when the toolchain reports no allocation
+    # Static shared memory per CTA, in bytes; what the launch adds is not in it. None
+    # when the toolchain reports no reservation - never a 0 standing in for "unmeasured".
+    shared: int | None
     instructions: dict[str, int]  # how many of each instruction, by mnemonic without modifiers
     probes: frozenset[int]  # the tags its probes store (empty in a build without probes)
     # Every instruction, in order, as far as the spill flags need it. Empty when the

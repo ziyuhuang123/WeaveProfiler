@@ -520,6 +520,7 @@ def launch(
             else:
                 frequency_hz = valid_override or platform.metric_frequency_hz
         orig_env = dict(os.environ)
+        extra_env = _collector_environment(vendor, orig_env)
         restore = _prologue("from weaveprof import capture; capture._restore_env()")
         if elevate:
             env_file = raw_dir / ENV_FILE
@@ -536,7 +537,9 @@ def launch(
                 "--",
                 *command,
             ]
-            collector_env = {k: v for k, v in orig_env.items() if k != "TMPDIR"}
+            collector_env = {
+                k: v for k, v in (orig_env | extra_env).items() if k != "TMPDIR"
+            }
         else:
             tmpdir_flags = (
                 ["--tmpdir", orig_env["TMPDIR"]] if "TMPDIR" in orig_env else ["--unset-tmpdir"]
@@ -550,7 +553,7 @@ def launch(
                 "--",
                 *command,
             ]
-            collector_env = {**orig_env, "TMPDIR": str(scratch.path)}
+            collector_env = {**orig_env, **extra_env, "TMPDIR": str(scratch.path)}
         seen = {
             "visible_devices": orig_env.get(vendor.devices_variable),
             "hardware_devices": devices,
@@ -587,6 +590,24 @@ def _restore_env(argv: Sequence[str] | None = None) -> NoReturn:
     env = json.loads(path.read_text())
     path.unlink()
     os.execvpe(command[0], command, injected(env, os.environ, options["--keep"].split(",")))
+
+
+def _collector_environment(vendor: Any, env: Mapping[str, str]) -> dict[str, str]:
+    """The vendor's optional extra collector variables; {} when it declares none.
+
+    A vendor that does not implement the hook keeps the environment it already has,
+    and an answer that is not a mapping of strings is ignored rather than exec'd.
+    """
+    hook = getattr(vendor, "collector_environment", None)
+    if not callable(hook):
+        return {}
+    answer = hook(env)
+    if not isinstance(answer, Mapping):
+        return {}
+    return {
+        str(k): str(v) for k, v in answer.items()
+        if isinstance(k, str) and isinstance(v, str) and k != "TMPDIR"
+    }
 
 
 def injected(

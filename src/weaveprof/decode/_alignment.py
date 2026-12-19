@@ -47,6 +47,126 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
     return float(np.median(positive)) if len(positive) else None
 
 
+_PER_DISPATCH_IDENTITY = ("device", "dispatch_id")
+
+
+# Columns that name a row, never a metric: a finite pid or end_time is not a
+# measurement of the kernel, and must not make an all-NaN capture look sampled.
+_HARDWARE_METADATA = frozenset({"time", "pid", "end_time", "dispatch_id", "correlation_id"})
+
+
+_PER_DISPATCH_METADATA = _HARDWARE_METADATA | {"device"}
+
+
+def _metric_columns(
+    names: tuple[str, ...], reference_columns: Collection[str]
+) -> tuple[list[str], list[str], tuple[str, ...]]:
+    """Separate real metric curves from row-identity metadata and static references."""
+    curve_names = [name for name in names if name not in _PER_DISPATCH_METADATA]
+    ref_set = set(reference_columns)
+    sampled_names = [name for name in curve_names if name not in ref_set]
+    ref_in_curves = tuple(name for name in curve_names if name in ref_set)
+    return curve_names, sampled_names, ref_in_curves
+
+
+def _align_per_dispatch(
+    window_ns: tuple[int, int] | None,
+    samples: np.ndarray | None,
+    block: dict[str, Any],
+    *,
+    reference_columns: Collection[str] = (),
+    expected_dispatch_id: int | None = None,
+    expected_device: int | None = None,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Place the per-dispatch rows that really belong to the profiled launch.
+
+    A per-dispatch collector reports each launch's utilization as a single summary row,
+    not a high-frequency time series. Only rows inside the target window are this
+    launch's: a row outside it measures another launch and is refused, never moved onto
+    this kernel's axis. Rows that carry `device` or `dispatch_id` columns must both agree
+    internally and match an independent expected identity supplied by the caller - a
+    unique but unverified or wrong identity is still another launch. Reference columns
+    and row-identity metadata never satisfy the finite-measurement check. What is kept
+    stays discrete; nothing is interpolated into a fake curve.
+    """
+    block["resolution"] = "per_dispatch"
+    if samples is None or not len(samples):
+        block["why"] = "no per-dispatch hardware metrics for this GPU"
+        return None, block
+    if window_ns is None:
+        block["why"] = "the profiled launch is not in the collector's trace"
+        return None, block
+    start, end = int(window_ns[0]), int(window_ns[1])
+    times = np.asarray(samples["time"], dtype=np.int64)
+    inside = (times >= start) & (times <= end)
+    block["samples_total"] = int(len(times))
+    block["samples_out_of_window"] = int((~inside).sum())
+    if not inside.any():
+        block["why"] = (
+            f"not collected: none of the {len(times)} per-dispatch rows falls in the "
+            f"kernel's window ({start} to {end} ns on the collector's clock)"
+        )
+        block["samples_in_window"] = 0
+        block["not_collected"] = True
+        return None, block
+    kept = samples[inside]
+    names = samples.dtype.names or ()
+    expected = {"device": expected_device, "dispatch_id": expected_dispatch_id}
+    present_values: dict[str, int] = {}
+    for column in _PER_DISPATCH_IDENTITY:
+        want = expected[column]
+        if column not in names:
+            if want is not None:
+                block["why"] = (
+                    f"the rows in the window carry no {column} column to verify "
+                    f"the profiled launch's {want}: the launch is not identified"
+                )
+                block["alignment_confidence"] = "rejected"
+                return None, block
+            continue
+        values = sorted({int(v) for v in kept[column].tolist()})
+        if len(values) != 1:
+            block["why"] = (
+                f"ambiguous per-dispatch identity: the {len(values)} rows in the window "
+                f"name different {column} values {values}: the launch is not identified"
+            )
+            block["alignment_confidence"] = "rejected"
+            return None, block
+        block[column] = values[0]
+        present_values[column] = values[0]
+        if want is not None and values[0] != want:
+            block["why"] = (
+                f"the rows in the window name {column} {values[0]}, not the profiled "
+                f"launch's {want}: another launch's metrics are never placed on this kernel"
+            )
+            block["alignment_confidence"] = "rejected"
+            return None, block
+    for column, value in present_values.items():
+        if expected[column] is None:
+            block["why"] = (
+                f"the rows in the window carry {column} {value}, but no independent "
+                f"target launch {column} was supplied to verify it: the launch is not identified"
+            )
+            block["alignment_confidence"] = "rejected"
+            return None, block
+    aligned = kept.copy()
+    aligned["time"] = times[inside] - start
+    curve_names, sampled_names, ref_in_curves = _metric_columns(names, reference_columns)
+    if ref_in_curves:
+        block["_reference_curves"] = ref_in_curves
+    if not sampled_names or not any(np.isfinite(aligned[n]).any() for n in sampled_names):
+        block["why"] = "not collected: per-dispatch metric values are all NaN"
+        block["not_collected"] = True
+        return None, block
+    block.update(
+        available=True,
+        samples_in_window=int(len(aligned)),
+        alignment_confidence="ok",
+        curves={n: _curve_stats(aligned[n]) for n in curve_names},
+    )
+    return aligned, block
+
+
 def align_hardware(
     timeline: Timeline,
     window_ns: tuple[int, int] | None,
@@ -54,6 +174,9 @@ def align_hardware(
     source: str,
     *,
     reference_columns: Collection[str] = (),
+    resolution: str = "time_series",
+    expected_dispatch_id: int | None = None,
+    expected_device: int | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -69,9 +192,18 @@ def align_hardware(
     alignment skew), then duration agreement is checked against `ALIGN_LIMIT_PCT` (1%,
     `confidence="ok"`) or the short-kernel joint tolerance (`<= ALIGN_RELAXED_LIMIT_PCT`
     and `<= max(ALIGN_PERIOD_FACTOR * sample_period, ALIGN_ABS_FLOOR_NS)`,
-    `confidence="low"`). Nothing is stretched, only moved.
+    `confidence="low"`). Nothing is stretched, only moved. When the caller knows the
+    profiled launch's dispatch id or device, rows naming a different one are rejected
+    (`confidence="rejected"`) rather than placed on this kernel's axis.
     """
     block: dict[str, Any] = {"available": False, "source": source}
+    if resolution == "per_dispatch":
+        return _align_per_dispatch(
+            window_ns, samples, block,
+            reference_columns=reference_columns,
+            expected_dispatch_id=expected_dispatch_id,
+            expected_device=expected_device,
+        )
     if samples is None:
         block["why"] = "no hardware samples for this GPU"
         return None, block
@@ -113,10 +245,30 @@ def align_hardware(
         block["samples_in_window"] = 0
         block["not_collected"] = True  # treated the same as a GPU with no metrics at all (code 2)
         return None, block
-    curve_names = [name for name in (samples.dtype.names or ()) if name != "time"]
-    ref_set = set(reference_columns)
-    sampled_names = [name for name in curve_names if name not in ref_set]
-    if ref_in_curves := tuple(name for name in curve_names if name in ref_set):
+    for column, expected in (
+        ("dispatch_id", expected_dispatch_id), ("device", expected_device),
+    ):
+        if expected is None:
+            continue
+        if column not in (samples.dtype.names or ()):
+            block["alignment_confidence"] = "rejected"
+            block["why"] = (
+                f"the samples in the window carry no {column} column to verify "
+                f"the profiled launch's {expected}: the launch is not identified"
+            )
+            return None, block
+        values = sorted({int(v) for v in samples[column][inside].tolist()})
+        if len(values) != 1 or values[0] != expected:
+            block["alignment_confidence"] = "rejected"
+            block["why"] = (
+                f"the samples in the window name {column} {values}, not the profiled "
+                f"launch's {expected}: another launch's metrics are never placed on this kernel"
+            )
+            return None, block
+    curve_names, sampled_names, ref_in_curves = _metric_columns(
+        samples.dtype.names or (), reference_columns
+    )
+    if ref_in_curves:
         block["_reference_curves"] = ref_in_curves
     if not sampled_names or not any(
         np.isfinite(samples[name][inside]).any() for name in sampled_names
@@ -165,6 +317,9 @@ def align_hardware(
             f"(<= {abs_tol_ns:.0f} ns and <= {ALIGN_RELAXED_LIMIT_PCT:g}%)"
         )
     block["curves"] = {name: _curve_stats(aligned[name]) for name in curve_names}
+    block["curve_sampling"] = {
+        name: _curve_sampling(aligned["time"], aligned[name]) for name in curve_names
+    }
     return aligned, block
 
 
@@ -432,3 +587,19 @@ def _curve_stats(values: np.ndarray) -> dict[str, float] | None:
     # description's business, not this module's.
     _at_most(mean, peak, "a curve's mean is above its own peak")
     return {"mean": mean, "peak": peak}
+
+
+def _curve_sampling(times: np.ndarray, values: np.ndarray) -> dict[str, Any]:
+    """How many points of this curve are real measurements, and the period they came at.
+
+    Sensors of different rates share one timestamp grid, so a curve's own rate is the
+    spacing of its own finite points - never the grid's, which is the fastest sensor's.
+    """
+    ok = np.isfinite(values)
+    found: dict[str, Any] = {"samples": int(ok.sum())}
+    if int(ok.sum()) >= 2:
+        period = float(np.median(np.diff(np.sort(times[ok].astype(np.int64)))))
+        if period > 0:
+            found["period_ns"] = round(period, 1)
+            found["rate_hz"] = int(round(1e9 / period))
+    return found

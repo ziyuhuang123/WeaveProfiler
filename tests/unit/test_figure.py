@@ -72,6 +72,62 @@ def test_every_sm_has_a_row_with_its_ctas():
     assert panel.span == (0.0, 0.6)  # µs
 
 
+def test_vendor_neutral_labels_replace_sm_warp_and_cta_wording():
+    labels = figure.Labels("AI Core", "Subcore", "Block")
+    panels = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), labels=labels)
+    every_sm, one_sm = panels[0], panels[1]
+    assert every_sm.rows == ("AI Core 0", "AI Core 1", "AI Core 2")
+    assert every_sm.y_label == "Physical AI Core (3)"
+    assert one_sm.y_label == "AI Core 1 Subcore"
+    assert one_sm.rows == ("Subcore 00 · unobserved",)
+    assert one_sm.title == "(C) AI Core 1 · Block 3 — 1 Subcores"
+    assert "median-duration Block 3 of 3 on this AI Core" in one_sm.x_label
+    joined = " ".join([every_sm.title, one_sm.title, one_sm.x_label, *one_sm.rows])
+    assert "AI Core" in joined and "Subcore" in joined
+    assert "SM" not in joined and "warp" not in joined and "CTA" not in joined
+
+
+def test_heterogeneous_units_get_one_row_per_family_and_a_count_breakdown():
+    labels = figure.Labels(
+        "AI Core", "Subcore", "Block",
+        unit_groups=(("AIC", 2, 0), ("AIV", 4, 2)), lane_names=("AIC", "AIV 0", "AIV 1"),
+    )
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), 3, labels=labels)[0]
+    assert panel.rows == ("AIC 00", "AIC 01", "AIV 00")
+    assert "(B) 3 of 3 AI Cores (2 AIC + 4 AIV) ran a Block" in panel.title
+    assert panel.y_label == "Physical AI Core (3)"
+
+
+def test_named_lanes_replace_the_warp_numbers_in_every_warp_panel():
+    labels = figure.Labels("AI Core", "Subcore", "Block", lane_names=("AIC", "AIV 0", "AIV 1"))
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    panels = figure.layout(t, PROBE, export.select([t], Selection(None, None)), labels=labels)
+    assert panels[1].rows[0].startswith("AIC · ")
+    assert panels[1].rows[1].startswith("AIV 0 · ")
+
+
+def test_clock_strip_speaks_the_devices_unit_name():
+    hw = np.zeros(3, dtype=[
+        ("time", "<i8"), ("sm_clock_mhz", "<f8"), ("sm_clock_max_mhz", "<f8"),
+    ])
+    hw["time"] = [0, 10_000_000, 20_000_000]
+    hw["sm_clock_mhz"] = [800.0, 1850.0, 1850.0]
+    hw["sm_clock_max_mhz"] = 1850.0
+    curve = figure._prepare_clock_strip(hw, span=(0.0, 20.0), unit_name="AI Core")
+    assert curve is not None and curve.short == "AI Core Clock"
+    assert curve.peak == 1850.0
+    assert figure._prepare_clock_strip(hw, span=(0.0, 20.0)).short == "SM Clock"
+
+
+def test_per_dispatch_metrics_are_drawn_as_points_not_a_fabricated_series():
+    hw = np.zeros(2, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
+    hw["time"] = [0, 5_000_000]
+    hw["sm_active_pct"] = [40.0, 60.0]
+    curves = figure._prepare_hardware_curves(hw, span=(0.0, 5.0), markers_only=True)
+    assert curves and all(c.markers_only for c in curves)
+    assert not any(c.markers_only for c in figure._prepare_hardware_curves(hw, span=(0.0, 5.0)))
+
+
 def test_the_sm_panel_shows_every_level_and_omits_redundant_zoom_when_sparse():
     t = decode.timeline_of(two_warps(), 2, PLAN)
     shown = export.select([t], Selection(None, None))
@@ -3103,8 +3159,8 @@ def test_multi_wait_palette_separates_adjacent_waiting_stages_with_neutral_tones
 
 def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth_draw(tmp_path):
     """Verifies three precision invariants:
-    (1) Alternating-NaN rows inside span report exact finite-row count (`3 samples`), while each
-        curve's peak/mean uses only its own finite values;
+    (1) Alternating-NaN rows inside span: each curve reports its OWN finite-point count
+        (`2 samples`), never the grid's row count, while peak/mean use its finite values;
     (2) A column that is all-NaN inside `span=(0, 100)` but has a finite value `99` at `100.001 us`
         is skipped rather than leaking out-of-window values back into Panel A or the summary card;
     (3) Explicit `(0, 20, 0)` zero-depth segments skip depth bar fill and `"0"` labels while still
@@ -3116,7 +3172,7 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
     import matplotlib.figure as mpl_fig
     from matplotlib.collections import PathCollection
 
-    # 1. Three rows at 0, 50, 100 us: tensor & dram each miss 1 distinct row -> 3 finite rows!
+    # 1. Three rows at 0, 50, 100 us: tensor & dram each miss 1 distinct row -> 2 points each.
     hw_alt = np.zeros(
         3, dtype=[("time", "<i8"), ("tensor_active_pct", "<f8"), ("memory_bw_pct", "<f8")]
     )
@@ -3130,8 +3186,8 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
     prep_alt = {
         c.name: c for c in figure._prepare_hardware_curves(hw_alt, curves, span=(0.0, 100.0))
     }
-    assert prep_alt["tensor_active_pct"].sample_count == 3
-    assert prep_alt["memory_bw_pct"].sample_count == 3
+    assert prep_alt["tensor_active_pct"].sample_count == 2
+    assert prep_alt["memory_bw_pct"].sample_count == 2
     assert prep_alt["tensor_active_pct"].peak == pytest.approx(70.0)
     assert prep_alt["tensor_active_pct"].mean == pytest.approx(60.0)
     assert prep_alt["memory_bw_pct"].peak == pytest.approx(50.0)
@@ -3161,12 +3217,12 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
         hardware=hw_alt, curves=curves, hw_freq_hz=20_000,
     )
     card_alt = " | ".join(info_alt["hw_card_texts"])
-    assert "3 samples" in card_alt
+    assert "2 samples" in card_alt
     assert "Tensor Active: peak 70.0%, mean 60.0%" in card_alt
     assert "DRAM BW: peak 50.0%, mean 40.0%" in card_alt
 
-    # 1b. Three rows in span with middle row completely NaN across all columns -> still 3 samples
-    #     (matching decode.py samples_in_window), while peak/mean compute over finite values only.
+    # 1b. Three rows in span with the middle row NaN across all columns: each curve still
+    #     counts only its own 2 measured points, while peak/mean use those finite values.
     hw_mid_nan = np.zeros(
         3, dtype=[("time", "<i8"), ("tensor_active_pct", "<f8"), ("memory_bw_pct", "<f8")]
     )
@@ -3176,8 +3232,8 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
     prep_mid = {
         c.name: c for c in figure._prepare_hardware_curves(hw_mid_nan, curves, span=(0.0, 100.0))
     }
-    assert prep_mid["tensor_active_pct"].sample_count == 3
-    assert prep_mid["memory_bw_pct"].sample_count == 3
+    assert prep_mid["tensor_active_pct"].sample_count == 2
+    assert prep_mid["memory_bw_pct"].sample_count == 2
     assert prep_mid["tensor_active_pct"].peak == pytest.approx(80.0)
     assert prep_mid["tensor_active_pct"].mean == pytest.approx(60.0)
     assert prep_mid["memory_bw_pct"].peak == pytest.approx(60.0)
@@ -3187,7 +3243,7 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
         hardware=hw_mid_nan, curves=curves, hw_freq_hz=20_000,
     )
     card_mid = " | ".join(info_mid["hw_card_texts"])
-    assert "3 samples" in card_mid
+    assert "2 samples" in card_mid
     assert "Tensor Active: peak 80.0%, mean 60.0%" in card_mid
     assert "DRAM BW: peak 60.0%, mean 40.0%" in card_mid
 

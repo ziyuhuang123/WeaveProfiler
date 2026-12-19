@@ -60,6 +60,32 @@ class PlottedCurve:
     peak: float
     mean: float
     sample_count: int = 0
+    markers_only: bool = False  # per-dispatch metrics: discrete points, never a fake series
+    # The rate this curve's own samples really arrived at (Hz), from their timestamps;
+    # None when fewer than two points say nothing about a rate.
+    sample_rate_hz: float | None = None
+
+
+def _measured_rate_hz(times_us: np.ndarray) -> float | None:
+    """The sampling rate these points really arrived at, from their own spacing."""
+    if len(times_us) < 2:
+        return None
+    period_us = float(np.median(np.diff(np.sort(times_us))))
+    return 1e6 / period_us if period_us > 0 else None
+
+
+def _format_rate_hz(rate_hz: float) -> str:
+    return f"{rate_hz / 1000:.0f} kHz" if rate_hz >= 1000 else f"{rate_hz:.0f} Hz"
+
+
+def _distinct_rates(plotted: Sequence[PlottedCurve]) -> list[float]:
+    """The rounded rates the plotted curves were really sampled at, slowest first."""
+    found = {
+        round(float(c.sample_rate_hz))
+        for c in plotted
+        if c.sample_rate_hz is not None and c.sample_rate_hz > 0
+    }
+    return sorted(found)
 
 
 # --- Panel A: hardware curve preparation -------------------------------------
@@ -155,6 +181,7 @@ def _prepare_hardware_curves(
     samples: np.ndarray | None,
     curves: Sequence[Any] = (),
     span: tuple[float, float] | None = None,
+    markers_only: bool = False,
 ) -> list[PlottedCurve]:
     """Select, style and summarize hardware curves, auto-hiding near-zero link curves."""
     if samples is None or not len(samples):
@@ -176,7 +203,6 @@ def _prepare_hardware_curves(
     use_mask = in_win if in_win.any() else np.ones(len(times_us), dtype=bool)
     plot_times = times_us[use_mask]
     win_cols = {n: np.asarray(samples[n], dtype=np.float64)[use_mask] for n in names}
-    window_sample_count = int(len(plot_times))
 
     prepared: list[tuple[int, PlottedCurve]] = []
     for idx, name in enumerate(names):
@@ -184,20 +210,25 @@ def _prepare_hardware_curves(
         finite_mask = np.isfinite(plot_vals)
         if not finite_mask.any():
             continue
-        stat_vals = plot_vals[finite_mask]
-        peak, mean = float(np.max(stat_vals)), float(np.mean(stat_vals))
+        # A curve is drawn through its own measured points only. Sensors of different
+        # rates share one timestamp grid, so a row this sensor did not measure is NaN
+        # here: joining across it would invent points no sensor took.
+        curve_times, stat_vals = plot_times[finite_mask], plot_vals[finite_mask]
+        peak, mean = float(np.nanmax(stat_vals)), float(np.nanmean(stat_vals))
         low = name.lower()
         if ("link_tx" in low or "link_rx" in low) and peak < 0.5:
             continue
         label, short = _normalize_curve_display(name, *meta.get(name, (None, None)))
         color, ls, lw, order = _curve_style(name, idx)
-        disp_t, disp_v = _bin_curve_for_display(plot_times, plot_vals)
+        disp_t, disp_v = _bin_curve_for_display(curve_times, stat_vals)
         prepared.append((
             order,
             PlottedCurve(
                 name=name, label=label, short=short, times_us=disp_t, values=disp_v,
                 color=color, linestyle=ls, linewidth=lw,
-                peak=peak, mean=mean, sample_count=window_sample_count,
+                peak=peak, mean=mean, sample_count=int(finite_mask.sum()),
+                markers_only=markers_only,
+                sample_rate_hz=_measured_rate_hz(curve_times),
             ),
         ))
     prepared.sort(key=lambda item: item[0])
@@ -205,9 +236,9 @@ def _prepare_hardware_curves(
 
 
 def _prepare_clock_strip(
-    samples: np.ndarray | None, span: tuple[float, float] | None = None
+    samples: np.ndarray | None, span: tuple[float, float] | None = None, unit_name: str = "SM"
 ) -> PlottedCurve | None:
-    """The SM clock (MHz) curve for the strip under Panel A, or None when not collected.
+    """The compute-unit clock (MHz) curve for the strip under Panel A, or None when not collected.
 
     `peak` holds the boost reference clock when known (else the observed peak) and `label`
     the summary-card statistics; the reference itself is never invented."""
@@ -239,23 +270,27 @@ def _prepare_clock_strip(
     if ref is not None:
         stats += f" ({100.0 * mean / ref:.0f}% of boost)"
     return PlottedCurve(
-        name=CLOCK_CURVE, label=stats, short="SM Clock", times_us=disp_t, values=disp_mhz,
+        name=CLOCK_CURVE, label=stats, short=f"{unit_name} Clock", times_us=disp_t, values=disp_mhz,
         color=CLOCK_COLOR, linestyle="-", linewidth=1.35,
         peak=ref if ref is not None else peak_raw, mean=mean,
-        sample_count=raw_count,
+        sample_count=raw_count, sample_rate_hz=_measured_rate_hz(times_us),
     )
 
 
 def _draw_clock_strip(
     ax: Any, clock: PlottedCurve, span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, has_ref: bool = False,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, unit_name: str = "SM",
+    mixed_rates: bool = False,
 ) -> None:
-    """Compact SM clock strip sharing Panel A's time axis, with the boost reference dashed."""
+    """Compact clock strip sharing Panel A's time axis, with the boost reference dashed."""
     mk = "o" if len(clock.times_us) < 2 else None
+    label = f"{unit_name} Clock (MHz)"
+    if mixed_rates and clock.sample_rate_hz:
+        label += f" · {_format_rate_hz(clock.sample_rate_hz)}"
     ax.plot(
         clock.times_us, clock.values, color=clock.color, linewidth=clock.linewidth,
-        marker=mk, markersize=2.8, label="SM Clock (MHz)", zorder=3,
+        marker=mk, markersize=2.8, label=label, zorder=3,
     )
     finite = clock.values[np.isfinite(clock.values)]
     lo, hi = float(np.min(finite)), float(np.max(finite))
@@ -272,7 +307,7 @@ def _draw_clock_strip(
     ax.set_xlim(*_eff_xlim(span, xlim_span))
     ax.set_ylim(y0, y1)
     ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
-    ax.set_ylabel("SM MHz", fontsize=8.0, fontweight="bold", color="#1E293B")
+    ax.set_ylabel(f"{unit_name} MHz", fontsize=8.0, fontweight="bold", color="#1E293B")
     ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -543,13 +578,18 @@ def _draw_run_power_strip(
 def _draw_curves(
     ax: Any, plotted: Sequence[PlottedCurve], span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, n_cols: int = 4,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, mixed_rates: bool = False,
 ) -> None:
     peak_max = 100.0
     for c in plotted:
+        label = c.label
+        if mixed_rates and c.sample_rate_hz:
+            label += f" · {_format_rate_hz(c.sample_rate_hz)}"
         ax.plot(
-            c.times_us, c.values, color=c.color, linestyle=c.linestyle,
-            linewidth=c.linewidth, label=c.label, zorder=3,
+            c.times_us, c.values, color=c.color,
+            linestyle="none" if c.markers_only else c.linestyle,
+            marker="o" if c.markers_only else None, markersize=5.0,
+            linewidth=c.linewidth, label=label, zorder=3,
         )
         peak_max = max(peak_max, c.peak)
     ax.axhline(100.0, color="#94A3B8", linestyle=":", linewidth=0.75, alpha=0.85, zorder=1)
@@ -651,8 +691,15 @@ def _draw_hw_summary_card(
     meta_parts = [f"Hardware Summary (0–{_format_duration_us(dur_us)})", gpu_scope]
     if max_samples > 0:
         meta_parts.append(f"{max_samples:,} samples")
-    if hw_freq_hz and hw_freq_hz > 0:
-        meta_parts.append(f"{hw_freq_hz / 1000:.0f} kHz")
+    rates = _distinct_rates(plotted)
+    if len(rates) > 1:
+        # Sensors of different rates share one timestamp grid. Naming a single rate for
+        # all of them would claim the slow curves were sampled as fast as the fastest.
+        meta_parts.append(" / ".join(_format_rate_hz(r) for r in rates) + " (per curve)")
+    elif hw_freq_hz and hw_freq_hz > 0:
+        meta_parts.append(
+            f"{hw_freq_hz / 1000:.0f} kHz" if hw_freq_hz >= 1000 else f"{hw_freq_hz:.0f} Hz"
+        )
     align_note = str(hardware_alignment_note).strip() if hardware_alignment_note else ""
     if align_note:
         meta_parts.append(align_note)

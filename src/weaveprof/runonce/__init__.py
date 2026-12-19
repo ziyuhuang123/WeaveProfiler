@@ -37,6 +37,9 @@ PLAN = "WEAVEPROF_RUNONCE"
 _SOURCE = Path(__file__).with_name("wp_runonce.c")
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 _ran = False  # wp.run runs once per process
+_active_core = None  # the _Core of the running wp.run, for buffer_ptr()
+# Pluggable target-process backends: name -> builder(lib_dir); "default" is `build`'s own.
+_BACKEND_BUILDERS: dict[str, Any] = {}
 
 
 class RunOnceError(RuntimeError):
@@ -73,7 +76,9 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
     }
     core = None
     try:
-        core = _core(Path(plan["lib_dir"]))
+        core = _core(Path(plan["lib_dir"]), plan.get("backend", "default"))
+        global _active_core
+        _active_core = core
         result["device"] = core.open()
         _write_status(out, "opened")
         core.sync(
@@ -266,7 +271,9 @@ def _save_outputs(outputs: Mapping[str, Any], core, out: Path, number: int) -> d
 def _describe(name: str, array: Any) -> tuple[int, int, str, list[int]]:
     """Return `(device_ptr, nbytes, dtype_str, shape)` for a contiguous GPU output."""
     if hasattr(array, "data_ptr") and hasattr(array, "is_contiguous"):
-        if getattr(array, "is_cuda", True) is False:
+        on_gpu = getattr(array, "is_cuda", True) is not False
+        on_npu = getattr(array, "is_npu", False) is not False
+        if not (on_gpu or on_npu):
             raise RunOnceError(f"output {name!r} is not on the GPU")
         if not array.is_contiguous():
             raise RunOnceError(f"output {name!r} is not contiguous; pass a contiguous array")
@@ -337,12 +344,32 @@ class _Core:
         self._check(self.lib.wp_unmap())
 
 
-def _core(lib_dir: Path) -> _Core:
-    return _Core(ctypes.CDLL(str(build(lib_dir))))
+def _core(lib_dir: Path, backend: str = "default") -> _Core:
+    return _Core(ctypes.CDLL(str(build(lib_dir, backend))))
 
 
-def build(lib_dir: Path) -> Path:
-    """Compile `wp_runonce.c` into `lib_dir` on first use using atomic rename."""
+def buffer_ptr() -> int | None:
+    """The real device address of the mapped record buffer, or None when unmapped.
+
+    A host launch reads this to pass the buffer into the kernel (the buffer address is
+    allocated by the device runtime, never a fixed constant).
+    """
+    core = _active_core
+    if core is None:
+        return None
+    try:
+        return int(core.base()) or None
+    except RunOnceError:
+        return None
+
+
+def build(lib_dir: Path, backend: str = "default") -> Path:
+    """Compile the backend's C core into `lib_dir` on first use using atomic rename."""
+    if backend != "default":
+        builder = _BACKEND_BUILDERS.get(backend)
+        if builder is None:
+            raise RunOnceError(f"unknown runonce backend {backend!r}")
+        return builder(lib_dir)
     digest = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]
     target = lib_dir / f"libwp_runonce-{digest}.so"
     if target.exists():
@@ -380,6 +407,33 @@ def c_compiler() -> str | None:
         if found := shutil.which(name):
             return found
     return None
+
+
+_ACL_SOURCE = Path(__file__).with_name("wp_runonce_acl.c")
+
+
+def _build_acl(lib_dir: Path) -> Path:
+    """Compile the ACL core (dlopen-based, no vendor headers) into `lib_dir`."""
+    digest = hashlib.sha256(_ACL_SOURCE.read_bytes()).hexdigest()[:16]
+    target = lib_dir / f"libwp_runonce-acl-{digest}.so"
+    if target.exists():
+        return target
+    compiler = c_compiler()
+    if compiler is None:
+        raise RunOnceError(
+            "cannot compile the ACL helper core: no C compiler (CC, cc or gcc) on PATH"
+        )
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    partial = lib_dir / f".{target.name}.{os.getpid()}"
+    command = [compiler, "-O2", "-std=gnu99", "-shared", "-fPIC", str(_ACL_SOURCE)]
+    done = subprocess.run(command + ["-o", str(partial), "-ldl"], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RunOnceError(f"cannot compile the ACL helper core: {done.stderr.strip()[-2000:]}")
+    os.replace(partial, target)
+    return target
+
+
+_BACKEND_BUILDERS["acl"] = _build_acl
 
 
 def _cuda_targets() -> tuple[str, ...]:

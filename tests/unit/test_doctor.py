@@ -195,7 +195,7 @@ def test_no_matching_description_leaves_the_modes_unknown(machine, monkeypatch):
     assert facts["device"]["platform"] is None
     assert facts["device"]["compute_units"] is None
     assert "no name is in it" in facts["device"]["why"]
-    assert facts["device"]["known"] == ["B200", "B300", "H20"]
+    assert facts["device"]["known"] == ["910B1", "B200", "B300", "H20"]
     for mode in ("trace", "direct", "sudo"):
         assert facts["hardware"][mode] == {"available": None, "why": doctor.NO_DESCRIPTION}
     assert facts["hardware"]["metric_set"] is None
@@ -208,7 +208,9 @@ def test_the_devices_are_reported_as_the_vendor_lists_them(machine):
     assert set(facts["device"]) == {"platform", "compute_units", "why", "known", "gpus"}
     assert [gpu["index"] for gpu in facts["device"]["gpus"]] == [0, 1]
     assert [gpu["processes_seen"] for gpu in facts["device"]["gpus"]] == [0, 3]
-    assert set(facts["device"]["gpus"][0]) == {"index", "name", "uuid", "pci", "processes_seen"}
+    assert set(facts["device"]["gpus"][0]) == {
+        "index", "name", "uuid", "pci", "processes_seen", "processes_why",
+    }
     assert facts["device"]["platform"] == "H20"
     assert facts["device"]["compute_units"] == platforms.load("h20").compute_units
 
