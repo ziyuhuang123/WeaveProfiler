@@ -654,6 +654,11 @@ def _draw_warp_panel(
     eff_xlim = _eff_xlim(panel.span, xlim_span)
     disp_span = max(eff_xlim[1] - eff_xlim[0], 1e-9)
     px_per_us = plot_w_px / disp_span
+    # The full-core activity union row (extreme-concurrency serial chain) sits above row 0 and
+    # widens the y-span, so ribbon pixel budgets must divide by the real span, not the row count.
+    core_row_y, core_row_h = -1.25, 0.62
+    top_ylim = -1.9 if panel.core_activity else -0.5
+    ylim_span = max(n_rows, 1) - 0.5 - top_ylim
 
     def _has_sub_strip(row_id: int) -> bool:
         st = strip_by_row.get(row_id)
@@ -696,6 +701,25 @@ def _draw_warp_panel(
                     facecolors="#F1F5F9", edgecolors="none", linewidth=0.0, zorder=1.1,
                 )
 
+    # 0c. Full-core activity union row above the serial chain's real warp rows. It carries the
+    #     busy time of CTAs that span the representative chain and can never be gap-filled into
+    #     the warp rows, so the core's whole life is never left blank. A crisp divider separates
+    #     it from the W00..W{n-1} rows below; Panel D still magnifies only the representative CTA.
+    if panel.core_activity and x1_ax > x0_ax:
+        core_by_col: dict[Any, list[tuple[float, float]]] = {}
+        for c_s, c_e, c_k in panel.core_activity:
+            a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
+            if b_c <= a_c:
+                continue
+            col = colours[c_k] if 0 <= c_k < len(colours) else "#64748B"
+            core_by_col.setdefault(col, []).append((a_c, b_c - a_c))
+        for col, segs_c in core_by_col.items():
+            ax.broken_barh(
+                segs_c, (core_row_y - core_row_h / 2.0, core_row_h),
+                facecolors=col, edgecolors="none", linewidth=0.0, zorder=2.0,
+            )
+        ax.axhline(-0.62, color="#94A3B8", linewidth=1.0, zorder=1.3)
+
     # 1. Main region bars (zero `///` hatching) + async WAIT sub-bars
     row_tot_dur: dict[int, float] = {}
     dense_rows: set[int] = set()  # rows whose raw bars are replaced by aggregated runs
@@ -728,7 +752,7 @@ def _draw_warp_panel(
                 h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
                 sparse_runs, ribbons = _aggregate_dense_row_ribbon(
                     sub_r, colours, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol,
-                    height_px=_ribbon_target_height_px(ax, h, n_rows, save_dpi=save_dpi),
+                    height_px=_ribbon_target_height_px(ax, h, ylim_span, save_dpi=save_dpi),
                 )
                 if not sparse_runs and not ribbons:
                     continue
@@ -1138,10 +1162,13 @@ def _draw_warp_panel(
         else:
             _draw_zoom_box(ax, z0, z1, -0.5, n_rows, lw=1.55, fill=False)
 
-    ax.set_ylim(max(n_rows, 1) - 0.5, -0.5)
+    ax.set_ylim(max(n_rows, 1) - 0.5, top_ylim)
     t_locs, t_lbls = _select_warp_yticks(
         panel.rows, panel.row_roles, n_slots=panel.n_slots, slot_size=panel.slot_size
     )
+    if panel.core_activity and panel.core_activity_label:
+        t_locs = [core_row_y, *t_locs]
+        t_lbls = [panel.core_activity_label, *t_lbls]
     if t_locs:
         ax.set_yticks(t_locs, t_lbls, fontsize=yt_fs)
     else:

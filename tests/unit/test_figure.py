@@ -4610,6 +4610,164 @@ def test_panel_c_extreme_concurrency_falls_back_to_full_duration_serial_chain(tm
     assert info["min_ytick_gap_px"] >= 2.0 and info["min_x0"] >= 2.0
 
 
+def test_panel_c_serial_chain_presorts_once_and_gap_fills_without_blanks():
+    """P2.1: the chain backbone is the representative's whole place chain, other-place CTAs
+    that fit an uncovered gap are filled earliest-first (candidates sorted once, not per gap),
+    a CTA spanning the chain is never forced in, and the result stays non-overlapping/sorted."""
+    from weaveprof.export import CTA
+
+    # rep CTA 10 (place 0) chain = {10:[0,50), 11:[150,200)}; gap [50,150) is exactly filled by
+    # place-1 CTA 12:[50,150); place-2 CTA 13:[0,200) spans the chain and must stay excluded.
+    on_sm = np.array(
+        [
+            (10, 0, 0.0, 50_000.0),
+            (11, 0, 150_000.0, 200_000.0),
+            (12, 0, 50_000.0, 150_000.0),
+            (13, 0, 0.0, 200_000.0),
+        ],
+        dtype=CTA,
+    )
+    place = np.array([0, 0, 1, 2])
+    chosen = figure._panel_c_serial_chain(on_sm, place, 10, (0.0, 200.0))
+    assert [int(on_sm["cta"][i]) for i in chosen] == [10, 12, 11]
+    ivs = [(float(on_sm["start"][i]) / 1e3, float(on_sm["end"][i]) / 1e3) for i in chosen]
+    assert ivs == sorted(ivs)
+    assert all(ivs[k][1] <= ivs[k + 1][0] + 1e-9 for k in range(len(ivs) - 1))
+    assert ivs[0][0] == 0.0 and ivs[-1][1] == 200.0  # whole window covered, no blank
+
+    # Two disjoint gaps filled by two different later-starting candidates (monotone pointer must
+    # not discard a candidate that only fits a later gap).
+    on_sm2 = np.array(
+        [
+            (20, 0, 0.0, 50_000.0),
+            (21, 0, 150_000.0, 200_000.0),
+            (22, 0, 250_000.0, 300_000.0),
+            (23, 0, 200_000.0, 250_000.0),
+            (24, 0, 60_000.0, 140_000.0),
+        ],
+        dtype=CTA,
+    )
+    place2 = np.array([0, 0, 0, 1, 1])
+    chosen2 = figure._panel_c_serial_chain(on_sm2, place2, 20, (0.0, 300.0))
+    assert [int(on_sm2["cta"][i]) for i in chosen2] == [20, 24, 21, 23, 22]
+
+
+def test_panel_c_shared_row_groups_metadata_recovers_every_cta_id():
+    """P2.2: abbreviated shared-row labels (CTA 0+ · W00) must be losslessly recoverable from
+    meta['panel_c']['groups'] — the full ordered CTA ID list of each concurrent group."""
+    wpc = 4
+    spec = [(0, 100_000), (0, 100_000), (100_000, 100_000), (100_000, 100_000)]
+    segs: dict[int, Any] = {}
+    for cta, (t0, dur) in enumerate(spec):
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0,
+                "records": [(0, A, 0), (dur, A_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 4 * wpc, size_log2=6), wpc, PLAN)
+    panels = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)
+    pc = panels[1]
+    assert pc.panel_cta is None and pc.cta_count == 4 and pc.n_slots == 2
+    assert pc.rows[0].startswith("CTA 0+") and pc.rows[wpc].startswith("CTA 1+")
+    meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "all_ctas_on_sm"
+    assert meta["panel_c"]["groups"] == [[0, 2], [1, 3]]
+    assert sorted(c for g in meta["panel_c"]["groups"] for c in g) == [0, 1, 2, 3]
+
+
+def test_panel_c_serial_chain_labels_use_platform_unit_and_lane_terms():
+    """P2.3: the serial-chain title/x-label/y-label must honour unit_name / lane_group_name
+    (no hardcoded SM / warps / all-SM waterfall), while the defaults stay SM / warp."""
+    wpc = 8
+    segs: dict[int, Any] = {}
+    for cta in range(32):  # 8 concurrent places x 4 back-to-back waves -> serial chain, no omission
+        t0 = (cta // 8) * 100_000
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": 90_000, "sm": 0,
+                "records": [(0, A, 0), (90_000, A_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 32 * wpc, size_log2=6), wpc, PLAN)
+    sel = Selection((0,), (0,))
+    pc = figure.layout(tl, PROBE, sel, sm_count=1, unit_name="CU", lane_group_name="wavefront")[1]
+    assert pc.panel_cta is not None  # extreme-concurrency serial chain
+    assert "CU 0" in pc.title and "SM " not in pc.title
+    assert f"{wpc} wavefronts" in pc.title and "warps" not in pc.title
+    assert pc.y_label == "CU 0 wavefront"
+    assert "on this CU" in pc.x_label and "on this SM" not in pc.x_label
+    assert "all-CU waterfall" in pc.x_label and "all-SM waterfall" not in pc.x_label
+
+    pd_default = figure.layout(tl, PROBE, sel, sm_count=1)[1]
+    assert "SM 0" in pd_default.title and f"{wpc} warps" in pd_default.title
+    assert pd_default.y_label == "SM 0 warp"
+    assert "on this SM" in pd_default.x_label and "all-SM waterfall" in pd_default.x_label
+
+
+def test_dense_row_ribbon_conserves_pixels_in_the_exported_png(tmp_path):
+    """P2.4: at a non-integer exported row-bar height, a ~1 px minority stage must still be
+    visible in the final PNG and every ribbon column must keep all of its pixels (no conservation
+    break introduced by imshow rescaling)."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.image as mpimg
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "ribbon_png_conservation",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "bulk", "file": "k.cu", "lines": [1, 2], "role": "compute"},
+                {"name": "sliver", "file": "k.cu", "lines": [3, 4], "role": "store"},
+            ],
+        }
+    )
+    colours = figure._region_colours(probe.regions)
+    rows = []
+    for i in range(180):
+        t = float(i)
+        rows.append((0, t, t + 0.992, 0, 0))
+        rows.append((0, t + 0.992, t + 1.0, 1, 0))
+    arr = np.array(rows, dtype=figure.BAR)
+    n_rows, save_dpi = 4, 220
+    fig = Figure(figsize=(10, 4), dpi=save_dpi)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
+    ax.set_position([0.1, 0.1, 0.8, 0.8])
+    panel = figure.Panel(
+        title="(C) SM 0 · CTA 0", rows=tuple(f"W{i:02d} · worker" for i in range(n_rows)),
+        bars=arr, ticks=figure._no_ticks(), span=(0.0, 180.0), kind="warps",
+        zoom_span=(10.0, 25.0), row_roles=("worker",) * n_rows,
+    )
+    figure._draw_warp_panel(
+        ax, panel, probe, colours, is_zoom=False, yt_fs=8.0, plot_w_px=800.0, save_dpi=save_dpi
+    )
+    fig.canvas.draw()
+    assert len(ax.images) == 1
+    src = np.asarray(ax.images[0].get_array())
+    raw_h = save_dpi * (0.8 * 4) * 0.72 / n_rows
+    assert raw_h != int(raw_h)  # non-integer exported row-bar height
+    assert src.shape[0] == round(raw_h)
+    rgbs = [(np.asarray(c) * 255.0).round().astype(int) for c in colours[:2]]
+    # The minority stage holds ~1 px per bin in the allocated ribbon (never quantized away).
+    minority_per_bin = int(np.all(src[:, 90, :3] == rgbs[1], axis=1).sum())
+    assert 1 <= minority_per_bin <= 2
+
+    out = tmp_path / "ribbon_conservation.png"
+    fig.savefig(out, dpi=save_dpi)
+    img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
+    ext = ax.images[0].get_extent()
+    p0 = ax.transData.transform((ext[0], ext[3]))
+    p1 = ax.transData.transform((ext[1], ext[2]))
+    x0, x1 = int(round(p0[0])), int(round(p1[0]))
+    y0, y1 = int(round(img.shape[0] - p0[1])), int(round(img.shape[0] - p1[1]))
+    crop = img[y0:y1, x0:x1]
+    painted = crop.astype(int).sum(axis=2) < 720
+    assert float(painted.all(axis=0).mean()) >= 0.99  # every column keeps all its pixels
+    sliver_px = int(np.all(crop.astype(int) == rgbs[1], axis=2).sum())
+    assert sliver_px > 0  # the ~1 px minority stage survives into the exported PNG
+
+
 def test_panel_c_serial_waves_and_persistent_single_cta_keep_full_coverage():
     """places <= 1 keeps every serial CTA on the real warp rows (visible inter-CTA gaps,
     full 0..T_end coverage), and a persistent single-CTA core is unchanged."""

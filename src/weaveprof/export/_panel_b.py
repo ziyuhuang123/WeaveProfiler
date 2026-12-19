@@ -131,6 +131,15 @@ class Panel:
     row_roles: tuple[str, ...] = ()
     async_rail_spans: tuple[tuple[int, float, float], ...] = ()
     stage_shares: tuple[tuple[int, float], ...] = ()
+    # Extreme-concurrency serial chain: a full-core activity track drawn above the warp rows
+    # so a long CTA spanning the short representative chain never leaves the core's life blank.
+    core_activity: tuple[tuple[float, float, int], ...] = ()  # (start_us, end_us, kind) union
+    core_activity_label: str = ""
+    core_busy_us: float = 0.0  # union busy time of every CTA on the physical core
+    chain_busy_us: float = 0.0  # busy time of the displayed serial chain
+    displayed_cta_ids: tuple[int, ...] = ()  # CTA IDs the serial chain actually unfolds
+    total_cta_count: int = 0  # every CTA that ran on the physical core
+    cta_groups: tuple[tuple[int, ...], ...] = ()  # ordered CTA IDs per concurrent shared-row group
 
 
 GpuOverviewRow = namedtuple(

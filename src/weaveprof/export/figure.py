@@ -331,11 +331,12 @@ def _panel_c_serial_chain(
     starts = [float(s) / 1e3 for s in on_sm["start"]]
     ends = [float(e) / 1e3 for e in on_sm["end"]]
     ctas = [int(c) for c in on_sm["cta"]]
+
+    def key(i: int) -> tuple[float, float, int]:
+        return (starts[i], ends[i], ctas[i])
+
     rep_place = int(place[ctas.index(representative)])
-    chosen = sorted(
-        (i for i in range(len(on_sm)) if int(place[i]) == rep_place),
-        key=lambda i: (starts[i], ends[i], ctas[i]),
-    )
+    chosen = sorted((i for i in range(len(on_sm)) if int(place[i]) == rep_place), key=key)
     taken = set(chosen)
     gaps: list[tuple[float, float]] = []
     cursor = float(window[0])
@@ -345,20 +346,90 @@ def _panel_c_serial_chain(
         cursor = max(cursor, ends[i])
     if cursor < float(window[1]):
         gaps.append((cursor, float(window[1])))
+    # Sort the fill candidates once (O(N log N)); the ordered, disjoint gaps are then swept
+    # with a monotone pointer instead of re-sorting the remaining CTAs for every gap.
+    candidates = sorted((j for j in range(len(on_sm)) if j not in taken), key=key)
+    ci = 0
     for g_s, g_e in gaps:
         if g_e <= g_s:
             continue
+        while ci < len(candidates) and starts[candidates[ci]] < g_s:
+            ci += 1
         cursor = g_s
-        for i in sorted(
-            (j for j in range(len(on_sm)) if j not in taken),
-            key=lambda j: (starts[j], ends[j], ctas[j]),
-        ):
-            if starts[i] >= cursor and ends[i] <= g_e:
+        j = ci
+        while j < len(candidates) and starts[candidates[j]] < g_e:
+            i = candidates[j]
+            if i not in taken and starts[i] >= cursor and ends[i] <= g_e:
                 chosen.append(i)
                 taken.add(i)
                 cursor = ends[i]
-    chosen.sort(key=lambda i: (starts[i], ends[i], ctas[i]))
+            j += 1
+    chosen.sort(key=key)
     return chosen
+
+
+def _union_busy_us(
+    intervals: Sequence[tuple[float, float]],
+) -> tuple[list[tuple[float, float]], float]:
+    """Merge `(start, end)` µs intervals into their union and return it plus its total length."""
+    union: list[tuple[float, float]] = []
+    for s, e in sorted(intervals):
+        if e <= s:
+            continue
+        if union and s <= union[-1][1]:
+            union[-1] = (union[-1][0], max(union[-1][1], e))
+        else:
+            union.append((s, e))
+    return union, sum(e - s for s, e in union)
+
+
+def _core_activity(
+    timeline: Timeline, probe: ProbeSpec, on_sm_all: np.ndarray, n: int
+) -> tuple[tuple[tuple[float, float, int], ...], float]:
+    """The physical core's whole-life activity track: the union of every CTA's execution
+    interval, each stretch coloured by its dominant innermost stage.
+
+    A long CTA that spans the short representative chain can never be gap-filled into the
+    serial warp rows, so this union row guarantees `0..T_end` core activity is never lost.
+    Colouring uses innermost self-time summed across every warp of every CTA (the same basis
+    the dense-row ribbon paints), never a parent credited with its children's time. A stretch
+    with no observed stage keeps a neutral busy colour (`kind = -1`) so coverage stays whole.
+    """
+    intervals = [
+        (float(s) / 1e3, float(e) / 1e3)
+        for s, e in zip(on_sm_all["start"].tolist(), on_sm_all["end"].tolist(), strict=True)
+    ]
+    union, core_busy = _union_busy_us(intervals)
+    if not union:
+        return (), 0.0
+    row_of_seg = {int(c) * n + w: int(c) * n + w for c in on_sm_all["cta"] for w in range(n)}
+    bars, _ = _executions(timeline, probe, row_of_seg, outermost_only=False)
+    inner: list[tuple[float, float, int]] = []
+    if len(bars):
+        pos = bars[bars["kind"] >= 0]
+        if len(pos):
+            sb = pos[np.argsort(pos["row"], kind="mergesort")]
+            _, first = np.unique(sb["row"], return_index=True)
+            bounds = [*first.tolist(), len(sb)]
+            for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+                segments, _bin_w = _flatten_and_segment_row_bars(sb[a:b])
+                for seg in segments:
+                    inner.extend(seg)
+    activity: list[tuple[float, float, int]] = []
+    for s, e in union:
+        acc: dict[int, float] = {}
+        for a, b, k in inner:
+            cs, ce = max(s, a), min(e, b)
+            if ce > cs:
+                acc[k] = acc.get(k, 0.0) + (ce - cs)
+        kind = max(acc, key=acc.get) if acc else -1
+        activity.append((s, e, kind))
+    return tuple(activity), core_busy
+
+
+def _core_activity_label(total_ctas: int) -> str:
+    """Y-tick label of the full-core union row drawn above the serial chain's warp rows."""
+    return f"Core activity ({total_ctas} CTAs)"
 
 
 def _measure_plot_width_px(
@@ -375,6 +446,7 @@ def _measure_plot_width_px(
     places = int(place.max()) + 1
     n = timeline.warps_per_cta
     single, _ = _panel_c_single_cta(on_sm, places, n, None)
+    n_total_on_sm = int(len(on_sm))
     if single is not None:
         window = (
             float(timeline.warps["start"].min()) / 1e3,
@@ -399,6 +471,8 @@ def _measure_plot_width_px(
             roles = _resolve_display_roles(timeline, probe, slot_ctas, explicit)
             for w in range(n):
                 max_lbl = max(max_lbl, len(_format_warp_row(w, roles.get(w, ""), cta_prefix)))
+        if single is not None:
+            max_lbl = max(max_lbl, len(_core_activity_label(n_total_on_sm)))
     return _estimate_plot_width_px(_estimate_left_margin(max_lbl), right_m=right_m)
 
 
@@ -486,6 +560,7 @@ def write(
     hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
     power_block: Mapping[str, Any] | None = None, gpu_labels: Sequence[str] | None = None,
     gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
+    unit_name: str = "SM", lane_group_name: str = "warp",
 ) -> dict[str, Any]:
     """Write overview.png at 200 DPI and return structured panel metadata."""
     if not timelines:
@@ -496,7 +571,8 @@ def write(
     right_m = min(RIGHT_M, 0.855) if len(timelines) > 1 else RIGHT_M
     real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm, right_m=right_m)
     panels = layout(
-        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w
+        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w,
+        unit_name=unit_name, lane_group_name=lane_group_name,
     )
     shown_lbl = str(gpu_labels[0]) if gpu_labels and len(gpu_labels) == len(timelines) else str(
         gpu_index
@@ -572,6 +648,19 @@ def _build_figure_metadata(
                 else "representative"
             ),
         }
+        if c_scope == "serial_chain_on_sm":
+            # Honest accounting of the core busy time the serial warp rows cannot unfold:
+            # the top full-core activity row carries it, and these numbers make it auditable.
+            core_busy = float(panel_c.core_busy_us)
+            chain_busy = float(panel_c.chain_busy_us)
+            meta["panel_c"]["core_busy_us"] = round(core_busy, 3)
+            meta["panel_c"]["displayed_chain_busy_us"] = round(chain_busy, 3)
+            meta["panel_c"]["omitted_busy_us"] = round(max(0.0, core_busy - chain_busy), 3)
+            meta["panel_c"]["displayed_cta_ids"] = [int(c) for c in panel_c.displayed_cta_ids]
+            meta["panel_c"]["total_cta_count"] = int(panel_c.total_cta_count)
+        if panel_c.cta_groups:
+            # Lossless CTA identity behind any abbreviated shared-row label (CTA 39+ · W00).
+            meta["panel_c"]["groups"] = [[int(c) for c in grp] for grp in panel_c.cta_groups]
     else:
         meta["panel_c"] = {
             "sm": None, "cta": None, "cta_count": 0, "scope": "omitted",
@@ -714,6 +803,8 @@ def layout(
     zoom_window: tuple[float, float] | None = None,
     plot_width_px: float | None = None,
     _async_analysis: "_AsyncAnalysis | None" = None,
+    unit_name: str = "SM",
+    lane_group_name: str = "warp",
 ) -> list[Panel]:
     """Turn the timeline into Panel B (all SMs), Panel C (one SM, unfolded or folded),
     and Panel D (micro-zoom when dense/high-concurrency or folded)."""
@@ -760,6 +851,7 @@ def layout(
                 zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
                 async_analysis=sm_analysis,
                 zoom_reason=zoom_info[2] if zoom_info is not None else None,
+                unit_name=unit_name, lane_group_name=lane_group_name,
             )
         )
     if zoom_info is not None:
@@ -789,19 +881,41 @@ def _one_sm(
     zoom_omitted_reason: str | None = None,
     async_analysis: "_AsyncAnalysis | None" = None,
     zoom_reason: str | None = None,
+    unit_name: str = "SM",
+    lane_group_name: str = "warp",
 ) -> Panel:
     """Panel C: the representative SM's whole life - every CTA on real warp rows, folded
-    per-CTA rows when truly concurrent, or one full-duration serial CTA chain."""
+    per-CTA rows when truly concurrent, or one serial CTA chain plus a full-core activity row."""
     on_sm = ctas[ctas["sm"] == sm]
     place = _places(on_sm["start"], on_sm["end"])
     n = timeline.warps_per_cta
     places = int(place.max()) + 1 if len(place) else 0
     n_ctas_on_sm = int(len(on_sm))
     representative, rep_reason = _panel_c_single_cta(on_sm, places, n, zoom_cta)
+    core_activity: tuple[tuple[float, float, int], ...] = ()
+    core_busy_us = 0.0
+    chain_busy_us = 0.0
+    displayed_cta_ids: tuple[int, ...] = ()
     if representative is not None:
+        on_sm_all = on_sm
         on_sm = on_sm[_panel_c_serial_chain(on_sm, place, representative, window)]
         place = _places(on_sm["start"], on_sm["end"])
         places = int(place.max()) + 1 if len(place) else 0
+        core_activity, core_busy_us = _core_activity(timeline, probe, on_sm_all, n)
+        chain_ivs = [
+            (float(s) / 1e3, float(e) / 1e3)
+            for s, e in zip(on_sm["start"].tolist(), on_sm["end"].tolist(), strict=True)
+        ]
+        _, chain_busy_us = _union_busy_us(chain_ivs)
+        displayed_cta_ids = tuple(
+            int(on_sm["cta"][i])
+            for i in sorted(
+                range(len(on_sm)),
+                key=lambda i: (
+                    float(on_sm["start"][i]), float(on_sm["end"][i]), int(on_sm["cta"][i])
+                ),
+            )
+        )
     folded = (
         representative is None
         and places * n > PANEL_C_FOLD_THRESHOLD
@@ -901,8 +1015,10 @@ def _one_sm(
             on_sm["start"].tolist(), on_sm["end"].tolist(), strict=True,
         )
     ] if places >= 2 else []
+    cta_groups_list: list[tuple[int, ...]] = []
     for p in range(places):
         slot_ctas_p = _ordered_slot_ctas(on_sm, place, p)
+        cta_groups_list.append(tuple(int(c) for c in slot_ctas_p))
         cta_prefix = _format_cta_prefix(slot_ctas_p, places)
         r_p, rr_p, u_p, ur_p = _build_warp_rows(
             timeline, probe, slot_ctas_p, explicit, bars, strips,
@@ -927,25 +1043,27 @@ def _one_sm(
                 async_rail_spans_all.append((p * n + w_ok, cs, ce))
 
     role_summary = _format_role_summary(unique_roles)
-    warp_word = "warp" if n == 1 else "warps"
+    lane_word = lane_group_name if n == 1 else f"{lane_group_name}s"
     if len(on_sm) == 0:
-        title = f"(C) SM {sm} — idle (0 CTAs)"
+        title = f"(C) {unit_name} {sm} — idle (0 CTAs)"
     elif len(on_sm) == 1:
-        title = f"(C) SM {sm} · CTA {int(on_sm['cta'][0])} — {n} warps{role_summary}"
+        title = (
+            f"(C) {unit_name} {sm} · CTA {int(on_sm['cta'][0])} — {n} {lane_word}{role_summary}"
+        )
     elif representative is not None:
         title = (
-            f"(C) SM {sm} — serial chain through CTA {representative} "
-            f"({len(on_sm)} CTAs, {n} {warp_word}){role_summary}"
+            f"(C) {unit_name} {sm} — serial chain through CTA {representative} "
+            f"({len(on_sm)} CTAs, {n} {lane_word}){role_summary}"
         )
     elif places >= 2:
         desc = (
-            f"{len(on_sm)} concurrent CTAs ({places} × {n} {warp_word})"
+            f"{len(on_sm)} concurrent CTAs ({places} × {n} {lane_word})"
             if len(on_sm) == places
-            else f"{len(on_sm)} CTAs (up to {places} concurrent × {n} {warp_word})"
+            else f"{len(on_sm)} CTAs (up to {places} concurrent × {n} {lane_word})"
         )
-        title = f"(C) SM {sm} — {desc}{role_summary}"
+        title = f"(C) {unit_name} {sm} — {desc}{role_summary}"
     else:
-        title = f"(C) SM {sm} — {len(on_sm)} CTAs, {n} {warp_word}{role_summary}"
+        title = f"(C) {unit_name} {sm} — {len(on_sm)} CTAs, {n} {lane_word}{role_summary}"
     if any(d > 0 for s in strips for _, _, d in s.segments):
         title += " · async depth & issue pins"
     elif strips:
@@ -964,19 +1082,35 @@ def _one_sm(
             if zoom_reason and zoom_cta is not None and representative == zoom_cta
             else (rep_reason or "selected CTA")
         )
-        x_label += (
-            f"; full-duration serial CTA chain through {why} {representative} "
-            f"of {n_ctas_on_sm} on this SM (other concurrent chains: all-SM waterfall above)"
-        )
+        omitted_busy_us = max(0.0, core_busy_us - chain_busy_us)
+        if omitted_busy_us > 0.0:
+            # A CTA spanning the representative chain cannot be gap-filled into the warp rows;
+            # never promise a "full-duration" chain that silently drops that core busy time.
+            x_label += (
+                f"; serial CTA chain through {why} {representative} "
+                f"of {n_ctas_on_sm} on this {unit_name}; top row shows full-core activity "
+                f"across all {n_ctas_on_sm} CTAs"
+            )
+        else:
+            x_label += (
+                f"; full-duration serial CTA chain through {why} {representative} "
+                f"of {n_ctas_on_sm} on this {unit_name} "
+                f"(other concurrent chains: all-{unit_name} waterfall above)"
+            )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=window, kind="warps",
-        async_strips=strips, y_label=f"SM {sm} warp", x_label=x_label,
+        async_strips=strips, y_label=f"{unit_name} {sm} {lane_group_name}", x_label=x_label,
         zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
         unobserved_rows=frozenset(unobs_all), n_slots=max(1, places),
         cta_envelopes=tuple(unfolded_envelopes) if places >= 2 else (),
         slot_size=n if places >= 2 else 0, panel_sm=int(sm), cta_count=int(len(on_sm)),
         panel_cta=representative,
         row_roles=tuple(row_roles_list), async_rail_spans=_merge_rail_spans(async_rail_spans_all),
+        core_activity=core_activity,
+        core_activity_label=_core_activity_label(n_ctas_on_sm) if core_activity else "",
+        core_busy_us=core_busy_us, chain_busy_us=chain_busy_us,
+        displayed_cta_ids=displayed_cta_ids, total_cta_count=n_ctas_on_sm,
+        cta_groups=tuple(cta_groups_list) if places >= 2 else (),
     )
 
 
@@ -1217,9 +1351,12 @@ def _draw(
     est_ticks = [
         lbl
         for p in warp_panels
-        for lbl in _select_warp_yticks(
-            p.rows, p.row_roles, n_slots=p.n_slots, slot_size=p.slot_size
-        )[1]
+        for lbl in (
+            ([p.core_activity_label] if p.core_activity and p.core_activity_label else [])
+            + _select_warp_yticks(
+                p.rows, p.row_roles, n_slots=p.n_slots, slot_size=p.slot_size
+            )[1]
+        )
     ]
     left_m = _estimate_left_margin(max((len(lbl) for lbl in est_ticks), default=8))
     right_m = min(RIGHT_M, 0.855) if multi_gpu is not None else RIGHT_M
@@ -1268,7 +1405,8 @@ def _draw(
             if p.folded:
                 panel_heights.append(max(1.75, min(3.75, 0.30 * n_r + 0.62)))
             else:
-                panel_heights.append(max(1.90, min(4.10, 0.21 * n_r + 0.68)))
+                core_extra = 0.30 if p.core_activity else 0.0
+                panel_heights.append(max(1.90, min(4.40, 0.21 * n_r + 0.68 + core_extra)))
 
     gap_in = 0.62
     card_h_in = (0.76 if len(card_items) <= 4 else 1.02) if has_card else 0.0

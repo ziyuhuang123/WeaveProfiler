@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace as dc_replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -577,6 +578,76 @@ def test_panel_c_two_true_concurrent_ctas_still_fold_one_summary_row_each():
     assert panel.folded is True and panel.folded_mode == "per_cta"
     assert panel.rows == ("CTA 0", "CTA 1")
     assert "2 concurrent CTAs" in panel.title
+
+
+# --- Astra round-3 P1: a CTA spanning the representative chain must never blank Panel C ---
+
+
+def test_astra_spanning_cta_keeps_full_core_activity_above_the_serial_chain(tmp_path):
+    """Astra's counterexample: one physical core runs A=[0,1000), B=[1,80), C=[81,160) with
+    16 warps each (places=2, places*16=32>24, 3 CTAs>places). The representative is B, whose
+    place chain is {B,C}; the long A spans B and C and can never be gap-filled into the warp
+    rows. A top full-core activity union row must carry A's [160,1000) tail so Panel C shows no
+    84% blank, the metadata honestly accounts the omitted busy time, no "full-duration" promise
+    is made, and Panel D still magnifies exactly B."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    import matplotlib.image as mpimg
+
+    tl = _cta_timeline([(0, 1_000_000, 0, 16), (1_000, 79_000, 0, 16), (81_000, 79_000, 0, 16)])
+    panels = figure.layout(tl, PROBE, Selection((0,), (1,)), sm_count=1, zoom_window=(1.0, 80.0))
+    pc, pd = panels[1], panels[2]
+    assert pc.folded is False and pc.panel_cta == 1 and pc.cta_count == 2
+    assert len(pc.rows) == 16 and all(lbl.startswith(f"W{w:02d}") for w, lbl in enumerate(pc.rows))
+
+    # The top union row covers the whole core life [0,1000) with no interior hole.
+    assert pc.core_activity
+    assert float(pc.core_activity[0][0]) == 0.0 and float(pc.core_activity[-1][1]) == 1000.0
+    assert pc.core_activity[-1][1] - pc.core_activity[0][0] == pytest.approx(pc.core_busy_us)
+    for (_s0, e0, _k0), (s1, _e1, _k1) in zip(pc.core_activity, pc.core_activity[1:], strict=False):
+        assert s1 <= e0 + 1e-9
+
+    meta = figure._build_figure_metadata(panels, Selection((0,), (1,)))
+    mc = meta["panel_c"]
+    assert mc["scope"] == "serial_chain_on_sm"
+    assert mc["core_busy_us"] == 1000.0
+    assert mc["displayed_chain_busy_us"] == 158.0  # B 79 + C 79
+    assert mc["omitted_busy_us"] == pytest.approx(842.0) and mc["omitted_busy_us"] > 0.0
+    assert mc["displayed_cta_ids"] == [1, 2] and mc["total_cta_count"] == 3
+
+    # No false "full-duration" promise while core busy time is omitted from the warp rows.
+    assert "full-duration" not in pc.x_label and "full-duration" not in pc.title
+    assert "top row shows full-core activity" in pc.x_label
+    # Panel D still focuses exactly the representative CTA B.
+    assert pd.zoom_cta == 1 and pd.cta_count == 1 and len(pd.rows) == 16
+
+    # Exported-PNG proof: the top core-activity row paints across the full window width.
+    box: dict[str, Any] = {}
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_title() or "").startswith("(C)"):
+                bb = ax.get_window_extent()
+                box["x0"] = int(round(bb.x0))
+                box["x1"] = int(round(bb.x1))
+                px = ax.transData.transform((0.0, -1.25))  # core union row centre
+                box["core_y"] = int(round(self_fig.bbox.height - px[1]))
+                box["labels"] = [t.get_text() for t in ax.get_yticklabels()]
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    out = tmp_path / "astra_span.png"
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, PROBE, None, out)
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+    assert box["labels"][0] == "Core activity (3 CTAs)"
+    img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
+    cy = box["core_y"]
+    band = img[cy - 3 : cy + 4, box["x0"] + 6 : box["x1"] - 6]
+    painted_frac = float((band.astype(int).sum(axis=2) < 720).any(axis=0).mean())
+    assert painted_frac > 0.95, f"core activity row left a blank tail ({painted_frac:.2f} painted)"
 
 
 # --- Astra final P0-B: one physical file is one output, whatever it is called ----
