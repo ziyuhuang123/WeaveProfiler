@@ -743,6 +743,40 @@ def _select_verified_power_indices(
     return np.array(anchors, dtype=np.int64) if len(anchors) >= POWER_MIN_SAMPLES else None
 
 
+def _build_run_power_trace(
+    t_ns: np.ndarray, power_w: np.ndarray, limit_w: np.ndarray
+) -> dict[str, Any] | None:
+    """Lossless step-change Run-6 board-power trace in exact integer nanoseconds."""
+    n = len(t_ns)
+    if n < 2:
+        return None
+    t0, t_last = int(t_ns[0]), int(t_ns[-1])
+    dur_ns = t_last - t0
+    if dur_ns <= 0 or not (t0 <= 0 <= t_last):
+        return None
+    kept = [0]
+    prev_w = float(power_w[0])
+    prev_l = float(limit_w[0]) if math.isfinite(float(limit_w[0])) else None
+    for i in range(1, n - 1):
+        cur_w = float(power_w[i])
+        cur_l = float(limit_w[i]) if math.isfinite(float(limit_w[i])) else None
+        if cur_w != prev_w or cur_l != prev_l:
+            kept.append(i)
+            prev_w, prev_l = cur_w, cur_l
+    kept.append(n - 1)
+    return {
+        "verified": True,
+        "time_ns": [int(t_ns[i]) - t0 for i in kept],
+        "power_w": [float(power_w[i]) for i in kept],
+        "limit_w": [
+            float(limit_w[i]) if math.isfinite(float(limit_w[i])) else None for i in kept
+        ],
+        "kernel_at_ns": int(-t0),
+        "duration_ns": int(dur_ns),
+        "canonical_samples": int(n),
+    }
+
+
 def align_power(
     timeline: Timeline | None, window_ns: tuple[int, int] | None, samples: np.ndarray | None, *,
     source: str, interval_s: float, session_start_mono_ns: int | None,
@@ -840,13 +874,19 @@ def align_power(
     _, uniq_pos = np.unique(t_ns[sorted_idx], return_index=True)
     canon = sorted_idx[uniq_pos]
     fin_lim = limit_w[canon][np.isfinite(limit_w[canon])]
-    block["run_power_w"] = {
+    run_pw: dict[str, Any] = {
         "scope": "run6_process", "peak_w": round(float(np.max(power_w[canon])), 2),
         "mean_w": round(float(np.mean(power_w[canon])), 2),
         "limit_w": round(float(np.median(fin_lim)), 2) if len(fin_lim) else None,
         "limit_kind": _limit_kind_of(codes[canon]), "samples": int(len(canon)),
         "first_sample_ns": int(t_ns[canon[0]]), "last_sample_ns": int(t_ns[canon[-1]]),
     }
+    if error <= max(lim_pct, ALIGN_RELAXED_LIMIT_PCT) and raw_scodes in ({1}, {2}):
+        run_trace = _build_run_power_trace(t_ns[canon], power_w[canon], limit_w[canon])
+        if run_trace is not None:
+            run_trace["launch_alignment_confidence"] = "ok" if error <= lim_pct else "low"
+            run_pw["trace"] = run_trace
+    block["run_power_w"] = run_pw
     if not (error <= lim_pct):
         why = f"no power curve: window mismatch {error:.2f}% exceeds {lim_pct:g}%"
         return None, block | {"alignment_confidence": "rejected", "why": why}
