@@ -11,6 +11,7 @@ Not responsible for: the recorder itself (recorders), building or running.
     instrument  the text of the instrumented files
 """
 
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from weaveprof.recorders import cuda_cpp as recorder
 
 
 class CudaCpp:
-    name = "cuda_cpp"
+    name, runtime_injection = "cuda_cpp", False
     # Any C or C++ source or header: kernels pull in headers of every spelling.
     suffixes = (".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx")
     suffixes += (".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp")
@@ -63,6 +64,12 @@ class CudaCpp:
 
     def run_env(self, constants: RecorderConstants) -> dict[str, str]:
         """Nothing: the recorder is compiled into the copy."""
+        return {}
+
+    def prepare_runtime(
+        self, plan: InjectionPlan | None, copy_dir: Path, constants: RecorderConstants,
+        env: Mapping[str, str],
+    ) -> dict[str, str]:
         return {}
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
