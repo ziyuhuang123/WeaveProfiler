@@ -6,7 +6,7 @@ Not responsible for: aligning collector samples, or computing summary metrics.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -233,16 +233,27 @@ def _exactly(got: int, want: int, what: str, where: str = "") -> None:
 
 
 def read_timeline(
-    records_file: Path, constants: RecorderConstants, plan: InjectionPlan
+    records_file: Path, constants: RecorderConstants, plan: InjectionPlan,
+    *, timer_hz: int = 1_000_000_000, timer_domains: Sequence[Sequence[int]] = (),
 ) -> Timeline:
     """Decode one GPU's record buffer. Unpaired or out-of-order records are
-    counted in the timeline, not raised: judging them is the records check's."""
+    counted in the timeline, not raised: judging them is the records check's.
+
+    `timer_hz` is the device description's wall-anchor tick rate: the anchors are
+    counts of that timer, and every time below is in nanoseconds. `timer_domains`
+    are its groups of compute units with independent static timer zeros.
+    """
     raw = records_file.read_bytes()
     buffer = records.split(raw, constants.segment_log2, constants.n_segments)
-    return timeline_of(buffer, constants.warps_per_cta, plan)
+    return timeline_of(
+        buffer, constants.warps_per_cta, plan, timer_hz=timer_hz, timer_domains=timer_domains
+    )
 
 
-def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan) -> Timeline:
+def timeline_of(
+    buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan,
+    *, timer_hz: int = 1_000_000_000, timer_domains: Sequence[Sequence[int]] = (),
+) -> Timeline:
     """One GPU's records, decoded into its timeline (Spec 4.1 item 5).
 
     Does: give every warp that opened a segment its own line from cycles to nanoseconds
@@ -257,6 +268,17 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     `warps_per_cta` is the recorded launch's, as the recorder wrote it down, and it is
     the only thing that turns a segment's number into a CTA and a warp within it: a
     segment is one warp, and nothing in the buffer says which CTA it belonged to.
+
+    `timer_hz` is the wall-anchor tick rate the device description declares. The
+    anchors count that timer, not nanoseconds: a timer slower than 1 GHz makes every
+    duration below longer than its tick count, so the two anchor deltas are scaled
+    once, here, before any rate is fitted from them.
+
+    `timer_domains` are the device's groups of compute units whose wall timers have
+    independent static zeros. The launch's first wave reaches every unit of the device
+    together, so each group's earliest entry anchor measures its zero: the differences
+    between those minima are constant offsets of the timers, not time the kernel spent,
+    and are removed from both anchors of every warp in the group.
     """
     opened = np.nonzero(buffer.state != 0)[0]
     flat = buffer.records.reshape(-1)
@@ -272,15 +294,30 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
         & (flat["tag"][last] == records.TAG_CLOCK)
     )
     # Each warp's line from cycles to ns: the entry anchor and, if there is one, the exit anchor.
-    # The global timer counts ns since the epoch (about 1.8e18): subtract the earliest entry as
-    # integers first, or a float64 would keep it only to the nearest 256 ns.
+    # The wall timer counts ticks since the epoch (about 1.8e18): subtract the earliest entry as
+    # integers first, or a float64 would keep it only to the nearest 256 ticks.
     wall0 = flat["clock"][base + 1].astype(np.int64)
+    sm = flat["aux"][base + 1].astype(np.int64)
+    zero_shift = np.zeros(len(opened), dtype=np.int64)
+    if len(timer_domains) and len(opened):
+        zeros = []
+        for units in timer_domains:
+            mine = np.isin(sm, np.asarray(units, dtype=np.int64))
+            if mine.any():
+                zeros.append((mine, int(wall0[mine].min())))
+        if zeros:
+            earliest = min(z for _, z in zeros)
+            for mine, zero in zeros:
+                zero_shift[mine] = zero - earliest
+    wall0 = wall0 - zero_shift
     origin = wall0.min() if len(opened) else 0
-    t0 = (wall0 - origin).astype(np.float64)
-    t1 = np.where(closed, flat["clock"][last - 1].astype(np.int64) - origin, 0).astype(np.float64)
+    ns_per_tick = 1e9 / timer_hz
+    t0 = (wall0 - origin).astype(np.float64) * ns_per_tick
+    t1 = np.where(
+        closed, flat["clock"][last - 1].astype(np.int64) - zero_shift - origin, 0
+    ).astype(np.float64) * ns_per_tick
     c0 = flat["clock"][base + 2].astype(np.int64)
     c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
-    sm = flat["aux"][base + 1].astype(np.int64)
     rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
     # The probes' records, all warps after one another, in each warp's order.
     stop = np.where(closed, count - 2, count)

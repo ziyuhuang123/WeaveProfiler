@@ -766,7 +766,7 @@ def test_a_bad_probe_json_is_reported_and_the_default_directory_used(call):
 def test_the_engines_own_failure_is_code_3_never_raised(call, monkeypatch):
     source, inputs, out, _ = call
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
@@ -804,7 +804,7 @@ def test_an_unexpected_error_says_the_error_and_claims_nothing_about_whose_fault
     fixed when that sentence is absent."""
     source, inputs, out, _ = call
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
     # Not `Impossible` any more: a bound the engine proves is reported by the step that
@@ -825,7 +825,7 @@ def test_an_unexpected_error_says_where_what_the_call_produced_is(call, monkeypa
     directory is still there when anyone reads this, so `next` can send them to it."""
     source, inputs, out, _ = call
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
@@ -1005,7 +1005,7 @@ def test_the_engines_own_error_text_is_masked_too(call, monkeypatch):
     value = "an0ther-s3cret-value"
     monkeypatch.setenv("OTHER_TOKEN", value)
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError(f"could not open {value}")
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
@@ -2054,8 +2054,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
             (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
         return outcome
 
-    def spy_read_timeline(path, final, plan):
-        tl = real_read_timeline(path, final, plan)
+    def spy_read_timeline(path, final, plan, **kwargs):
+        tl = real_read_timeline(path, final, plan, **kwargs)
         res = json.loads((path.parent / "result.json").read_text())
         tl_gpu[id(tl)] = str(res["device"]["ordinal"])
         return tl
@@ -2735,8 +2735,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
             (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
         return outcome
 
-    def spy_read_timeline(path, final, plan_arg):
-        tl = real_read_timeline(path, final, plan_arg)
+    def spy_read_timeline(path, final, plan_arg, **kwargs):
+        tl = real_read_timeline(path, final, plan_arg, **kwargs)
         ordinal = str(json.loads((path.parent / "result.json").read_text())["device"]["ordinal"])
         if ordinal == "0":
             # Stretch GPU 0's recorded warp end to 4000 ns (GPU 1 stays at 2010 ns).
@@ -3567,8 +3567,8 @@ def test_short_kernel_alignment_omission_surfaces_in_summary_and_result_notices(
     # End-to-end 1.001% boundary: 1_000_000 ns kernel vs 1_010_010 ns timeline (10_010 ns > 5 us).
     real_read_tl = pipeline.decode.read_timeline
 
-    def stretch_tl_1001(path, final, plan_arg):
-        tl = real_read_tl(path, final, plan_arg)
+    def stretch_tl_1001(path, final, plan_arg, **kwargs):
+        tl = real_read_tl(path, final, plan_arg, **kwargs)
         warps = tl.warps.copy()
         warps["start"] = 0.0
         warps["end"] = 1_010_010.0
@@ -4226,8 +4226,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
         rekeyed = {"1": procs["0"], "5": procs["1"]}
         return rekeyed, data
 
-    def stretch_gpu1(path, final, plan_arg):
-        tl = real_read_timeline(path, final, plan_arg)
+    def stretch_gpu1(path, final, plan_arg, **kwargs):
+        tl = real_read_timeline(path, final, plan_arg, **kwargs)
         ordinal = json.loads((path.parent / "result.json").read_text())["device"]["ordinal"]
         if ordinal != 5:
             # Make GPU '1' slower (4000 ns) so GPU '5' (2010 ns) is chosen as primary_gpu.

@@ -391,7 +391,12 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
     constants = _layout(records_file, per_segment, warps_per_cta)
     plan = _vocabulary(summary, out_dir)
     probe = read_input(ProbeSpec, out_dir / INPUT / probe_format.FILE_NAME)
-    timeline = decode.read_timeline(records_file, constants, plan)
+    env = summary.get("env") if isinstance(summary, dict) else {}
+    timer_hz = int(env.get("timer_hz") or 1_000_000_000)
+    timeline = decode.read_timeline(
+        records_file, constants, plan,
+        timer_hz=timer_hz, timer_domains=env.get("timer_domains") or (),
+    )
     asked, whole = trace.cost(timeline, shown)
     if asked > trace.BUDGET:
         raise _no_trace(
@@ -1574,8 +1579,12 @@ class _Call:
         The first capture and the low-frequency retry read exactly these three things in
         this order, so one path serves both and they cannot drift apart.
         """
+        timer_hz = platform.timer_hz if platform is not None else 1_000_000_000
+        domains = tuple(d.units for d in platform.timer_domains) if platform is not None else ()
         timelines = {
-            gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
+            gpu: decode.read_timeline(
+                p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains
+            )
             for gpu, p in run6[0].items()
         }
         windows = _resolve_recorded_windows(
@@ -2034,6 +2043,8 @@ class _Call:
             "env": {
                 "device": platform.name,
                 "sm_count": platform.compute_units,
+                "timer_hz": platform.timer_hz,
+                "timer_domains": [list(d.units) for d in platform.timer_domains],
                 "gpus_used": cards,
                 "gpus_by_run": by_run,
                 "weaveprof": _engine_version(),

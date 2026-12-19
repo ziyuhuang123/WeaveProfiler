@@ -20,6 +20,9 @@ adding a function (Spec 9).
 How records become times: each warp's records carry its SM's cycle counter;
 its entry and exit anchors carry both the cycle counter and the global
 timer, so each warp gets its own straight line from cycles to nanoseconds.
+The global timer's ticks are nanoseconds only when it runs at 1 GHz: the
+device description's `timer_hz` says what it really runs at, and the two
+anchor deltas are scaled by it before any rate is fitted.
 Where the rate (ns per cycle) of a warp comes from, in this order:
 1. its own two anchors;
 2. without an exit anchor (its segment filled up, or the kernel stopped it):

@@ -197,9 +197,40 @@ int wp_copy(void* host, unsigned long long device, unsigned long long bytes) {
 }
 
 /* Start (1) or stop (0) the range a collector started with a profiler-API
- * capture range records. Without a collector these do nothing. */
+ * capture range records. Without a collector these do nothing.
+ *
+ * The runtime's markers are preferred when its library can be opened: some
+ * collectors intercept only those, and the driver pair then records nothing. */
+static int (*p_rt_start)(void);
+static int (*p_rt_stop)(void);
+static int g_rt_looked;
+
+static void wp_runtime_marks(void) {
+    if (g_rt_looked) return;
+    g_rt_looked = 1;
+    static const char* names[] = {"libcudart.so.13", "libcudart.so.12", "libcudart.so"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0] && !p_rt_start; ++i) {
+        void* rt = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+        if (!rt) continue;
+        void* a = dlsym(rt, "cudaProfilerStart");
+        void* b = dlsym(rt, "cudaProfilerStop");
+        if (a && b) {
+            p_rt_start = (int (*)(void))a;
+            p_rt_stop = (int (*)(void))b;
+        }
+    }
+}
+
 int wp_mark(int start) {
     WP_OPENED();
+    wp_runtime_marks();
+    if (p_rt_start) {
+        int r = start ? p_rt_start() : p_rt_stop();
+        if (r != 0)
+            return fail(CUDA_SUCCESS, "cannot %s the profiler range (runtime code %d)",
+                        start ? "start" : "stop", r);
+        return 0;
+    }
     if (start) WP_CHECK(p_cuProfilerStart(), "cannot start the profiler range");
     else WP_CHECK(p_cuProfilerStop(), "cannot stop the profiler range");
     return 0;

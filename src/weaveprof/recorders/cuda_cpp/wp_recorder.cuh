@@ -302,24 +302,24 @@ struct KernelScope {
         "add.u32 %%n, %0, 1;\n\t"                                /* index after this record ... */ \
         "and.b32 %%n, %%n, " WP_STR_(WP_SEGMENT_MASK) ";\n\t"    /* ... wraps to 0 when the     */ \
         "setp.eq.u32 %%p, %%n, 0;\n\t"                           /* segment is full or cursor   */ \
-        "@%%p bra WP_FULL_%=;\n\t"                               /* is inert: write nothing     */ \
+        "@%%p bra WP_FULL_" WP_STR_(ID) ";\n\t"                               /* is inert: write nothing     */ \
         "mul.wide.u32 %%a, %0, 16;\n\t"                          /* byte offset of the record   */ \
         "add.u64 %%a, %%a, " WP_STR_(WP_BASE) ";\n\t"            /* its address                 */ \
         "mov.u64 %%t, %%clock64;\n\t"                            /* the clock read              */ \
         "mov.b64 {%%lo, %%hi}, %%t;\n\t"                         /* as two 32-bit halves        */ \
         "st.global.cs.v4.u32 [%%a], {%%lo, %%hi, " WP_STR_(ID) ", " AUX "};\n\t" /* the store   */ \
         "add.u32 %0, %0, 1;\n\t"                                 /* advance the cursor          */ \
-        "bra WP_DONE_%=;\n\t"                                    /* end of the fast path        */ \
-        "WP_FULL_%=:\n\t"                                        /* full, or inert:             */ \
+        "bra WP_DONE_" WP_STR_(ID) ";\n\t"                                    /* end of the fast path        */ \
+        "WP_FULL_" WP_STR_(ID) ":\n\t"                                        /* full, or inert:             */ \
         "setp.eq.u32 %%p, %0, 0xffffffff;\n\t"                   /* = WP_INERT: nothing lost,   */ \
-        "@%%p bra WP_DONE_%=;\n\t"                               /* nothing to count            */ \
+        "@%%p bra WP_DONE_" WP_STR_(ID) ";\n\t"                               /* nothing to count            */ \
         "shr.u32 %%n, %0, " WP_STR_(WP_SEGMENT_LOG2) ";\n\t"     /* full: which segment         */ \
         "mul.wide.u32 %%a, %%n, " WP_STR_(WP_SEGMENT_BYTES) ";\n\t" /* its byte offset          */ \
         "add.u64 %%a, %%a, " WP_STR_(WP_LOST_WORD) ";\n\t"       /* address of its `lost` word  */ \
         "ld.global.u32 %%lo, [%%a];\n\t"                         /* only lane 0 of this warp    */ \
         "add.u32 %%lo, %%lo, 1;\n\t"                             /* writes it, so a plain add   */ \
         "st.global.u32 [%%a], %%lo;\n\t"                         /* is enough: one more lost    */ \
-        "WP_DONE_%=:\n\t"                                        /* done                        */ \
+        "WP_DONE_" WP_STR_(ID) ":\n\t"                                        /* done                        */ \
         "}"                                                      /* end of the local registers  */ \
         __VA_ARGS__)
 

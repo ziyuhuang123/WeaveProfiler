@@ -141,6 +141,74 @@ def test_times_are_nanoseconds_on_each_warps_own_line():
     assert t.out_of_order == 0 and set(t.unpaired.values()) == {0}
 
 
+def test_the_wall_timers_tick_rate_scales_every_time_to_nanoseconds(tmp_path):
+    """The anchors count the device's wall timer, not nanoseconds: a timer slower than
+    1 GHz makes every decoded time longer than its tick count, by exactly 1e9/timer_hz.
+    The default (1 GHz) leaves a one-tick-per-nanosecond device untouched."""
+    from weaveprof.frontends.base import RecorderConstants
+
+    buf = make(
+        {0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200,
+             "records": [(110, A, 0), (130, A_, 0)]}},
+        1,
+    )
+    ns = decode.timeline_of(buf, 1, PLAN)
+    half = decode.timeline_of(buf, 1, PLAN, timer_hz=500_000_000)
+    assert list(ns.warps["end"]) == [100.0]  # 100 ticks of 1 ns
+    assert list(half.warps["end"]) == [200.0]  # the same 100 ticks of 2 ns
+    a_ns, a_half = ns.spans["/regions/0"], half.spans["/regions/0"]
+    assert list(a_half["start"]) == [2 * s for s in a_ns["start"]]
+    assert list(a_half["end"]) == [2 * e for e in a_ns["end"]]
+    assert list(half.warps["rate"]) == [2 * r for r in ns.warps["rate"]]
+    assert list(half.warps["start"]) == list(ns.warps["start"]) == [0.0]
+
+    path = tmp_path / "records.bin"
+    # `make` leaves the launch's info words zero: the segments plus 28 zero bytes are the file.
+    path.write_bytes(buf.records.tobytes() + bytes(4 * 7))
+    constants = RecorderConstants(False, 1, 0, K, 1)
+    from_file = decode.read_timeline(path, constants, PLAN, timer_hz=500_000_000)
+    assert list(from_file.warps["end"]) == [200.0]
+
+    # 866666667 Hz is 15/13 ns a tick to within a part in 1e9.
+    slower = decode.timeline_of(buf, 1, PLAN, timer_hz=866_666_667)
+    assert slower.warps["end"][0] == pytest.approx(100.0 * 15 / 13, rel=1e-8)
+
+
+def test_independent_timer_zeros_are_measured_and_removed():
+    """Two groups of units whose wall timers started 1000 ticks apart: the launch's first
+    wave reaches both together, so each group's earliest entry anchor measures its zero.
+    The offset is removed from both anchors of the group's warps and reported."""
+    buf = make(
+        {
+            0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, A, 0), (130, A_, 0)]},
+            1: {"t0": 2000, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(110, A, 0), (130, A_, 0)]},
+        },
+        2,
+    )
+    plain = decode.timeline_of(buf, 1, PLAN)
+    assert list(plain.warps["start"]) == [0.0, 1000.0]
+    assert list(plain.warps["end"]) == [100.0, 1100.0]
+
+    domains = ((0,), (20,))
+    fixed = decode.timeline_of(buf, 1, PLAN, timer_domains=domains)
+    # The second group's zero was 1000 ticks late: both its anchors move back by that much.
+    assert list(fixed.warps["start"]) == [0.0, 0.0]
+    assert list(fixed.warps["end"]) == [100.0, 100.0]
+    assert list(fixed.spans["/regions/0"]["start"]) == [10.0, 10.0]
+    # Each warp's own line is untouched: the offset is a constant of its group's timer.
+    assert list(fixed.warps["rate"]) == list(plain.warps["rate"]) == [1.0, 1.0]
+
+    # A group with no warp that opened measures nothing, and units in no declared group
+    # keep the times their own anchors say.
+    part = decode.timeline_of(buf, 1, PLAN, timer_domains=((0,), (7,)))
+    assert list(part.warps["start"]) == [0.0, 1000.0]
+    # The tick rate and the zeros compose: 1000 ticks of a 500 MHz timer are 2000 ns.
+    both = decode.timeline_of(buf, 1, PLAN, timer_hz=500_000_000, timer_domains=domains)
+    assert list(both.warps["end"]) == [200.0, 200.0]
+
+
 def test_a_region_inside_another_knows_its_parent():
     t = decode.timeline_of(two_warps(), 2, PLAN)
     (b,) = t.spans["/regions/1"]

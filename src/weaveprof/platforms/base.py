@@ -43,6 +43,19 @@ class HardwareCurve(Strict):
     reference: bool = False
 
 
+class TimerDomain(Strict):
+    """Compute units whose wall-anchor readings share one static zero.
+
+    A device built from several dies may give each die its own wall timer: all tick at
+    the same rate, but their zeros differ by a constant that is not time the kernel
+    spent. Declaring the groups lets the decoder measure each group's zero from its
+    earliest entry anchor and remove the difference. Empty means one timer for the
+    whole device.
+    """
+
+    units: tuple[int, ...]
+
+
 class Platform(Strict):
     """Description of one GPU device or architecture class."""
 
@@ -59,6 +72,12 @@ class Platform(Strict):
     # Stack load/store mnemonics inspected to flag instrumentation-induced register spills.
     stack_instructions: tuple[str, ...]
     unit: UnitLimits
+    # Tick rate of the device's wall-anchor timer (Hz). The default makes one tick one
+    # nanosecond; a device whose timer ticks slower says so here, and the decoder scales
+    # its anchors to nanoseconds with it.
+    timer_hz: int = 1_000_000_000
+    # Groups of compute units with independent static wall-timer zeros (see TimerDomain).
+    timer_domains: tuple[TimerDomain, ...] = ()
     # Collector metric set, sampling rate, and curve definitions.
     metric_set: str
     metric_frequency_hz: int
