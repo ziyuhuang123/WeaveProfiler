@@ -946,7 +946,16 @@ def _commit_power_artifact(
         return retracted_rows, retracted_summary
 
 
-def _bound_calibration(calibration: Any, uuid: Any, *, cards: int) -> Any:
+def _proves_one_card(uuids: Collection[Any]) -> bool:
+    """Positive proof that these rows describe ONE physical card: every row names a
+    non-empty UUID and they all normalize to the same one. A missing UUID or a
+    normalized conflict proves nothing of the kind -- an unnamed row is never assumed
+    to be a named one, so it can never shrink the set toward a single-card attribution."""
+    keys = {_norm_uuid(u) for u in uuids}
+    return len(keys) == 1 and "" not in keys
+
+
+def _bound_calibration(calibration: Any, uuid: Any, *, single_card: bool) -> Any:
     """The calibration measured on the card whose UUID this is, or None (uncalibrated).
 
     A per-UUID measurement is looked up strictly by that card's UUID: the vendor's listing
@@ -956,7 +965,9 @@ def _bound_calibration(calibration: Any, uuid: Any, *, cards: int) -> Any:
     turns real serial scheduling into fabricated concurrency at the same total span.
 
     A legacy single-card measurement (no `by_uuid`) can only be attributed when the call
-    used exactly one physical GPU; with several, there is no card it can be said to be of.
+    POSITIVELY proved one physical card (`single_card`): every GPU row named the same
+    non-empty normalized UUID. A row that lost its UUID, or two rows whose UUIDs conflict,
+    leave the legacy measurement unattributable -- it is refused, never broadcast.
     """
     if calibration is None:
         return None
@@ -969,19 +980,36 @@ def _bound_calibration(calibration: Any, uuid: Any, *, cards: int) -> Any:
             if _norm_uuid(raw) == key:
                 return card
         return None
-    return calibration if cards == 1 else None
+    return calibration if single_card else None
 
 
 def _calibration_single_view(
-    calibration: Any,
+    calibration: Any, targets: Collection[Any],
 ) -> tuple[dict[int, int] | None, int | None, str | None]:
     """The one measurement that is true of every card of the call, for the legacy
-    single-card metadata: that card's own when one was measured, the shared one when
-    several agree, and nothing when they disagree -- no offset is then true of all."""
+    single-card metadata.
+
+    The successfully calibrated cards must COVER the call's own target cards: when a
+    target card is missing from the measurement, or a target row never named its card,
+    no offset is true of all of them and nothing is broadcast. Among the covered cards
+    the offsets and error bounds must also agree; disagreement answers nothing. A legacy
+    measurement names no card, so it is only attributed when the targets positively prove
+    one physical card."""
     if calibration is None:
         return None, None, None
+    wanted = {_norm_uuid(u) for u in targets}
+    if not wanted or "" in wanted:
+        return None, None, None
     by_uuid = getattr(calibration, "by_uuid", None) or {}
-    cards = list(by_uuid.values()) or [calibration]
+    if by_uuid:
+        covered = {_norm_uuid(u): card for u, card in by_uuid.items()}
+        if not wanted <= set(covered):
+            return None, None, None
+        cards = [covered[u] for u in sorted(wanted)]
+    else:
+        if not _proves_one_card(targets):
+            return None, None, None
+        cards = [calibration]
     first = cards[0]
     if all(
         c.offsets_ticks == first.offsets_ticks and c.uncertainty_ns == first.uncertainty_ns
@@ -1019,32 +1047,57 @@ def _domain_offset_map(raw: Any) -> dict[int, int]:
 
 
 def _artifact_cards(summary: Any) -> int:
-    """How many physical GPUs the artifact's own per-GPU rows describe."""
+    """How many physical GPUs the artifact's own per-GPU rows describe.
+
+    Rows naming the same normalized UUID are one card. A row that does not name its card
+    is counted as a card of its own: it is not proved to be any named one, so it can never
+    shrink the count toward a single-card attribution (the old `len(uuids - {""}) or
+    len(rows)` collapsed a named row plus an unnamed row to 1 and let a legacy broadcast
+    offset answer for the unnamed GPU)."""
     rows = summary.get("per_gpu") if isinstance(summary, dict) else None
     rows = rows if isinstance(rows, list) else []
-    uuids = {
-        _norm_uuid((r.get("device") or {}).get("uuid"))
-        for r in rows if isinstance(r, dict) and isinstance(r.get("device"), dict)
-    }
-    return len(uuids - {""}) or len(rows)
+    named: set[str] = set()
+    unnamed = 0
+    for r in rows:
+        key = (
+            _norm_uuid((r.get("device") or {}).get("uuid"))
+            if isinstance(r, dict) and isinstance(r.get("device"), dict) else ""
+        )
+        if key:
+            named.add(key)
+        else:
+            unnamed += 1
+    return len(named) + unnamed
+
+
+def _artifact_proves_one_card(summary: Any) -> bool:
+    """Whether the artifact's per-GPU rows positively prove ONE physical card: every row
+    names a non-empty UUID and they all normalize to the same one. A missing or conflicting
+    UUID proves nothing, so a legacy single-card offset is never attributed through it."""
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return False
+    uuids = []
+    for r in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("device"), dict):
+            return False
+        uuids.append(r["device"].get("uuid"))
+    return _proves_one_card(uuids)
 
 
 def _gpu_uuid(summary: Any, gpu: int) -> str | None:
-    """The physical UUID of GPU `gpu` as the artifact recorded it: the target process's
-    own report first, then the single card of a one-GPU artifact. None when the artifact
-    does not say which card this GPU is -- an unbindable calibration is then refused."""
+    """The physical UUID of GPU `gpu` as the artifact's own per-GPU row recorded it.
+
+    None when that row does not name its card: `env.gpus_used` is NEVER substituted for a
+    missing row UUID -- the call's other card is not proof this row ran on it, and borrowing
+    its identity would bind another card's calibration. An unbindable calibration is refused."""
     rows = summary.get("per_gpu") if isinstance(summary, dict) else None
     for row in rows if isinstance(rows, list) else ():
         if isinstance(row, dict) and row.get("gpu") == gpu:
             device = row.get("device")
             if isinstance(device, dict) and device.get("uuid"):
                 return str(device["uuid"])
-    env = summary.get("env") if isinstance(summary, dict) else {}
-    used = env.get("gpus_used") if isinstance(env, dict) else None
-    if isinstance(used, list) and len(used) == 1 and isinstance(used[0], dict):
-        value = used[0].get("uuid")
-        if isinstance(value, str) and value:
-            return value
+            return None
     return None
 
 
@@ -1107,11 +1160,12 @@ def _export_calibration(
     uncertainty = env.get("timer_domain_uncertainty_ns")
     by_uuid = _calibration_by_uuid(summary)
     if by_uuid is None:
-        if offsets is not None and len(domains) > 1 and _artifact_cards(summary) > 1:
+        if offsets is not None and len(domains) > 1 and not _artifact_proves_one_card(summary):
             raise decode.Uncalibrated(
-                f"{SUMMARY} holds one cross-domain offset for {_artifact_cards(summary)} GPUs "
-                "and no per-UUID calibration: which card it was measured on is not recorded, "
-                "so it cannot be used for any of them",
+                f"{SUMMARY} holds one cross-domain offset for {_artifact_cards(summary)} GPU(s) "
+                "and no per-UUID calibration, and its per-GPU rows do not prove one physical "
+                "card (a UUID is missing or conflicting): which card it was measured on is "
+                "not recorded, so it cannot be used for any of them",
                 {"gpus": _artifact_cards(summary)},
             )
         return offsets, uncertainty
@@ -1843,17 +1897,17 @@ class _Call:
         timer_hz = platform.timer_hz if platform is not None else 1_000_000_000
         domains = tuple(d.units for d in platform.timer_domains) if platform is not None else ()
         calibration = self._measure_timer_calibration(platform)
-        uuids = {
+        uuids = [
             _norm_uuid((p.result.get("device") or {}).get("uuid")) for p in run6[0].values()
-        }
-        cards = len(uuids - {""}) or len(run6[0])
+        ]
+        single_card = _proves_one_card(uuids)
         timelines = {}
         for gpu, p in run6[0].items():
             # Each GPU is decoded with the offsets measured on ITS OWN card: a card the
             # measurement does not cover gets None, and the decoder refuses its
             # cross-domain timeline rather than borrowing another card's zeros.
             card = _bound_calibration(
-                calibration, (p.result.get("device") or {}).get("uuid"), cards=cards
+                calibration, (p.result.get("device") or {}).get("uuid"), single_card=single_card
             )
             timelines[gpu] = decode.read_timeline(
                 p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains,
@@ -2284,11 +2338,14 @@ class _Call:
                 elif panel_d is None:
                     shown_in_figure["panel_d"] = None
         calibration = self._measure_timer_calibration(platform)
-        offsets_view, uncertainty_view, source_view = _calibration_single_view(calibration)
+        target_uuids = [c.get("uuid") for c in cards]
+        offsets_view, uncertainty_view, source_view = _calibration_single_view(
+            calibration, target_uuids
+        )
         by_uuid = dict(getattr(calibration, "by_uuid", None) or {})
-        if not by_uuid and calibration is not None and len(cards) == 1 and cards[0].get("uuid"):
-            # A backend that measured one card without naming it: the call's own GPU is
-            # the card it was measured on, so the artifact still records it per UUID.
+        if not by_uuid and calibration is not None and _proves_one_card(target_uuids):
+            # A backend that measured one card without naming it: the call positively
+            # proved one physical card, so the artifact still records it per UUID.
             by_uuid = {str(cards[0]["uuid"]): calibration}
         calibration_payload = {
             str(uuid): {

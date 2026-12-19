@@ -211,7 +211,7 @@ class Ppu(Nvidia):
     def read(
         self, raw_dir: Path, platform: Platform, visible_devices: str | None,
         devices: Sequence[tuple[int, str]] = (), frequency_hz: int | None = None,
-        output_dir: Path | None = None,
+        output_dir: Path | None = None, targets: Sequence[tuple[str, int]] = (),
     ) -> CaptureData:
         source_dir = output_dir if output_dir is not None else raw_dir
         reports = sorted(source_dir.glob(f"{REPORT}*.asysrep"))
@@ -239,7 +239,10 @@ class Ppu(Nvidia):
             # to the raw ID would map an unseen device onto ordinal 0's work.
             kernels["device"] = [order.get(int(d), -1) for d in kernels["device"]]
         hardware = (
-            _hardware(reports[0], database, platform, devices, frequency_hz)
+            _hardware(
+                reports[0], database, platform, devices, frequency_hz,
+                self._target_dispatch_groups(devices, targets),
+            )
             if devices and reports else None
         )
         return CaptureData(
@@ -248,6 +251,36 @@ class Ppu(Nvidia):
             # own clock; the wall anchor is that clock's epoch offset.
             0, time.time_ns() - time.monotonic_ns(),
         )
+
+    def _target_dispatch_groups(
+        self, devices: Sequence[tuple[int, str]], targets: Sequence[tuple[str, int]],
+    ) -> tuple[tuple[int, int], ...]:
+        """The run's own `(physical device, pid)` pairs for dispatch-level verification.
+
+        Each target `(UUID, pid)` is resolved to the collector's physical device index by
+        normalized UUID -- first among the sampled `devices`, then against the machine's
+        full listing (a `WEAVEPROF_HW_DEVICES=first` call samples one card but may run on
+        several). A target whose card cannot be resolved is refused, never dropped: an
+        unverifiable process identity must not silently weaken the same-capture check.
+        """
+        if not targets:
+            return ()
+        index_of = {_uuid(u): i for i, u in devices}
+        if any(_uuid(u) not in index_of for u, _ in targets):
+            scope = {**os.environ, HW_DEVICES_ENV: "all"}
+            scope.pop(self.devices_variable, None)
+            for i, u in self.hardware_devices(scope):
+                index_of.setdefault(_uuid(u), i)
+        pairs = []
+        for u, pid in targets:
+            key = _uuid(u)
+            if key not in index_of:
+                raise ValueError(
+                    f"the run's process {pid} reports GPU {u!r}, which is not a device of "
+                    "this machine: its dispatch identity cannot be verified against the capture"
+                )
+            pairs.append((index_of[key], int(pid)))
+        return tuple(pairs)
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         found = []
@@ -288,9 +321,10 @@ class Ppu(Nvidia):
 
         Returns None -- honestly uncalibrated, for the gate to refuse -- when this
         machine has no such device or the probe cannot be built. A card whose own run
-        fails or whose readings are not causal is left OUT of `by_uuid`: the gate then
-        refuses that card's cross-domain timeline, and no other card's offsets are
-        borrowed for it. Never a guess from the records.
+        fails, whose readings are not causal, or whose probe does not self-report the
+        SAME physical UUID it was restricted to (the runtime-API identity loop) is left
+        OUT of `by_uuid`: the gate then refuses that card's cross-domain timeline, and no
+        other card's offsets are borrowed for it. Never a guess from the records.
 
         The probe is built and run inside `work_dir` (the caller's isolated working
         directory) when given, never in a shared system temporary directory.
@@ -566,6 +600,7 @@ def _frequency_scale_to_mhz(
 def _dispatch_offset(
     database: Path, kern: Sequence[Mapping[str, str]],
     devices: Sequence[tuple[int, str]] = (),
+    targets: Sequence[tuple[int, int]] = (),
 ) -> int:
     """The export-to-report time offset, matched dispatch by dispatch.
 
@@ -576,11 +611,17 @@ def _dispatch_offset(
     pairs unrelated events whenever the two lists do not begin with the same launch.
 
     Same-source verification: the two views must describe the SAME capture, so every
-    `(device, pid)` group of either side must be present and matched on the other, and
-    at least one of the run's own devices must be verified in both. A report of another
-    capture that happens to share a kernel name and one coincident dispatch is refused,
-    not aligned through that one event: skipping a group the export does not know would
-    let a same-named foreign report pass on a single coincidence.
+    `(device, pid)` group of either side must be present and matched on the other. A
+    report of another capture that happens to share a kernel name and one coincident
+    dispatch is refused, not aligned through that one event: skipping a group the export
+    does not know would let a same-named foreign report pass on a single coincidence.
+
+    Target verification: `targets` are the run's own `(device, pid)` pairs. EVERY one
+    must be present in BOTH the export and the report -- a non-empty device intersection
+    (`target & verified`) is not enough, because a report of another process on the same
+    device (pid 987 where the run was pid 123) shares the device yet is not this run's
+    capture. When no target pairs are given, at least one of the run's devices must still
+    be verified in both.
     """
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -666,7 +707,17 @@ def _dispatch_offset(
             f"report-only {report_only}, export-only {export_only}: a same-named report "
             f"of another capture is not aligned through its {matched} coincident dispatch(es)"
         )
-    if devices:
+    if targets:
+        wanted = {(int(device), int(pid)) for device, pid in targets}
+        in_export, in_report = set(db_groups), set(csv_groups)
+        if not wanted <= in_export or not wanted <= in_report:
+            raise ValueError(
+                f"the run's target (device, pid) groups {sorted(wanted)} are not all verified "
+                f"in both views: missing from the export {sorted(wanted - in_export)}, "
+                f"missing from the report {sorted(wanted - in_report)}: a report of another "
+                "process (even on the same device) is not this run's capture"
+            )
+    elif devices:
         target = {int(index) for index, _ in devices}
         verified = {d for d, _ in db_groups} & {d for d, _ in csv_groups}
         if not target & verified:
@@ -683,6 +734,7 @@ def _dispatch_offset(
 def _hardware(
     report: Path, database: Path, platform: Platform,
     devices: Sequence[tuple[int, str]], frequency_hz: int | None,
+    targets: Sequence[tuple[int, int]] = (),
 ) -> HardwareData | None:
     rows = _stats_csv(report, "metrics", METRIC_REPORT)
     if not rows:
@@ -690,7 +742,7 @@ def _hardware(
     kern = _stats_csv(report, "kernels", KERNEL_REPORT)
     if not kern:
         return None
-    offset = _dispatch_offset(database, kern, devices)
+    offset = _dispatch_offset(database, kern, devices, targets)
     frequency_metrics = {
         metric for curve in platform.curves if curve.unit == "mhz" for metric in curve.metrics
     }
@@ -784,14 +836,19 @@ def _card_calibration(
 ) -> TimerCalibration | None:
     """One card's measurement from its own probe run, or None when that run says nothing
     usable: a FAULT, a missing representative, the wrong number of rounds, a representative
-    outside its domain, or rounds whose feasible intervals do not intersect."""
+    outside its domain, rounds whose feasible intervals do not intersect, or a probe that
+    does not self-report the SAME physical UUID it was meant to measure. The UUID closes
+    the identity loop (`expected == probe_reported`): a missing or mismatched self-report
+    refuses this card's calibration rather than attributing a measurement to the wrong card."""
     try:
         parsed = _parse_probe(stdout)
     except ValueError:
         return None
     if parsed is None:
         return None
-    rounds, smids = parsed
+    rounds, smids, reported = parsed
+    if reported is None or not _uuid(uuid) or _uuid(reported) != _uuid(uuid):
+        return None
     if (
         len(rounds) != _CALIBRATION_ROUNDS
         or smids[0] not in units0 or smids[1] not in units1
@@ -809,23 +866,30 @@ def _card_calibration(
     )
 
 
-def _parse_probe(text: str) -> tuple[list[tuple[int, int, int]], tuple[int, int]] | None:
-    """The probe's `SM a b` and `ROUND t0_a t1 t0_b` lines; None on a FAULT or no SM line."""
+def _parse_probe(
+    text: str,
+) -> tuple[list[tuple[int, int, int]], tuple[int, int], str | None] | None:
+    """The probe's `UUID x`, `SM a b` and `ROUND t0_a t1 t0_b` lines; None on a FAULT or no
+    SM line. The UUID is the device's own runtime self-report, or None when the probe never
+    prints one (a legacy or silent probe whose card identity is then unproven)."""
     rounds: list[tuple[int, int, int]] = []
     smids: tuple[int, int] | None = None
+    uuid: str | None = None
     for line in text.splitlines():
         parts = line.split()
         if not parts:
             continue
         if parts[0] == "FAULT":
             return None
-        if parts[0] == "SM" and len(parts) == 3:
+        if parts[0] == "UUID" and len(parts) == 2:
+            uuid = parts[1]
+        elif parts[0] == "SM" and len(parts) == 3:
             smids = (int(parts[1]), int(parts[2]))
         elif parts[0] == "ROUND" and len(parts) == 4:
             rounds.append((int(parts[1]), int(parts[2]), int(parts[3])))
     if smids is None:
         return None
-    return rounds, smids
+    return rounds, smids, uuid
 
 
 # The cross-domain calibration microkernel. One thread per CTA; each CTA reads its SM id
@@ -960,6 +1024,18 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(h_out, out, sizeof h_out, cudaMemcpyDeviceToHost));
     if (h_fault || h_elect[0] != 1 || h_elect[1] != 1)
         return fault("no representative on both domains");
+    /* Self-report the physical UUID of the device this probe actually ran on (the
+     * visibility restriction makes it the current device), so the caller can prove the
+     * measurement belongs to the card it was meant for -- expected == reported. */
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    cudaDeviceProp prop;
+    CK(cudaGetDeviceProperties(&prop, dev));
+    char uuid[33];
+    for (int i = 0; i < 16; ++i)
+        snprintf(uuid + 2 * i, 3, "%02x", (unsigned char)prop.uuid.bytes[i]);
+    uuid[32] = '\0';
+    printf("UUID %s\n", uuid);
     printf("SM %llu %llu\n", h_out[3 * ROUNDS], h_out[3 * ROUNDS + 1]);
     for (int r = 0; r < ROUNDS; ++r)
         printf("ROUND %llu %llu %llu\n", h_out[3 * r], h_out[3 * r + 1], h_out[3 * r + 2]);

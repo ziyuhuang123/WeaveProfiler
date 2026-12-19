@@ -601,8 +601,35 @@ def injected(
     return found
 
 
+def _run_process_targets(out_dir: Path) -> list[tuple[str, int]]:
+    """The run's own processes as `(GPU UUID, pid)` pairs, from the helper result.json
+    each wrote. A backend that aligns dispatch-level views uses these to prove the
+    capture belongs to THESE processes on THESE cards. A process that named no card is
+    still listed (with an empty UUID) so the reader can refuse an unverifiable identity
+    rather than silently drop it."""
+    targets: list[tuple[str, int]] = []
+    for proc_dir in sorted(out_dir.glob("process-*")):
+        result_file = proc_dir / "result.json"
+        if not result_file.is_file():
+            continue
+        try:
+            result = json.loads(result_file.read_text())
+        except (OSError, ValueError):
+            continue
+        pid = result.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool):
+            uuid = (result.get("device") or {}).get("uuid")
+            targets.append((str(uuid) if isinstance(uuid, str) else "", pid))
+    return targets
+
+
 def read(platform: Platform, out_dir: Path, sudo_cleanup: bool = False) -> CaptureData:
-    """Read kernel windows and hardware metrics, then remove raw and collector scratch dirs."""
+    """Read kernel windows and hardware metrics, then remove raw and collector scratch dirs.
+
+    The run's own process identities (UUID, pid) are read from its helper results and
+    handed to the backend so a dispatch-level alignment can verify the capture is this
+    run's, not another process's on the same device.
+    """
     raw_dir = out_dir / RAW_DIR
     try:
         seen = _read_launch_json(raw_dir)
@@ -617,7 +644,8 @@ def read(platform: Platform, out_dir: Path, sudo_cleanup: bool = False) -> Captu
             if verified is not None:
                 kwargs["output_dir"] = verified[0]
         return vendor_of(platform).read(
-            raw_dir, platform, seen.get("visible_devices"), devices, **kwargs
+            raw_dir, platform, seen.get("visible_devices"), devices,
+            targets=_run_process_targets(out_dir), **kwargs
         )
     finally:
         _cleanup_raw(raw_dir, out_dir, sudo_cleanup)

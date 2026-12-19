@@ -26,11 +26,13 @@ from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import ExitCode, HardwareMode
 from weaveprof.platforms import load
 from weaveprof.platforms.base import TimerCalibration, TimerDomain
+from weaveprof.platforms.nvidia import _uuid
 from weaveprof.platforms.ppu import (
     _CALIBRATION_PROBE,
     _CALIBRATION_ROUNDS,
     Ppu,
     _branch_target,
+    _card_calibration,
     _dispatch_offset,
     _pingpong_offset,
 )
@@ -87,10 +89,11 @@ def test_broadcasting_one_cards_offset_fabricates_concurrency_at_the_same_span()
 
 
 def _probe_answers(offsets: dict[str, int]):
-    """Per-card probe stdout: 16 causal rounds whose feasible interval pins `offset`."""
+    """Per-card probe stdout: the card's own physical-UUID self-report plus 16 causal
+    rounds whose feasible interval pins `offset`."""
     answers = {}
     for uuid, offset in offsets.items():
-        lines = ["SM 3 23"]
+        lines = [f"UUID {_uuid(uuid)}", "SM 3 23"]
         for i in range(_CALIBRATION_ROUNDS):
             a = 1_000_000 + i * 100_000
             rtt = 20_000 + 1000 * i
@@ -166,6 +169,58 @@ def test_the_probe_is_built_and_run_in_the_callers_work_directory(monkeypatch, t
     for path in (compile_cmd[-3], compile_cmd[-1], run_cmd[0]):
         assert Path(path).is_relative_to(work), path
     assert not list(Path("/tmp").glob("weaveprof-calibrate-*"))
+
+
+# --- P1-1: the probe self-reports the physical UUID it ran on ------------------
+
+
+def test_a_probe_reporting_another_cards_uuid_is_refused(monkeypatch):
+    """Astra P1-1 counterexample: the probe restricted to card A self-reports card B's
+    UUID. The identity loop (expected == probe_reported) must refuse card A's calibration
+    instead of attributing B's measurement to A; card B's own honest run is still kept."""
+    answers = _probe_answers({UUID_A: 100, UUID_B: 0})
+    answers[UUID_A] = answers[UUID_A].replace(f"UUID {_uuid(UUID_A)}", f"UUID {_uuid(UUID_B)}")
+    _two_card_probe(monkeypatch, answers)
+    calibration = Ppu().calibrate_timer_domains(load("zw_m890p"), {})
+    assert calibration is not None
+    assert set(calibration.by_uuid) == {UUID_B}  # A refused, never answered with B's
+    assert calibration.by_uuid[UUID_B].offsets_ticks == {0: 0, 1: 0}
+
+
+def test_a_probe_that_never_reports_its_uuid_is_refused(monkeypatch):
+    """A probe whose stdout carries no UUID self-report leaves the card identity unproven:
+    its calibration is refused (None), never attributed to the card it was meant for."""
+    answers = _probe_answers({UUID_A: 100})
+    answers[UUID_A] = "\n".join(
+        line for line in answers[UUID_A].splitlines() if not line.startswith("UUID ")
+    ) + "\n"
+    _two_card_probe(monkeypatch, answers, devices=((2, UUID_A),))
+    assert Ppu().calibrate_timer_domains(load("zw_m890p"), {}) is None
+
+
+def test_the_probe_source_queries_and_prints_the_runtime_device_uuid():
+    """The identity loop is closed in the probe itself: it asks the runtime API for the
+    device it actually ran on and prints that physical UUID, not a hardcoded value."""
+    assert "cudaGetDeviceProperties" in _CALIBRATION_PROBE
+    assert "cudaGetDevice(&dev)" in _CALIBRATION_PROBE
+    assert "prop.uuid.bytes" in _CALIBRATION_PROBE
+    assert 'printf("UUID %s\\n", uuid)' in _CALIBRATION_PROBE
+
+
+def test_card_calibration_binds_the_reported_uuid_to_the_expected_card():
+    """`_card_calibration` accepts only a self-report equal to the expected card's UUID
+    (normalized across the listing's `GPU-` spelling and the runtime's raw hex)."""
+    platform = load("zw_m890p")
+    units0, units1 = platform.timer_domains[0].units, platform.timer_domains[1].units
+    good = _probe_answers({UUID_A: 100})[UUID_A]
+    assert _card_calibration(good, platform, units0, units1, UUID_A) is not None
+    # The raw-hex spelling the runtime reports is the same card as the listing's GPU- form.
+    assert _card_calibration(good, platform, units0, units1, REPORTED_A) is not None
+    assert _card_calibration(good, platform, units0, units1, UUID_B) is None
+    silent = "\n".join(
+        line for line in good.splitlines() if not line.startswith("UUID ")
+    ) + "\n"
+    assert _card_calibration(silent, platform, units0, units1, UUID_A) is None
 
 
 # --- P0: the pipeline binds each GPU to its own card ---------------------------
@@ -434,6 +489,65 @@ def test_a_legacy_broadcast_offset_cannot_answer_for_several_gpus(call, monkeypa
     assert "no per-UUID calibration" in refused.value.problems[0].what
 
 
+def test_a_legacy_offset_cannot_answer_for_a_gpu_whose_row_lost_its_uuid():
+    """Astra P0-1 counterexample: `per_gpu` has two rows, gpu 0 -> GPU-A and gpu 1 -> {}
+    (empty UUID). The old `cards = len(uuids - {""}) or len(rows)` counted ONE card and
+    let the legacy global offset answer for gpu 1. The missing UUID must now refuse the
+    legacy attribution for every GPU, and gpu 1 must never borrow GPU-A's identity."""
+    summary = {
+        "per_gpu": [
+            {"gpu": 0, "device": {"uuid": UUID_A}},
+            {"gpu": 1, "device": {}},
+        ],
+        # The call's other card is recorded here, but it is NOT proof gpu 1 ran on it.
+        "env": {"gpus_used": [{"uuid": UUID_A}]},
+    }
+    assert pipeline._artifact_cards(summary) == 2  # not collapsed to 1
+    assert not pipeline._artifact_proves_one_card(summary)
+    assert pipeline._gpu_uuid(summary, 1) is None  # no blind env.gpus_used fallback
+    assert pipeline._gpu_uuid(summary, 0) == UUID_A
+    offsets = {0: 0, 1: 100}
+    domains = [(0,), (20,)]
+    for gpu in (0, 1):
+        with pytest.raises(decode.Uncalibrated):
+            pipeline._export_calibration(summary, summary["env"], offsets, gpu, domains)
+
+
+def test_single_card_attribution_needs_a_positive_proof():
+    """The legacy single-card measurement is attributed only when every row names the same
+    non-empty normalized UUID; a missing or conflicting UUID proves nothing."""
+    assert pipeline._proves_one_card([UUID_A, UUID_A])
+    assert pipeline._proves_one_card([UUID_A, REPORTED_A])  # same card, two spellings
+    assert not pipeline._proves_one_card([UUID_A, ""])
+    assert not pipeline._proves_one_card([UUID_A, UUID_B])
+    assert not pipeline._proves_one_card([""])
+    assert not pipeline._proves_one_card([])
+    legacy = TimerCalibration({0: 0, 1: 100}, 5, "one unnamed card")
+    assert pipeline._bound_calibration(legacy, UUID_A, single_card=True) is legacy
+    assert pipeline._bound_calibration(legacy, UUID_A, single_card=False) is None
+
+
+def test_the_single_view_requires_the_calibrated_set_to_cover_the_target_cards():
+    """`_calibration_single_view` broadcasts an offset only when the successfully
+    calibrated cards cover EVERY target card of the call; a target left uncalibrated (or
+    unnamed) leaves no offset true of all, so nothing is broadcast."""
+    card_a = TimerCalibration({0: 0, 1: 100}, 5, f"probe on {UUID_A}", (3, 23))
+    per_uuid = TimerCalibration({}, 0, "per-UUID", by_uuid={UUID_A: card_a})
+    # Only A measured, but the call targeted A and B: B is uncovered -> no single view.
+    assert pipeline._calibration_single_view(per_uuid, [UUID_A, UUID_B]) == (None, None, None)
+    # A target that never named its card is also uncovered.
+    assert pipeline._calibration_single_view(per_uuid, [UUID_A, ""]) == (None, None, None)
+    # Covered single target: its own measurement is the view.
+    assert pipeline._calibration_single_view(per_uuid, [UUID_A]) == (
+        {0: 0, 1: 100}, 5, card_a.source
+    )
+    # A legacy measurement is only attributed to a positively proven single card.
+    legacy = TimerCalibration({0: 0, 1: 100}, 5, "legacy")
+    assert pipeline._calibration_single_view(legacy, [UUID_A])[0] == {0: 0, 1: 100}
+    assert pipeline._calibration_single_view(legacy, [UUID_A, UUID_B]) == (None, None, None)
+    assert pipeline._calibration_single_view(legacy, [""]) == (None, None, None)
+
+
 # --- P1-1: causality constrains the offset, not the raw readings -----------------
 
 
@@ -532,6 +646,38 @@ def test_a_target_device_verified_in_neither_report_is_refused(tmp_path):
     rows = [_kern_row(2, 347322, 500)]
     with pytest.raises(ValueError, match="none of the run's devices"):
         _dispatch_offset(database, rows, [(7, "GPU-other")])
+
+
+def test_a_report_of_another_pid_on_the_target_device_is_refused(tmp_path):
+    """Astra P1-2 counterexample: the export and the report both hold (device 2, pid 987)
+    and agree dispatch-by-dispatch, but the run's own process was pid 123 on device 2. The
+    old non-empty device intersection (`target & verified`) passed this foreign-process
+    report because device 2 is verified in both; the full target (device, pid) set must
+    refuse it -- a shared device does not prove the report belongs to the target PID."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(987 << 24, 2, 1000, 1100)])
+    rows = [_kern_row(2, 987, 500)]
+    # Without target pairs the device-level check still sees device 2 verified in both.
+    assert _dispatch_offset(database, rows, [(2, "GPU-a")]) == 500
+    # The run's actual (device, pid) is (2, 123): pid 987's report is not its capture.
+    with pytest.raises(ValueError, match="not all verified"):
+        _dispatch_offset(database, rows, [(2, "GPU-a")], [(2, 123)])
+    # The honest target (2, 987) is verified in both views and aligns.
+    assert _dispatch_offset(database, rows, [(2, "GPU-a")], [(2, 987)]) == 500
+
+
+def test_every_target_device_pid_pair_must_be_verified_in_both_views(tmp_path):
+    """The target set is verified as a WHOLE: both views agree with each other, but the
+    run's second process was pid 456 while they hold pid 999 on that device. Covering only
+    one of the run's (device, pid) groups is not the full capture."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(123 << 24, 2, 1000, 1100), (999 << 24, 3, 2000, 2100)])
+    rows = [_kern_row(2, 123, 500), _kern_row(3, 999, 1500)]
+    devices = [(2, "GPU-a"), (3, "GPU-b")]
+    with pytest.raises(ValueError, match="not all verified"):
+        _dispatch_offset(database, rows, devices, [(2, 123), (3, 456)])
+    # The honest full target set is present in both views and aligns.
+    assert _dispatch_offset(database, rows, devices, [(2, 123), (3, 999)]) == 500
 
 
 # --- P1-4: the error window enters the scientific interpretation -----------------

@@ -346,7 +346,10 @@ class Nvidia(Vendor):
         devices: Sequence[tuple[int, str]] = (),
         frequency_hz: int | None = None,
         output_dir: Path | None = None,
+        targets: Sequence[tuple[str, int]] = (),
     ) -> CaptureData:
+        # `targets` (the run's (UUID, pid) processes) needs no dispatch-level alignment
+        # here: this backend's hardware axis is the session clock, not matched dispatches.
         source_dir = output_dir if output_dir is not None else raw_dir
         reports = sorted(source_dir.glob(f"{REPORT}*.nsys-rep"))
         exports = sorted(source_dir.glob(f"{REPORT}*.sqlite"))

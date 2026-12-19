@@ -219,8 +219,14 @@ class Vendor(Protocol):
         devices: Sequence[tuple[int, str]] = (),
         frequency_hz: int | None = None,
         output_dir: Path | None = None,
+        targets: Sequence[tuple[str, int]] = (),
     ) -> CaptureData:
-        """Read kernel windows and hardware counters from collector output in `raw_dir`."""
+        """Read kernel windows and hardware counters from collector output in `raw_dir`.
+
+        `targets` are the run's own processes as `(GPU UUID, pid)` pairs. A backend that
+        aligns dispatch-level views (export vs report) must verify the target `(device,
+        pid)` set is present in both; backends without such alignment may ignore them.
+        """
 
     def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
         """Whether `mode` is ready on this machine right now, and a diagnostic message."""

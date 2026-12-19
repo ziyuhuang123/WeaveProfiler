@@ -643,7 +643,8 @@ def _calibration_mocks(monkeypatch, stdout: str, gpus=True, devices=True):
 def test_calibration_measures_the_offset_on_the_device_and_pins_the_probe(monkeypatch):
     from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS
 
-    lines = ["SM 3 23"] + [
+    # The stubbed device is (2, "GPU-a"); the probe self-reports that card's normalized UUID.
+    lines = ["UUID a", "SM 3 23"] + [
         f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()
     ]
     asked = _calibration_mocks(monkeypatch, "\n".join(lines) + "\n")
@@ -667,20 +668,23 @@ def test_calibration_measures_the_offset_on_the_device_and_pins_the_probe(monkey
 @pytest.mark.parametrize(
     "scenario",
     ["no_device", "no_visible", "no_compiler", "compile_fails", "fault", "short",
-     "contradictory", "unordered"],
+     "contradictory", "unordered", "uuid_mismatch", "uuid_missing"],
 )
 def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scenario):
-    """P0-1: no multi-domain device, no probe, or bad readings -> None, so the gate
-    refuses a unified timeline instead of the backend guessing an offset."""
+    """P0-1: no multi-domain device, no probe, bad readings, or an unproven card identity
+    -> None, so the gate refuses a unified timeline instead of the backend guessing an
+    offset or attributing a measurement to the wrong card."""
     from weaveprof.platforms import ppu as ppu_module
 
-    good = "\n".join(["SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()])
+    good = "\n".join(
+        ["UUID a", "SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()]
+    )
     stdout = good
     if scenario == "fault":
         stdout = "FAULT no representative on both domains\n"
     elif scenario == "short":
         stdout = "\n".join(
-            ["SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds(n=8)]
+            ["UUID a", "SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds(n=8)]
         )
     elif scenario == "contradictory":
         # Round 0's feasible interval [20000, 40000] cannot meet the other rounds'
@@ -688,6 +692,13 @@ def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scen
         stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 1040000 1020000")
     elif scenario == "unordered":
         stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 1015000 999000")
+    elif scenario == "uuid_mismatch":
+        # The probe self-reports a different physical card than the one it was pinned to.
+        stdout = good.replace("UUID a", "UUID deadbeefdeadbeefdeadbeefdeadbeef")
+    elif scenario == "uuid_missing":
+        stdout = "\n".join(
+            line for line in good.splitlines() if not line.startswith("UUID ")
+        ) + "\n"
     asked = _calibration_mocks(
         monkeypatch, stdout, gpus=scenario != "no_device", devices=scenario != "no_visible"
     )
