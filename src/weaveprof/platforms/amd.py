@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -475,7 +476,9 @@ class Amd(Vendor):
     def collector_environment(self, mode, trace_only, env, raw_dir, platform, devices=(), output_dir=None, freq_override_hz=None):
         return dict(self.capture_plan(mode, trace_only, env, raw_dir, platform, devices, freq_override_hz=freq_override_hz, output_dir=output_dir).environment)
 
-    def read(self, raw_dir, platform, visible_devices, devices=(), frequency_hz=None, output_dir=None):
+    def read(self, raw_dir, platform, visible_devices, devices=(), frequency_hz=None, output_dir=None, targets: Sequence[tuple[str, int]] = ()):
+        # `targets` is accepted for signature parity with capture.read() on the PPU branch;
+        # this backend selects its series from the kernel trace's own (pid, device) pairs.
         source = output_dir if output_dir is not None else raw_dir
         trace_files = sorted(source.rglob("*_kernel_trace.csv"))
         if not trace_files:

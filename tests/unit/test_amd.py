@@ -153,6 +153,7 @@ def test_tools_available_and_collector_command(monkeypatch):
 
 
 def test_collector_environment_arms_the_periodic_device_counter_tool(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_find_rocprof", lambda: "/opt/rocm/bin/rocprofv3")
     monkeypatch.setattr(amd, "_dcs_library", lambda: Path("/tools/libwp_rocm_dcs-abc.so"))
     monkeypatch.setattr(amd, "_smi_cards", lambda: [
         {"index": 1, "name": "AMD Instinct MI308X", "uuid": "56a24ecf03af2238",
@@ -719,6 +720,7 @@ def test_processes_seen_maps_drm_card_indices_to_physical_cards(tmp_path, monkey
 
 
 def test_frequency_override_reaches_the_dcs_poll_interval(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_find_rocprof", lambda: "/opt/rocm/bin/rocprofv3")
     monkeypatch.setattr(amd, "_dcs_library", lambda: Path("/tools/libwp_rocm_dcs-abc.so"))
     monkeypatch.setattr(amd, "_smi_cards", _two_cards)
     vendor, p, raw = amd.Amd(), _mi308x(), Path("/tmp/raw")

@@ -1227,3 +1227,40 @@ def test_half_overlap_counter_windows_flagged_and_excluded_from_pure_mean():
     assert windows[1]["counter_window_begin_ns"] == 1900
     assert windows[1]["counter_window_end_ns"] == 2100
     assert windows[1]["sclk_sample_ns"] == 2090
+
+
+def test_all_boundary_crossing_windows_keep_pure_curves_empty():
+    """P1-1 (Astra R4): when EVERY in-window counter window crosses the kernel boundary,
+    `boundary_windows_excluded` must agree with the pure in-kernel statistic. `curves` stays
+    empty (mean None, never the crossing windows' 50%); the rough crossing-window estimate is
+    reported separately in `boundary_inclusive_curves`, and the block stays JSON-safe."""
+    import json
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from weaveprof.decode import _alignment
+
+    # Kernel [100_000, 300_000] ns; the records' span matches it exactly (200_000 ns).
+    timeline = SimpleNamespace(warps=np.array([(200_000,)], dtype=[("end", "<f8")]))
+    dtype = np.dtype([("time", "<i8"), ("mfma_active_pct", "<f8"),
+                      ("counter_window_begin_ns", "<i8"), ("counter_window_end_ns", "<i8"),
+                      ("sclk_sample_ns", "<i8")])
+    samples = np.array([
+        (150_000, 20.0, 60_000, 160_000, 150_000),   # straddles the kernel's start: 0.6 overlap
+        (250_000, 80.0, 240_000, 340_000, 250_000),  # straddles the kernel's end: 0.6 overlap
+    ], dtype=dtype)
+    aligned, block = _alignment.align_hardware(
+        timeline, (100_000, 300_000), samples, "dcs", resolution="time_series"
+    )
+    assert block["available"] is True
+    assert len(aligned) == 2  # the crossing windows still ride along for the figure
+    assert block["boundary_windows_excluded"] == 2
+    # The pure in-kernel statistic is empty, never the crossing windows' (20 + 80) / 2.
+    assert block["curves"]["mfma_active_pct"]["mean"] is None
+    assert block["curves"]["mfma_active_pct"]["peak"] is None
+    assert block["boundary_inclusive_curves"]["mfma_active_pct"]["mean"] == pytest.approx(50.0)
+    assert block["boundary_note"]
+    assert [w["boundary_crossing"] for w in block["counter_windows"]] == [True, True]
+    assert [w["kernel_overlap_ratio"] for w in block["counter_windows"]] == [0.6, 0.6]
+    json.dumps(block, allow_nan=False)  # no NaN / non-serializable value leaks into summary.json

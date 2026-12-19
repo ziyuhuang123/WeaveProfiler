@@ -321,12 +321,24 @@ def align_hardware(
         block["boundary_windows_excluded"] = int((~fully).sum())
         pure = fully
         if not pure.any():
-            pure = np.ones(len(w_begin), dtype=bool)
+            # No window is purely in-kernel: the pure statistic stays empty rather than
+            # falling back to the crossing windows, which would contradict the exclusion
+            # count. Their rough estimate is reported separately, clearly labelled.
+            block["curves"] = {
+                name: _curve_stats(aligned[name][pure]) or {"mean": None, "peak": None}
+                for name in curve_names
+            }
+            block["boundary_inclusive_curves"] = {
+                name: _curve_stats(aligned[name]) for name in curve_names
+            }
             block["boundary_note"] = (
-                "every in-window counter window crosses the kernel boundary; none is purely "
-                "in-kernel, so the mean keeps them and they stay flagged"
+                "every in-window counter window crosses the kernel boundary: no sample is "
+                "purely in-kernel, so `curves` holds empty statistics (mean/peak None); the "
+                "rough estimate over the boundary-crossing windows is kept separately in "
+                "`boundary_inclusive_curves`"
             )
-        block["curves"] = {name: _curve_stats(aligned[name][pure]) for name in curve_names}
+        else:
+            block["curves"] = {name: _curve_stats(aligned[name][pure]) for name in curve_names}
     else:
         block["curves"] = {name: _curve_stats(aligned[name]) for name in curve_names}
     return aligned, block
