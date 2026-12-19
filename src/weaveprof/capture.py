@@ -606,20 +606,48 @@ def _run_process_targets(out_dir: Path) -> list[tuple[str, int]]:
     each wrote. A backend that aligns dispatch-level views uses these to prove the
     capture belongs to THESE processes on THESE cards. A process that named no card is
     still listed (with an empty UUID) so the reader can refuse an unverifiable identity
-    rather than silently drop it."""
+    rather than silently drop it.
+
+    A `process-*` directory makes this a production capture, so every one of them must
+    yield a readable, well-typed identity: a missing, corrupt, or non-int `pid` result
+    raises instead of being skipped. Dropping it would shrink the verified target set
+    (or empty it), and an empty set degrades the reader to a device-only intersection
+    that another process's report on the same card passes."""
+    proc_dirs = sorted(out_dir.glob("process-*"))
     targets: list[tuple[str, int]] = []
-    for proc_dir in sorted(out_dir.glob("process-*")):
+    for proc_dir in proc_dirs:
         result_file = proc_dir / "result.json"
         if not result_file.is_file():
-            continue
+            raise ValueError(
+                f"{proc_dir.name}: the target process wrote no result.json, so its "
+                "(device, pid) identity cannot be verified against the capture"
+            )
         try:
             result = json.loads(result_file.read_text())
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                f"{proc_dir.name}: the target process result.json is unreadable or corrupt "
+                f"({error}), so its (device, pid) identity cannot be verified"
+            ) from error
+        if not isinstance(result, dict):
+            raise ValueError(
+                f"{proc_dir.name}: the target process result.json is not a JSON object, "
+                "so its (device, pid) identity cannot be verified"
+            )
         pid = result.get("pid")
-        if isinstance(pid, int) and not isinstance(pid, bool):
-            uuid = (result.get("device") or {}).get("uuid")
-            targets.append((str(uuid) if isinstance(uuid, str) else "", pid))
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            raise ValueError(
+                f"{proc_dir.name}: the target process pid {pid!r} is not a positive int, "
+                "so its (device, pid) identity cannot be verified against the capture"
+            )
+        device = result.get("device")
+        uuid = device.get("uuid") if isinstance(device, dict) else None
+        targets.append((str(uuid) if isinstance(uuid, str) else "", pid))
+    if proc_dirs and not targets:
+        raise ValueError(
+            f"{out_dir}: {len(proc_dirs)} target process directories but no verified "
+            "(device, pid) identity"
+        )
     return targets
 
 

@@ -213,6 +213,14 @@ class Ppu(Nvidia):
         devices: Sequence[tuple[int, str]] = (), frequency_hz: int | None = None,
         output_dir: Path | None = None, targets: Sequence[tuple[str, int]] = (),
     ) -> CaptureData:
+        # process-* helper directories make this a production capture: without verified
+        # (device, pid) identities the alignment would degrade to a device intersection.
+        require_targets = any(raw_dir.parent.glob("process-*"))
+        if require_targets and not targets:
+            raise ValueError(
+                f"{raw_dir.parent}: the run's target processes left no verified (device, pid) "
+                "identity, so a device-only intersection cannot prove the capture is this run's"
+            )
         source_dir = output_dir if output_dir is not None else raw_dir
         reports = sorted(source_dir.glob(f"{REPORT}*.asysrep"))
         exports = sorted(source_dir.glob(f"{REPORT}*.sqlite"))
@@ -242,6 +250,7 @@ class Ppu(Nvidia):
             _hardware(
                 reports[0], database, platform, devices, frequency_hz,
                 self._target_dispatch_groups(devices, targets),
+                require_targets,
             )
             if devices and reports else None
         )
@@ -601,6 +610,7 @@ def _dispatch_offset(
     database: Path, kern: Sequence[Mapping[str, str]],
     devices: Sequence[tuple[int, str]] = (),
     targets: Sequence[tuple[int, int]] = (),
+    require_targets: bool = False,
 ) -> int:
     """The export-to-report time offset, matched dispatch by dispatch.
 
@@ -622,7 +632,13 @@ def _dispatch_offset(
     device (pid 987 where the run was pid 123) shares the device yet is not this run's
     capture. When no target pairs are given, at least one of the run's devices must still
     be verified in both.
+
+    `require_targets` declares a production capture (the run left `process-*` helper
+    directories): an empty `targets` is then a lost identity, not a licence to fall back
+    to the device intersection, so it is refused before any alignment is attempted.
     """
+    if require_targets and not targets:
+        raise ValueError("missing verified target (device, pid) identities")
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if KERNEL_TABLE not in tables:
@@ -735,6 +751,7 @@ def _hardware(
     report: Path, database: Path, platform: Platform,
     devices: Sequence[tuple[int, str]], frequency_hz: int | None,
     targets: Sequence[tuple[int, int]] = (),
+    require_targets: bool = False,
 ) -> HardwareData | None:
     rows = _stats_csv(report, "metrics", METRIC_REPORT)
     if not rows:
@@ -742,7 +759,7 @@ def _hardware(
     kern = _stats_csv(report, "kernels", KERNEL_REPORT)
     if not kern:
         return None
-    offset = _dispatch_offset(database, kern, devices, targets)
+    offset = _dispatch_offset(database, kern, devices, targets, require_targets)
     frequency_metrics = {
         metric for curve in platform.curves if curve.unit == "mhz" for metric in curve.metrics
     }

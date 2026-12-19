@@ -680,6 +680,96 @@ def test_every_target_device_pid_pair_must_be_verified_in_both_views(tmp_path):
     assert _dispatch_offset(database, rows, devices, [(2, 123), (3, 999)]) == 500
 
 
+# --- P1-1 (R5): a lost target identity never degrades to a device intersection ----
+
+
+def test_a_production_capture_without_target_identities_is_refused(tmp_path):
+    """Astra R5 P1-1 counterexample: the run was (device 2, pid 123) but its helper
+    result.json was missing/corrupt/mistyped, so no target pair reached the reader. The
+    export and the report both hold pid 987 on device 2 and agree dispatch by dispatch,
+    which the device intersection alone accepts. A production capture must refuse the
+    alignment outright instead of falling through to `elif devices:`."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(987 << 24, 2, 1000, 1100)])
+    rows = [_kern_row(2, 987, 500)]
+    devices = [(2, "GPU-a")]
+    # Without the production declaration the device-level check still sees device 2.
+    assert _dispatch_offset(database, rows, devices) == 500
+    with pytest.raises(ValueError, match="missing verified target"):
+        _dispatch_offset(database, rows, devices, (), require_targets=True)
+    # Refused before the export is even opened: no path can reach the device branch.
+    with pytest.raises(ValueError, match="missing verified target"):
+        _dispatch_offset(tmp_path / "absent.sqlite", rows, devices, (), require_targets=True)
+    # The run's real pid 123 is absent from both views: still refused, not degraded.
+    with pytest.raises(ValueError, match="not all verified"):
+        _dispatch_offset(database, rows, devices, [(2, 123)], require_targets=True)
+    # A capture that really is pid 987's aligns under the same production declaration.
+    assert _dispatch_offset(database, rows, devices, [(2, 987)], require_targets=True) == 500
+
+
+def _pid_collection(tmp_path, monkeypatch, pid):
+    """A collection whose export and report both describe (device 2, `pid`)."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    _kernel_db(raw / "collect-x.sqlite", [(pid << 24, 2, 1000, 1100)])
+    (raw / "collect-x.asysrep").write_bytes(b"")
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: [
+            {"Device ID": "2", "Start (ns)": "0",
+             "Name": "device__state_compute_utilization", "Value": "42.0"}
+        ] if stem == "metrics" else [_kern_row(2, pid, 500)],
+    )
+    return raw
+
+
+def test_the_read_refuses_a_device_intersection_when_process_dirs_exist(tmp_path, monkeypatch):
+    """The run left process-0 (its real target was pid 123, written as a string) and no
+    target pair reached `Ppu.read`. The collection describes pid 987 on the same card:
+    a device intersection would accept another process's report as this run's."""
+    raw = _pid_collection(tmp_path, monkeypatch, 987)
+    (tmp_path / "process-0").mkdir()
+    (tmp_path / "process-0" / "result.json").write_text(json.dumps({"pid": "123"}))
+    devices = [(2, "GPU-a")]
+    with pytest.raises(ValueError, match=r"no verified \(device, pid\)"):
+        Ppu().read(raw, load("zw_m890p"), None, devices)
+    # Sampling no hardware metrics does not excuse the missing identity either.
+    with pytest.raises(ValueError, match=r"no verified \(device, pid\)"):
+        Ppu().read(raw, load("zw_m890p"), None)
+    # The run's real pid 123 is not in the collection: refused by the target check.
+    with pytest.raises(ValueError, match="not all verified"):
+        Ppu().read(raw, load("zw_m890p"), None, devices, targets=[("GPU-a", 123)])
+    # pid 987's own capture aligns, and its metrics land on the offset-corrected axis.
+    data = Ppu().read(raw, load("zw_m890p"), None, devices, targets=[("GPU-a", 987)])
+    assert data.hardware is not None
+    assert data.hardware.samples[2]["time"].tolist() == [500]
+    assert data.hardware.samples[2]["sm_active_pct"].tolist() == [42.0]
+
+
+def test_an_honest_collection_is_still_refused_without_target_identities(tmp_path, monkeypatch):
+    """Even when the collection really is the run's own (pid 123), a production capture
+    with no verified target pair is refused: a shared device is not the proof."""
+    raw = _pid_collection(tmp_path, monkeypatch, 123)
+    (tmp_path / "process-0").mkdir()
+    (tmp_path / "process-0" / "result.json").write_text(json.dumps({"pid": 123}))
+    with pytest.raises(ValueError, match=r"no verified \(device, pid\)"):
+        Ppu().read(raw, load("zw_m890p"), None, [(2, "GPU-a")])
+    data = Ppu().read(
+        raw, load("zw_m890p"), None, [(2, "GPU-a")], targets=[("GPU-a", 123)]
+    )
+    assert data.hardware is not None
+    assert data.hardware.samples[2]["time"].tolist() == [500]
+
+
+def test_a_collection_without_process_dirs_keeps_the_device_level_check(tmp_path, monkeypatch):
+    """The stricter rule is bound to the production path: a caller with no `process-*`
+    helper directories still aligns on the verified device intersection."""
+    raw = _pid_collection(tmp_path, monkeypatch, 987)
+    data = Ppu().read(raw, load("zw_m890p"), None, [(2, "GPU-a")])
+    assert data.hardware is not None
+    assert data.hardware.samples[2]["time"].tolist() == [500]
+
+
 # --- P1-4: the error window enters the scientific interpretation -----------------
 
 

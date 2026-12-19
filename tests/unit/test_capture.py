@@ -1880,3 +1880,105 @@ def test_check_metric_set_parses_nsys_help_formats_whole_word_and_handles_errors
         "supported": None,
         "why": "metric set check not supported by vendor",
     }
+
+
+# --- Astra R5 P1-1: a lost target identity is refused, never degraded --------------
+
+
+def _process_dir(out_dir: Path, name: str) -> Path:
+    proc = out_dir / name
+    proc.mkdir(exist_ok=True)
+    return proc
+
+
+def test_a_string_pid_is_refused_instead_of_dropping_the_target(tmp_path):
+    """The run's real target was pid 123, but result.json holds the string "123".
+    Skipping it would leave `targets` empty and let the reader accept pid 987's report
+    on the same card through a device-only intersection."""
+    proc = _process_dir(tmp_path, "process-0")
+    (proc / "result.json").write_text(json.dumps({"pid": "123", "device": {"uuid": "GPU-a"}}))
+    with pytest.raises(ValueError, match="process-0"):
+        capture._run_process_targets(tmp_path)
+    # The same identity as a strict int is read, card and all.
+    (proc / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    assert capture._run_process_targets(tmp_path) == [("GPU-a", 123)]
+
+
+@pytest.mark.parametrize(
+    "text, match",
+    [
+        (None, "wrote no result.json"),
+        ('{"pid": ', "unreadable or corrupt"),
+        ("[123]", "not a JSON object"),
+        ('"123"', "not a JSON object"),
+        (json.dumps({"pid": "123"}), "not a positive int"),
+        (json.dumps({"pid": True}), "not a positive int"),
+        (json.dumps({"pid": 0}), "not a positive int"),
+        (json.dumps({"pid": -123}), "not a positive int"),
+        (json.dumps({"pid": 123.0}), "not a positive int"),
+        (json.dumps({"device": {"uuid": "GPU-a"}}), "not a positive int"),
+    ],
+)
+def test_a_missing_corrupt_or_mistyped_target_identity_is_refused(tmp_path, text, match):
+    proc = _process_dir(tmp_path, "process-0")
+    if text is not None:
+        (proc / "result.json").write_text(text)
+    with pytest.raises(ValueError, match=match):
+        capture._run_process_targets(tmp_path)
+
+
+@pytest.mark.parametrize("broken", ["missing", "corrupt", "string"])
+def test_one_broken_process_dir_refuses_the_whole_target_set(tmp_path, broken):
+    """Two processes ran and the second one's identity is unreadable. Returning only the
+    first would silently shrink the verified target set to a subset of the capture."""
+    good = _process_dir(tmp_path, "process-0")
+    (good / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    bad = _process_dir(tmp_path, "process-1")
+    if broken == "corrupt":
+        (bad / "result.json").write_text('{"pid": ')
+    elif broken == "string":
+        (bad / "result.json").write_text(json.dumps({"pid": "456"}))
+    with pytest.raises(ValueError, match="process-1"):
+        capture._run_process_targets(tmp_path)
+
+
+def test_every_honest_identity_is_read_including_a_process_that_named_no_card(tmp_path):
+    first = _process_dir(tmp_path, "process-0")
+    (first / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    second = _process_dir(tmp_path, "process-1")
+    (second / "result.json").write_text(json.dumps({"pid": 456}))
+    assert capture._run_process_targets(tmp_path) == [("GPU-a", 123), ("", 456)]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert capture._run_process_targets(empty) == []
+
+
+def test_capture_read_refuses_a_corrupt_target_identity_and_still_cleans_up(tmp_path):
+    """The refusal reaches the production reader: `capture.read` cannot hand an empty
+    target set to the backend, and the raw collection is still removed."""
+    raw = tmp_path / capture.RAW_DIR
+    make_export(raw)
+    proc = _process_dir(tmp_path, "process-0")
+    (proc / "result.json").write_text(json.dumps({"pid": "123"}))
+    with pytest.raises(ValueError, match="process-0"):
+        capture.read(H20, tmp_path)
+    assert not raw.exists()
+
+
+def test_the_read_hands_every_verified_target_to_the_backend(tmp_path, monkeypatch):
+    raw = tmp_path / capture.RAW_DIR
+    make_export(raw)
+    proc = _process_dir(tmp_path, "process-0")
+    (proc / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    real = capture.vendor_of(H20)
+    seen = {}
+
+    class Recording:
+        def read(self, *args, **kwargs):
+            seen["targets"] = kwargs.get("targets")
+            return real.read(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "vendor_of", lambda platform: Recording())
+    data = capture.read(H20, tmp_path)
+    assert seen["targets"] == [("GPU-a", 123)]
+    assert data.names == ("gemm", "reduce")
