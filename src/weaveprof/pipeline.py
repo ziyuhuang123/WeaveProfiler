@@ -89,6 +89,13 @@ FIGURE_NEXT = (
     f"logs/{FIGURE_LOG} to them: the numbers are all there and every check passed, so "
     "changing the input will not help and calling again will not either."
 )
+FIGURE_NO_HARDWARE_NEXT = (
+    "Tell the person overview.png was not drawn: they asked for hardware counters and the "
+    "GPU shown has no aligned hardware curve, so Panel A would be missing and the picture "
+    "would misreport the measurement. The software timeline is complete in summary.json; "
+    "read per_gpu[].hardware.why there, fix the collector or its alignment, or call again "
+    "with --hardware off to draw the software-only figure."
+)
 # Per-machine lock file name; machine name is included when home is shared across hosts.
 LOCK_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 ANY_MACHINE = "any-machine"
@@ -777,6 +784,7 @@ class _Call:
         self.collector_program: dict[str, str | None] | None = None
         self.hardware_measured: dict[str, Any] = {}
         self.figure_meta: dict[str, Any] = {}
+        self.figure_next = FIGURE_NEXT
         self._power_box: dict[str, Any] = {"data": None, "why": "not available: run 6 did not run"}
 
     def run(self) -> ExitCode:
@@ -1149,7 +1157,7 @@ class _Call:
             if any(p.check == Check.ENVIRONMENT for p in extra):
                 nexts.append(_HARDWARE_NEXT)
             if no_picture is not None:
-                nexts.append(FIGURE_NEXT)
+                nexts.append(self.figure_next)
             _write_feedback(self.artifacts, problems, " ".join(dict.fromkeys(nexts)))
         return code
 
@@ -1178,6 +1186,8 @@ class _Call:
             else _choose_display_gpu(keys, hardware_rows)
         )
         hw_aligned, hw_block = hardware_rows[chosen]
+        if hw_aligned is None and self.hardware != HardwareMode.OFF:
+            return self._refuse_figure_without_hardware(chosen, hw_block)
         power_aligned, power_block = (power_rows or {}).get(chosen, (None, {}))
         hardware_alignment_note: str | None = None
         if hw_aligned is not None and hw_block.get("alignment_confidence") == "low":
@@ -1234,6 +1244,36 @@ class _Call:
                 who="user",
             )
         return None
+
+    def _refuse_figure_without_hardware(self, gpu: str, block: Mapping[str, Any]) -> Problem:
+        """No overview.png without the hardware curve the caller asked for.
+
+        A picture whose Panel A is empty reads like a measurement that saw no hardware
+        activity, so when hardware was requested and the shown GPU has no aligned curve
+        the figure is refused rather than drawn half-empty. Any picture an earlier call
+        left here goes too: beside this call's summary it would be read as this call's.
+        Only an explicit `--hardware off` asks for the software-only figure.
+        """
+        stale = self.artifacts / FIGURE
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+        why = str(block.get("why") or "no aligned hardware samples for this GPU")
+        self.figure_next = FIGURE_NO_HARDWARE_NEXT
+        self.notices.append(
+            f"overview.png was not drawn: hardware was requested ({self.hardware.value}) but "
+            f"GPU {gpu} has no aligned hardware curve ({why}); a figure without Panel A would "
+            "misreport the measurement. summary.json holds the whole software timeline; "
+            "--hardware off draws it without hardware curves"
+        )
+        return Problem(
+            check=Check.ENVIRONMENT,
+            what=(
+                f"overview.png was not drawn: GPU {gpu} has no aligned hardware curve ({why})"
+            ),
+            measured={"gpu": gpu, "hardware_mode": self.hardware.value, "why": why},
+            action=Action.NONE,
+            who="user",
+        )
 
     # -- steps ---------------------------------------------------------------
 
