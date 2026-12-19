@@ -1411,6 +1411,126 @@ def _draw_power_strip(
     )
 
 
+def _prepare_run_power_strip(
+    power_block: Mapping[str, Any] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, str, int] | None:
+    """Extract verified full-run power `(times_s, watts, limits, kernel_at_s, kind, raw_n)`."""
+    run_pw = (power_block or {}).get("run_power_w")
+    trace = run_pw.get("trace") if isinstance(run_pw, Mapping) else None
+    if not isinstance(trace, Mapping) or trace.get("verified") is not True:
+        return None
+    err = (power_block or {}).get("alignment_error_pct")
+    if not isinstance(err, (int, float)) or isinstance(err, bool) or not 0.0 <= err <= 3.0:
+        return None
+    t_raw, w_raw = trace.get("time_ns"), trace.get("power_w")
+    if not isinstance(t_raw, Sequence) or not isinstance(w_raw, Sequence):
+        return None
+    if len(t_raw) < 2 or len(t_raw) != len(w_raw):
+        return None
+    kat = trace.get("kernel_at_ns")
+    if not isinstance(kat, int) or isinstance(kat, bool):
+        return None
+    if any(not isinstance(v, int) or isinstance(v, bool) for v in t_raw):
+        return None
+    t_ns = np.array(t_raw, dtype=np.int64)
+    w_vals = np.array(
+        [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else np.nan
+         for v in w_raw],
+        dtype=float,
+    )
+    l_raw = trace.get("limit_w")
+    if isinstance(l_raw, Sequence) and len(l_raw) == len(t_raw):
+        l_vals = np.array(
+            [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else np.nan
+             for v in l_raw],
+            dtype=float,
+        )
+    else:
+        l_vals = np.full(len(t_raw), np.nan, dtype=float)
+    valid = np.isfinite(w_vals) & (w_vals > 0.0)
+    if int(valid.sum()) < 2:
+        return None
+    t_v, w_v, l_v = t_ns[valid], w_vals[valid], l_vals[valid]
+    order = np.argsort(t_v, kind="stable")
+    t_v, w_v, l_v = t_v[order], w_v[order], l_v[order]
+    _, uniq = np.unique(t_v, return_index=True)
+    t_v, w_v, l_v = t_v[uniq], w_v[uniq], l_v[uniq]
+    if len(t_v) < 2 or not (int(t_v[0]) <= kat <= int(t_v[-1])) or int(t_v[-1]) <= int(t_v[0]):
+        return None
+    kind = str(run_pw.get("limit_kind") or (power_block or {}).get("limit_kind") or "")
+    canon_n = trace.get("canonical_samples") or run_pw.get("samples") or len(t_v)
+    return t_v.astype(np.float64) / 1e9, w_v, l_v, float(kat) / 1e9, kind, int(canon_n)
+
+
+def _draw_run_power_strip(
+    ax: Any,
+    run_strip: tuple[np.ndarray, np.ndarray, np.ndarray, float, str, int],
+    dur_us: float,
+    *,
+    gpu_index: int = 0,
+) -> None:
+    """Full-run board-power strip on its own independent seconds axis with verified launch pin."""
+    times_s, watts, limits, kernel_at_s, limit_kind, _raw_n = run_strip
+    ax.step(
+        times_s, watts, where="post", color=POWER_COLOR, linewidth=1.55,
+        label="Board Power (W, full run)", zorder=3,
+    )
+    if len(times_s) <= 45:
+        ax.plot(
+            times_s, watts, color=POWER_COLOR, linestyle="none", marker="o",
+            markersize=2.6, markeredgewidth=0.0, zorder=3.2,
+        )
+    lo, hi = float(np.min(watts)), float(np.max(watts))
+    lim_mask = np.isfinite(limits) & (limits > 0.0)
+    fin_lim = limits[lim_mask]
+    if len(fin_lim):
+        lo_lim, hi_lim = float(np.min(fin_lim)), float(np.max(fin_lim))
+        full_const = bool(lim_mask.all()) and bool(np.all(fin_lim == fin_lim[0]))
+        lim_str = f"{lo_lim:,.0f} W" if full_const else f"{lo_lim:,.0f}–{hi_lim:,.0f} W"
+        kind_tag = (
+            f" ({limit_kind}, {lim_str})"
+            if limit_kind in ("enforced", "management")
+            else f" ({lim_str})"
+        )
+        if full_const:
+            ax.axhline(
+                lo_lim, color="#64748B", linestyle="--", linewidth=0.95, zorder=2,
+                label=f"Power limit{kind_tag}",
+            )
+        else:
+            step_lim = np.where(lim_mask, limits, np.nan)
+            ax.step(
+                times_s, step_lim, where="post", color="#64748B", linestyle="--",
+                linewidth=0.95, zorder=2, label=f"Power limit{kind_tag}",
+            )
+        lo, hi = min(lo, lo_lim), max(hi, hi_lim)
+    pad = max(45.0, 0.22 * max(hi - lo, 120.0))
+    y0, y1 = max(0.0, lo - pad), hi + pad
+    t0, t1 = float(times_s[0]), float(times_s[-1])
+    ax.axvline(
+        kernel_at_s, color="#BE123C", linestyle="-.", linewidth=1.35, zorder=3.5,
+        label=f"Profiled launch @ {kernel_at_s:.4f}s ({_format_duration_us(dur_us)})",
+    )
+    ax.set_xlim(t0, t1)
+    ax.set_ylim(y0, y1)
+    ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
+    ax.set_ylabel("Power W", fontsize=8.0, fontweight="bold", color="#1E293B")
+    ax.set_xlabel(
+        f"Full-run board power time (s) · GPU {gpu_index} "
+        "(independent axis from µs kernel panels; board-power sensor)",
+        fontsize=7.4, color="#475569", labelpad=2.0,
+    )
+    ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#94A3B8")
+    ax.legend(
+        loc="lower right", bbox_to_anchor=(1.0, 1.01),
+        frameon=False, fontsize=7.4, ncols=3, handlelength=1.6, borderaxespad=0.0,
+    )
+
+
 # --- Layout (pure data; no matplotlib import) --------------------------------
 
 
@@ -4214,7 +4334,10 @@ def _draw(
     )
     clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
     plotted_power = _prepare_power_strip(power, span=panel_b.span)
-    has_power = plotted_power is not None
+    run_power_strip = None if plotted_power is not None else _prepare_run_power_strip(power_block)
+    has_in_win_power = plotted_power is not None
+    power_is_full_run = run_power_strip is not None
+    has_power = has_in_win_power or power_is_full_run
     power_card = _prepare_power_card_item(plotted_power, power_block, span=panel_b.span)
     card_items = (
         plotted_hw
@@ -4321,9 +4444,11 @@ def _draw(
     a_ratios = (
         [base_a_h]
         + ([CLOCK_STRIP_H_IN] if has_clock else [])
-        + ([POWER_STRIP_H_IN] if has_power else [])
+        + ([POWER_STRIP_H_IN] if has_in_win_power else [])
     )
     panel_heights: list[float] = [sum(a_ratios)]
+    if power_is_full_run:
+        panel_heights.append(POWER_STRIP_H_IN + 0.18)
     if multi_gpu is not None:
         n_g = len(multi_gpu.rows)
         panel_heights.append(
@@ -4369,12 +4494,16 @@ def _draw(
         if has_clock:
             ax_clock = figure.add_subplot(a_gs[cur], sharex=ax_a)
             cur += 1
-        if has_power:
+        if has_in_win_power:
             ax_power = figure.add_subplot(a_gs[cur], sharex=ax_a)
     else:
         ax_a = figure.add_subplot(gs[0])
-    ax_gpus = figure.add_subplot(gs[1]) if multi_gpu is not None else None
-    panel_start = 2 if multi_gpu is not None else 1
+    next_row = 1
+    if power_is_full_run:
+        ax_power = figure.add_subplot(gs[next_row])
+        next_row += 1
+    ax_gpus = figure.add_subplot(gs[next_row]) if multi_gpu is not None else None
+    panel_start = next_row + (1 if multi_gpu is not None else 0)
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
     for idx, p in enumerate(panels, start=panel_start):
         if p.kind == "sm_waterfall":
@@ -4484,6 +4613,8 @@ def _draw(
             ax_power, plotted_power, panel_b.span, zoom_span=zoom_span,
             limit_kind=str((power_block or {}).get("limit_kind") or ""), xlim_span=shared_span,
         )
+    elif ax_power is not None and run_power_strip is not None:
+        _draw_run_power_strip(ax_power, run_power_strip, dur_us, gpu_index=gpu_index)
     if multi_gpu is not None and ax_gpus is not None:
         _draw_multi_gpu_panel(ax_gpus, multi_gpu, probe, colours, shared_span, zoom_span=zoom_span)
 
@@ -4539,7 +4670,21 @@ def _draw(
         "hw_curves": [c.name for c in plotted_hw],
         "clock_drawn": has_clock,
         "power_drawn": has_power,
-        "power_samples": int(len(plotted_power[1])) if plotted_power is not None else 0,
+        "power_scope": (
+            "kernel_window" if has_in_win_power else ("full_run" if power_is_full_run else None)
+        ),
+        "power_samples": (
+            int(len(plotted_power[1])) if plotted_power is not None
+            else (int(run_power_strip[5]) if run_power_strip is not None else 0)
+        ),
+        "power_plot_points": (
+            int(len(plotted_power[1])) if plotted_power is not None
+            else (int(len(run_power_strip[1])) if run_power_strip is not None else 0)
+        ),
+        "power_shares_hw_xlim": (
+            bool(ax_power.get_shared_x_axes().joined(ax_power, ax_a))
+            if ax_power is not None else False
+        ),
         "power_ylim": (
             tuple(float(v) for v in ax_power.get_ylim()) if ax_power is not None else None
         ),

@@ -101,6 +101,123 @@ def test_short_kernel_omits_power_strip_and_renders_honest_run_power_in_card(tmp
     assert info["clock_drawn"] is True and info["power_drawn"] is False
     assert "Power (run)" in card and "1,090 W" in card
 
+    # Verified full-run trace renders independent-axis Run-6 Power W strip + launch pin
+    base_trace = {
+        "verified": True, "canonical_samples": 1855,
+        "time_ns": [0, 400_000_000, 800_000_000, 1_200_000_000, 1_600_000_000],
+        "power_w": [240.0, 380.0, 426.5, 310.0, 255.0],
+        "limit_w": [1100.0, 1100.0, None, 950.0, 950.0],
+        "kernel_at_ns": 820_123_456, "duration_ns": 1_600_000_000,
+    }
+    good_blk = {
+        "available": False, "alignment_error_pct": 2.4,
+        "run_power_w": {**run_pw, "limit_kind": "enforced", "trace": base_trace},
+    }
+    info_full = figure._draw(
+        panels, tl, PROBE, None, tmp_path / "short_full_run_pwr.png",
+        hardware=_hw_with_clock(span_ns), curves=curves, hw_freq_hz=200_000, power=None,
+        power_block=good_blk,
+    )
+    assert info_full["power_drawn"] is True and info_full["power_scope"] == "full_run"
+    assert info_full["power_samples"] == 1855 and info_full["power_plot_points"] == 5
+    assert info_full["power_shares_hw_xlim"] is False and info_full["power_ylim"][1] > 1100.0
+    # Verify exact launch pin x-coord, steps-post dynamic/gapped limits, and tiny 0.0005W delta
+    from matplotlib.figure import Figure
+    for lim_seq in (
+        [1100.0, 1100.0, None, 1100.0, 1100.0],
+        [1100.0, 1100.0, None, 950.0, 950.0],
+        [350.0, 350.0005, 350.0, 350.0, 350.0],
+    ):
+        st = figure._prepare_run_power_strip({
+            **good_blk, "run_power_w": {**good_blk["run_power_w"],
+                                        "trace": {**base_trace, "limit_w": lim_seq}},
+        })
+        assert st is not None
+        ax_t = Figure().add_subplot(111)
+        figure._draw_run_power_strip(ax_t, st, 254.7, gpu_index=0)
+        lim_ln = next(ln for ln in ax_t.lines if ln.get_label().startswith("Power limit"))
+        pin_ln = next(ln for ln in ax_t.lines if ln.get_label().startswith("Profiled launch"))
+        assert lim_ln.get_drawstyle() == "steps-post"
+        if None in lim_seq:
+            assert bool(np.isnan(lim_ln.get_ydata()[2]))
+        assert tuple(float(x) for x in pin_ln.get_xdata()) == (0.820123456, 0.820123456)
+    # Long kernel with BOTH in-window power and full-run trace MUST prefer in-window curve!
+    info_pref = figure._draw(
+        panels, tl, PROBE, None, tmp_path / "pref_inwin.png", hardware=_hw_with_clock(span_ns),
+        curves=curves, hw_freq_hz=200_000, power=_power_curve(span_ns),
+        power_block={**good_blk, "available": True, "limit_kind": "enforced"},
+    )
+    assert info_pref["power_scope"] == "kernel_window" and info_pref["power_shares_hw_xlim"] is True
+    # Single-field mutation matrix from valid `good_blk`: every rejection branch verified cleanly!
+    no_err = {k: v for k, v in good_blk.items() if k != "alignment_error_pct"}
+    no_kat = {k: v for k, v in base_trace.items() if k != "kernel_at_ns"}
+    for bad_blk in (
+        no_err,
+        {**good_blk, "alignment_error_pct": None},
+        {**good_blk, "alignment_error_pct": "2.4"},
+        {**good_blk, "alignment_error_pct": True},
+        {**good_blk, "alignment_error_pct": -0.1},
+        {**good_blk, "alignment_error_pct": 8.5},
+        {**good_blk, "alignment_error_pct": 10**400},
+        {**good_blk, "alignment_error_pct": float("nan")},
+        {**good_blk, "run_power_w": {**good_blk["run_power_w"],
+                                     "trace": {**base_trace, "verified": False}}},
+        {**good_blk, "run_power_w": {**good_blk["run_power_w"], "trace": no_kat}},
+        {**good_blk, "run_power_w": {**good_blk["run_power_w"],
+                                     "trace": {**base_trace, "kernel_at_ns": -1}}},
+        {**good_blk, "run_power_w": {**good_blk["run_power_w"],
+                                     "trace": {**base_trace, "kernel_at_ns": 9_999_999_999}}},
+    ):
+        assert figure._prepare_run_power_strip(bad_blk) is None
+    # decode.align_power: lossless >400 changes element-by-element + rejects >3%/skew/mixed/oob
+    s_mono, s_unix = 10_000_000_000, 1_700_000_000_000_000_000
+    dt_p = [
+        ("mono_ns", "<i8"), ("unix_ns", "<i8"), ("query_ns", "<i8"), ("sensor_ts_us", "<i8"),
+        ("power_w", "<f8"), ("power_limit_w", "<f8"), ("limit_code", "<i1"), ("sensor_code", "<i1"),
+    ]
+    n_chg = 450
+    raw = np.zeros(n_chg, dtype=dt_p)
+    offs = np.arange(n_chg, dtype=np.int64) * 10_000_000
+    raw["mono_ns"], raw["unix_ns"] = s_mono + offs, s_unix + offs
+    raw["query_ns"] = 50_000
+    raw["power_w"] = 250.0 + (np.arange(n_chg) % 7) * 15.125
+    raw["power_limit_w"] = 1100.0
+    raw["limit_code"], raw["sensor_code"] = 1, 1
+    k_start = 2_000_123_456
+    al_pw, blk = decode.align_power(
+        tl, (k_start, k_start + span_ns), raw, source="test", interval_s=0.02,
+        session_start_mono_ns=s_mono, session_start_unix_ns=s_unix, min_refresh_ns=90_000_000,
+    )
+    assert al_pw is None and json.dumps(blk, allow_nan=False)
+    tr = blk["run_power_w"]["trace"]
+    assert tr["verified"] is True and tr["kernel_at_ns"] == k_start
+    assert tr["time_ns"] == offs.tolist() and tr["power_w"] == raw["power_w"].tolist()
+    assert tr["limit_w"] == raw["power_limit_w"].tolist()
+    _, blk_big = decode.align_power(
+        tl, (k_start, k_start + int(span_ns * 1.25)), raw, source="test", interval_s=0.02,
+        session_start_mono_ns=s_mono, session_start_unix_ns=s_unix, min_refresh_ns=90_000_000,
+    )
+    assert "trace" not in blk_big.get("run_power_w", {})
+    _, blk_oob = decode.align_power(
+        tl, (9_000_000_000, 9_000_000_000 + span_ns), raw, source="test", interval_s=0.02,
+        session_start_mono_ns=s_mono, session_start_unix_ns=s_unix, min_refresh_ns=90_000_000,
+    )
+    assert "trace" not in blk_oob.get("run_power_w", {})
+    raw_skew = raw.copy()
+    raw_skew["unix_ns"] += 5_000_000
+    _, blk_skew = decode.align_power(
+        tl, (k_start, k_start + span_ns), raw_skew, source="test", interval_s=0.02,
+        session_start_mono_ns=s_mono, session_start_unix_ns=s_unix, min_refresh_ns=90_000_000,
+    )
+    assert "run_power_w" not in blk_skew
+    raw_mix = raw.copy()
+    raw_mix["sensor_code"][0] = 2
+    _, blk_mix = decode.align_power(
+        tl, (k_start, k_start + span_ns), raw_mix, source="test", interval_s=0.02,
+        session_start_mono_ns=s_mono, session_start_unix_ns=s_unix, min_refresh_ns=90_000_000,
+    )
+    assert "run_power_w" not in blk_mix
+
 
 def test_power_capture_isolates_close_exception_and_passes_env():
     seen_env = []
