@@ -329,7 +329,9 @@ def test_the_helper_directory_holds_only_the_helper(copy):
     assert files == [
         "weaveprof/__init__.py",
         "weaveprof/runonce/__init__.py",
+        "weaveprof/runonce/wp_rocm_dcs.cpp",
         "weaveprof/runonce/wp_runonce.c",
+        "weaveprof/runonce/wp_runonce_hip.c",
     ]
     assert (
         Path(helper, "weaveprof", "runonce", "wp_runonce.c").read_bytes()

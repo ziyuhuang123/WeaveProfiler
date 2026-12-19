@@ -930,6 +930,8 @@ class _Call:
         probe = probe_format.load(self.inputs, self.source)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
+        vendor = vendor_of(platform)
+        backend = getattr(vendor, "runonce_backend", None)
         traced, why = capture.available(platform, HardwareMode.OFF)
         if not traced:
             self.notices.append(f"no collector trace ({why}): overhead on the call basis")
@@ -950,12 +952,14 @@ class _Call:
             calls=WARMUP + TIMED,
             save_outputs=SAVED,
             mark_calls=(WARMUP + 1, WARMUP + TIMED) if traced else None,
+            backend=backend,
         )
         run1 = self._run(orig, spec, timed, "run1-orig", platform, traced, original=True)
         count_plan = RunPlan(
             calls=COUNT_CALLS,
             record_call=COUNT_CALLS,
             buffer_bytes=records.buffer_bytes(0, COUNT_SEGMENTS),
+            backend=backend,
         )
         run2 = self._run(inst, spec, count_plan, "run2-count", platform, False, original=False)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
@@ -969,9 +973,13 @@ class _Call:
             save_outputs=SAVED,
             mark_calls=timed.mark_calls,
             buffer_bytes=size,
+            backend=backend,
         )
         run3 = self._run(inst, spec, inst_timed, "run3-inst", platform, traced, original=False)
-        inst_timed = RunPlan(calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size)
+        inst_timed = RunPlan(
+            calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size,
+            backend=backend,
+        )
         run4 = self._run(inst, spec, inst_timed, "run4-inst", platform, traced, original=False)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
@@ -980,6 +988,7 @@ class _Call:
             record_call=RECORD_CALL,
             mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
             buffer_bytes=size,
+            backend=backend,
         )
         if record.mark_calls is not None:
             marked_calls = record.mark_calls[1] - record.mark_calls[0] + 1

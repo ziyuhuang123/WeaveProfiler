@@ -12,8 +12,9 @@ Reads its JSON plan from the environment variable `WEAVEPROF_RUNONCE`:
     record_call    1-based call number after which to save `records.bin` (or null)
     mark_calls     [first, last] 1-based call bounds for profiler start/stop markers
     buffer_bytes   record buffer size in bytes (null for uninstrumented builds)
+    backend        target-process runtime backend: "cuda" (default) or "hip"
     out_dir        run output directory (each process writes `process-<pid>/result.json`)
-    lib_dir        directory for the compiled `wp_runonce.c` shared library
+    lib_dir        directory for the compiled run-once shared library
 
 Imports only the Python standard library because it runs inside the user's environment.
 """
@@ -35,6 +36,9 @@ from typing import Any
 
 PLAN = "WEAVEPROF_RUNONCE"
 _SOURCE = Path(__file__).with_name("wp_runonce.c")
+_HIP_SOURCE = Path(__file__).with_name("wp_runonce_hip.c")
+_BACKEND_SOURCES = {"cuda": _SOURCE, "hip": _HIP_SOURCE}
+_DEFAULT_BACKEND = "cuda"
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 _ran = False  # wp.run runs once per process
 
@@ -73,11 +77,16 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
     }
     core = None
     try:
-        core = _core(Path(plan["lib_dir"]))
+        backend = plan.get("backend") or _DEFAULT_BACKEND
+        if backend == _DEFAULT_BACKEND:
+            core = _core(Path(plan["lib_dir"]))
+        else:
+            core = _core(Path(plan["lib_dir"]), backend)
         result["device"] = core.open()
         _write_status(out, "opened")
+        label = "HIP" if backend == "hip" else "CUDA"
         core.sync(
-            "a CUDA error was already there when wp.run started: was the tested kernel "
+            f"a {label} error was already there when wp.run started: was the tested kernel "
             "launched outside `call`? (UI 1.2 rule 3)"
         )
         if plan.get("buffer_bytes"):
@@ -337,31 +346,43 @@ class _Core:
         self._check(self.lib.wp_unmap())
 
 
-def _core(lib_dir: Path) -> _Core:
-    return _Core(ctypes.CDLL(str(build(lib_dir))))
+def _core(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> _Core:
+    return _Core(ctypes.CDLL(str(build(lib_dir, backend))))
 
 
-def build(lib_dir: Path) -> Path:
-    """Compile `wp_runonce.c` into `lib_dir` on first use using atomic rename."""
-    digest = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]
+def build(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> Path:
+    """Compile the backend's C core into `lib_dir` on first use using atomic rename."""
+    if backend not in _BACKEND_SOURCES:
+        raise RunOnceError(
+            f"unknown run-once backend {backend!r}; known: {sorted(_BACKEND_SOURCES)}"
+        )
+    source = _BACKEND_SOURCES[backend]
+    digest = hashlib.sha256(source.read_bytes() + backend.encode()).hexdigest()[:16]
     target = lib_dir / f"libwp_runonce-{digest}.so"
     if target.exists():
         return target
     compiler = c_compiler()
-    include = _cuda_include()
+    if backend == "cuda":
+        include = _cuda_include()
+        extra = [] if include is not None else None
+        missing = "cuda.h and cudaProfiler.h not found together"
+        hint = "the CUDA toolkit's headers (set CUDA_HOME)"
+    else:
+        include = _hip_include()
+        extra = ["-D__HIP_PLATFORM_AMD__"] if include is not None else None
+        missing = "hip/hip_runtime_api.h not found"
+        hint = "the HIP runtime headers (set ROCM_PATH or HIP_PATH)"
     if compiler is None or include is None:
         raise RunOnceError(
             "cannot compile the helper's C core: "
-            + (
-                "no C compiler (CC, cc or gcc) on PATH"
-                if compiler is None
-                else "cuda.h and cudaProfiler.h not found together"
-            )
-            + "; it needs a C compiler and the CUDA toolkit's headers (set CUDA_HOME)"
+            + ("no C compiler (CC, cc or gcc) on PATH" if compiler is None else missing)
+            + f"; it needs a C compiler and {hint}"
         )
     lib_dir.mkdir(parents=True, exist_ok=True)
     partial = lib_dir / f".{target.name}.{os.getpid()}"
-    command = [compiler, "-O2", "-std=gnu99", "-shared", "-fPIC", f"-I{include}", str(_SOURCE)]
+    command = [
+        compiler, "-O2", "-std=gnu99", "-shared", "-fPIC", *extra, f"-I{include}", str(source)
+    ]
     done = subprocess.run(command + ["-o", str(partial), "-ldl"], capture_output=True, text=True)
     if done.returncode != 0:
         raise RunOnceError(f"cannot compile the helper's C core: {done.stderr.strip()[-2000:]}")
@@ -388,6 +409,21 @@ def _cuda_targets() -> tuple[str, ...]:
     if machine in ("aarch64", "arm64"):
         return ("sbsa-linux", "aarch64-linux", "x86_64-linux")
     return ("x86_64-linux", "sbsa-linux", "aarch64-linux")
+
+
+def _hip_include() -> Path | None:
+    """Locate the HIP include directory containing `hip/hip_runtime_api.h`."""
+    roots = [
+        os.environ.get("ROCM_PATH"),
+        os.environ.get("ROCM_HOME"),
+        os.environ.get("HIP_PATH"),
+        "/opt/rocm",
+    ]
+    for root in filter(None, roots):
+        include = Path(root) / "include"
+        if (include / "hip" / "hip_runtime_api.h").is_file():
+            return include
+    return None
 
 
 def _cuda_include() -> Path | None:

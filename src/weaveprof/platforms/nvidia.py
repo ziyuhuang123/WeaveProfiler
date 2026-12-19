@@ -215,6 +215,7 @@ def _local_tmp_dir() -> str | None:
 
 class Nvidia:
     name = "nvidia"
+    runonce_backend = "cuda"
     reference_curves = ("sm_clock_max_mhz",)
     # Passed through the runner's allow-list; secret-like names are still filtered out.
     environment = ("CUDA_", "NVIDIA_", NSYS_ENV, HW_ENV_PREFIX)
