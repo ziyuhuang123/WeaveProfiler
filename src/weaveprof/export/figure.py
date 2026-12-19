@@ -25,7 +25,7 @@ import re
 import textwrap
 from collections import Counter, namedtuple
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -233,6 +233,24 @@ class Panel:
     stage_shares: tuple[tuple[int, float], ...] = ()
 
 
+GpuOverviewRow = namedtuple(
+    "GpuOverviewRow", "gpu_label start_us end_us duration_us active_sms stage_shares "
+    "wait_pct is_shown is_fastest is_slowest timeline_segments", defaults=(False, False, False, ()),
+)
+MultiGpuOverview = namedtuple(
+    "MultiGpuOverview", "rows span_us min_us p50_us max_us skew_ratio launch_stagger_us "
+    "shared_clock shown_gpu fastest_gpu slowest_gpu sm_count min_wait_pct max_wait_pct",
+    defaults=(None, 0.0, 0.0),
+)
+
+
+def _eff_xlim(
+    span: tuple[float, float], xlim: tuple[float, float] | None
+) -> tuple[float, float]:
+    s = xlim if xlim is not None and xlim[1] > xlim[0] else span
+    return s if s[1] > s[0] else (0.0, 1.0)
+
+
 def _format_duration_us(dur_us: float) -> str:
     """Format a duration in µs without collapsing sub-0.1 µs spans to '0.0 µs'."""
     if dur_us <= 0.0:
@@ -262,9 +280,9 @@ def _estimate_left_margin(max_lbl_len: int) -> float:
 
 
 def _estimate_plot_width_px(
-    left_m: float, fig_w: float = _LAYOUT_FIG_W, dpi: int = _LAYOUT_DPI
+    left_m: float, fig_w: float = _LAYOUT_FIG_W, dpi: int = _LAYOUT_DPI, right_m: float = RIGHT_M
 ) -> float:
-    return max(400.0, (RIGHT_M - left_m) * fig_w * dpi)
+    return max(400.0, (right_m - left_m) * fig_w * dpi)
 
 
 def _sm_cta_set(ctas: np.ndarray, sm: int | None) -> set[int]:
@@ -274,14 +292,15 @@ def _sm_cta_set(ctas: np.ndarray, sm: int | None) -> set[int]:
 
 
 def _measure_plot_width_px(
-    timeline: Timeline, probe: ProbeSpec, ctas: np.ndarray, rep_sm: int | None
+    timeline: Timeline, probe: ProbeSpec, ctas: np.ndarray, rep_sm: int | None,
+    *, right_m: float = RIGHT_M,
 ) -> float:
     """Estimate Panel C plot width in pixels cleanly without creating an extra scratch Figure."""
     if rep_sm is None or not len(ctas):
-        return _estimate_plot_width_px(LEFT_M_MIN)
+        return _estimate_plot_width_px(LEFT_M_MIN, right_m=right_m)
     on_sm = ctas[ctas["sm"] == rep_sm]
     if not len(on_sm):
-        return _estimate_plot_width_px(LEFT_M_MIN)
+        return _estimate_plot_width_px(LEFT_M_MIN, right_m=right_m)
     place = _places(on_sm["start"], on_sm["end"])
     places = int(place.max()) + 1
     n = timeline.warps_per_cta
@@ -313,7 +332,207 @@ def _measure_plot_width_px(
             roles = _resolve_display_roles(timeline, probe, slot_ctas, explicit)
             for w in range(n):
                 max_lbl = max(max_lbl, len(_format_warp_row(w, roles.get(w, ""), cta_prefix)))
-    return _estimate_plot_width_px(_estimate_left_margin(max_lbl))
+    return _estimate_plot_width_px(_estimate_left_margin(max_lbl), right_m=right_m)
+
+
+def _gpu_sort_key(label: str) -> tuple[int, int, str]:
+    s = str(label).strip()
+    return (0, int(s), s) if s.isdigit() else (1, 0, s)
+
+
+def _matches_kernel_name(nm: str, target: str) -> bool:
+    base = nm.split("(", 1)[0].split("<", 1)[0].strip() if nm else ""
+    return bool(nm and target) and (
+        nm == target or base == target or base.endswith(f"::{target}")
+        or (nm.startswith(("_Z", "__Z")) and any(
+            nm[m.end() : m.end() + int(m.group())] == target for m in re.finditer(r"\d+", nm)
+        ))
+    )
+
+
+def _collector_gpu_offsets_us(
+    capture: CaptureData | None, labels: Sequence[str], probe: ProbeSpec, shown: str | None = None
+) -> dict[str, float] | None:
+    kernels = getattr(capture, "kernels", None) if capture is not None else None
+    if kernels is None or not len(kernels):
+        return None
+    names, mangled = getattr(capture, "names", ()), getattr(capture, "mangled", ())
+    matched_idx = {
+        i for i in range(max(len(names), len(mangled)))
+        if (i < len(names) and _matches_kernel_name(str(names[i]), probe.kernel))
+        or (i < len(mangled) and _matches_kernel_name(str(mangled[i]), probe.kernel))
+    }
+    wanted, ref = set(labels), (shown if shown is not None else (labels[0] if labels else ""))
+    by_dev, pids, has_pid = {}, {}, "pid" in (kernels.dtype.names or ())
+    for row in (kernels if matched_idx else ()):
+        if int(row["name"]) in matched_idx and (dev_key := str(int(row["device"]))) in wanted:
+            if has_pid:
+                pids.setdefault(dev_key, set()).add(int(row["pid"]))
+            by_dev.setdefault(dev_key, []).append(int(row["start"]))
+    if len(by_dev) < 2 or len(by_dev) != len(wanted) or ref not in by_dev or any(
+        len(ps) > 1 for ps in pids.values()
+    ):
+        return None
+    return {dev: (vals[-1] - by_dev[ref][-1]) / 1e3 for dev, vals in by_dev.items()}
+
+
+def _exclusive_region_grid(
+    timeline: Timeline, probe: ProbeSpec, t0_us: float, dur_us: float, n_bins: int,
+) -> np.ndarray:
+    n_reg = len(probe.regions)
+    grid = np.zeros((n_reg, max(1, n_bins)), dtype=np.float64)
+    if n_reg == 0 or dur_us <= 0.0 or n_bins <= 0:
+        return grid
+    reg_spans = []
+    for ridx in range(n_reg):
+        if (arr := timeline.spans.get(f"/regions/{ridx}")) is not None and len(arr):
+            sa, ea = np.asarray(arr["start"], np.float64), np.asarray(arr["end"], np.float64)
+            ok = np.isfinite(sa) & np.isfinite(ea) & (ea > sa)
+            if bool(ok.any()):
+                reg_spans.append((ridx, np.asarray(arr["segment"][ok], np.int64), sa[ok], ea[ok]))
+                _accumulate_intervals(
+                    grid, np.full(int(ok.sum()), ridx, np.int64),
+                    sa[ok] / 1e3 - t0_us, ea[ok] / 1e3 - t0_us, 0.0, dur_us,
+                )
+    nested = timeline.nested
+    has_nest = bool((nested["parent"] >= 0).any()) if len(nested) else (len(reg_spans) >= 2)
+    if not reg_spans or not has_nest:
+        return grid
+    by_seg: dict[int, list[tuple[float, float, int]]] = {}
+    for ridx, sgs, sa_ok, ea_ok in reg_spans:
+        for sg, s0, e0 in zip(sgs.tolist(), sa_ok.tolist(), ea_ok.tolist(), strict=True):
+            by_seg.setdefault(int(sg), []).append((s0, e0, ridx))
+    subs: list[tuple[int, float, float]] = []
+    for ivs in (v for v in by_seg.values() if len(v) >= 2):
+        ivs.sort(key=lambda x: (x[0], -(x[1] - x[0]), x[2]))
+        stk: list[tuple[float, int]] = []
+        for s0, e0, ridx in ivs:
+            while stk and stk[-1][0] <= s0:
+                stk.pop()
+            if stk and e0 <= stk[-1][0]:
+                subs.append((stk[-1][1], s0 / 1e3 - t0_us, e0 / 1e3 - t0_us))
+            stk.append((e0, ridx))
+    if subs:
+        _accumulate_intervals(
+            grid, np.fromiter((x[0] for x in subs), np.int64, len(subs)),
+            np.fromiter((x[1] for x in subs), np.float64, len(subs)),
+            np.fromiter((x[2] for x in subs), np.float64, len(subs)), 0.0, dur_us, sign=-1.0,
+        )
+    np.maximum(grid, 0.0, out=grid)
+    return grid
+
+
+def _timeline_gpu_segments(
+    timeline: Timeline, probe: ProbeSpec, start_us: float, dur_us: float, n_bins: int = 480,
+) -> tuple[tuple[float, float, int], ...]:
+    if dur_us <= 0.0 or not len(probe.regions) or not len(timeline.warps) or n_bins <= 0:
+        return ()
+    t0_us = float(np.asarray(timeline.warps["start"], np.float64).min()) / 1e3
+    grid = _exclusive_region_grid(timeline, probe, t0_us, dur_us, n_bins)
+    dom = np.where(grid.max(axis=0) > 1e-12, grid.argmax(axis=0), -1)
+    bin_w, segs, cur_k, cur_b0 = dur_us / n_bins, [], int(dom[0]), 0
+    for b in range(1, n_bins):
+        if (k := int(dom[b])) != cur_k:
+            segs.append((start_us + cur_b0 * bin_w, start_us + b * bin_w, cur_k))
+            cur_k, cur_b0 = k, b
+    segs.append((start_us + cur_b0 * bin_w, start_us + n_bins * bin_w, cur_k))
+    return tuple(segs)
+
+
+def _timeline_gpu_overview_stats(
+    timeline: Timeline, probe: ProbeSpec,
+) -> tuple[float, int, tuple[tuple[int, float], ...], float]:
+    w = timeline.warps
+    if not len(w):
+        return 0.0, 0, (), 0.0
+    s_w, e_w = np.asarray(w["start"], np.float64), np.asarray(w["end"], np.float64)
+    if not (np.isfinite(s_w).all() and np.isfinite(e_w).all()) or bool((e_w < s_w).any()):
+        return 0.0, 0, (), 0.0
+    t0_ns = float(s_w.min())
+    dur_us, active_sms = max(0.0, float(e_w.max()) - t0_ns) / 1e3, int(len(np.unique(w["sm"])))
+    total_warp_ns = float((e_w - s_w).sum())
+    if total_warp_ns <= 0.0:
+        return dur_us, active_sms, (), 0.0
+    wait_by_seg: dict[int, list[tuple[float, float]]] = {}
+    for arr in (
+        *(timeline.spans.get(f"/regions/{i}") for i, r in enumerate(probe.regions) if r.waiting),
+        *(a for p, a in timeline.spans.items() if "/wait/" in p),
+    ):
+        if arr is not None and len(arr):
+            sa, ea = np.asarray(arr["start"], np.float64), np.asarray(arr["end"], np.float64)
+            ok = np.isfinite(sa) & np.isfinite(ea) & (ea > sa)
+            for sg, s0, e0 in zip(
+                arr["segment"][ok].tolist(), sa[ok].tolist(), ea[ok].tolist(), strict=True
+            ):
+                wait_by_seg.setdefault(int(sg), []).append((s0 / 1e3, e0 / 1e3))
+    wait_ns = 1e3 * sum(e - s for ivs in wait_by_seg.values() for s, e in _merged_intervals_us(ivs))
+    self_ns = _exclusive_region_grid(timeline, probe, t0_ns / 1e3, dur_us, 1)[:, 0] * 1e3
+    shares = tuple(
+        (i, float(self_ns[i]) / total_warp_ns)
+        for i in range(len(probe.regions)) if float(self_ns[i]) / total_warp_ns >= 0.005
+    )
+    return dur_us, active_sms, shares, min(100.0, 100.0 * wait_ns / total_warp_ns)
+
+
+def multi_gpu_layout(
+    timelines: Sequence[Timeline], probe: ProbeSpec, *,
+    gpu_labels: Sequence[str] | None = None, shown_gpu: str | None = None,
+    capture: CaptureData | None = None, sm_count: int | None = None,
+    gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
+) -> MultiGpuOverview | None:
+    if len(timelines) <= 1:
+        return None
+    if gpu_labels is not None:
+        labels = [str(lbl) for lbl in gpu_labels]
+        if len(labels) != len(timelines) or len(set(labels)) != len(labels):
+            raise ValueError("gpu_labels must hold one unique label per timeline")
+    else:
+        labels = [str(i) for i in range(len(timelines))]
+    shown_lbl = str(shown_gpu) if shown_gpu is not None and str(shown_gpu) in labels else labels[0]
+    offsets: dict[str, float] | None = None
+    if same_execution:
+        if gpu_windows_ns is not None and all(k in gpu_windows_ns for k in (*labels, shown_lbl)):
+            wins = {lbl: gpu_windows_ns[lbl] for lbl in labels}
+            if all(int(w[1]) > int(w[0]) for w in wins.values()):
+                t_ref = int(wins[shown_lbl][0])
+                offsets = {lbl: (int(w[0]) - t_ref) / 1e3 for lbl, w in wins.items()}
+        elif gpu_windows_ns is None:
+            offsets = _collector_gpu_offsets_us(capture, labels, probe, shown_lbl)
+    shared_clock = offsets is not None and len(offsets) == len(labels)
+    raw_rows = sorted(
+        (
+            (lbl, s_us, s_us + dur_us, dur_us, sms, shares, wpct,
+             _timeline_gpu_segments(tl, probe, s_us, dur_us))
+            for lbl, tl in zip(labels, timelines, strict=True)
+            for dur_us, sms, shares, wpct in (_timeline_gpu_overview_stats(tl, probe),)
+            for s_us in (offsets[lbl] if shared_clock and offsets is not None else 0.0,)
+        ),
+        key=lambda item: _gpu_sort_key(item[0]),
+    )
+    pos = [r for r in raw_rows if r[3] > 0.0]
+    durs = [r[3] for r in pos]
+    min_us, max_us = (min(durs) if durs else 0.0), (max(durs) if durs else 0.0)
+    p50_us = float(np.median(durs)) if durs else 0.0
+    skew_ratio = (max_us / min_us) if min_us > 0.0 else 1.0
+    spread = len(durs) >= 2 and max_us > min_us * 1.0001
+    fast_lbl = min(pos, key=lambda r: (r[3], _gpu_sort_key(r[0])))[0] if pos else raw_rows[0][0]
+    slow_lbl = min(pos, key=lambda r: (-r[3], _gpu_sort_key(r[0])))[0] if pos else raw_rows[-1][0]
+    stagger = max(r[1] for r in raw_rows) - min(r[1] for r in raw_rows) if shared_clock else None
+    rows = tuple(
+        GpuOverviewRow(
+            lbl, s_us, e_us, d_us, sms, shares, wpct, lbl == shown_lbl,
+            spread and lbl == fast_lbl, spread and lbl == slow_lbl, segs,
+        )
+        for lbl, s_us, e_us, d_us, sms, shares, wpct, segs in raw_rows
+    )
+    x_min = min(0.0, min((r.start_us for r in rows), default=0.0))
+    x_max = max((r.end_us for r in rows if r.duration_us > 0.0), default=x_min + 1.0)
+    waits = [r.wait_pct for r in rows if r.duration_us > 0.0] or [r.wait_pct for r in rows]
+    return MultiGpuOverview(
+        rows, (x_min, x_max if x_max > x_min else x_min + 1.0), min_us, p50_us, max_us,
+        skew_ratio, stagger, shared_clock, shown_lbl, fast_lbl, slow_lbl, sm_count,
+        min(waits) if waits else 0.0, max(waits) if waits else 0.0,
+    )
 
 
 def write(
@@ -325,7 +544,8 @@ def write(
     n_gpus: int = 1, zoom_window: tuple[float, float] | None = None, gpu_index: int = 0,
     requested: Selection | None = None, diagnostic_grade: str | None = None,
     hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
-    power_block: Mapping[str, Any] | None = None,
+    power_block: Mapping[str, Any] | None = None, gpu_labels: Sequence[str] | None = None,
+    gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
 ) -> dict[str, Any]:
     """Write overview.png at 200 DPI and return structured panel metadata."""
     if not timelines:
@@ -333,9 +553,17 @@ def write(
     timeline = timelines[0]
     ctas = cta_spans(timeline)
     rep_sm = shown.sms[0] if shown.sms else None
-    real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm)
+    right_m = min(RIGHT_M, 0.855) if len(timelines) > 1 else RIGHT_M
+    real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm, right_m=right_m)
     panels = layout(
         timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w
+    )
+    shown_lbl = str(gpu_labels[0]) if gpu_labels and len(gpu_labels) == len(timelines) else str(
+        gpu_index
+    )
+    multi_gpu = multi_gpu_layout(
+        timelines, probe, gpu_labels=gpu_labels, shown_gpu=shown_lbl, capture=capture,
+        sm_count=sm_count, gpu_windows_ns=gpu_windows_ns, same_execution=same_execution,
     )
     lines = notes(timeline) + flag_notes(flags)
     eff_freq = hw_freq_hz
@@ -347,9 +575,9 @@ def write(
         curves=curves, device_name=device_name, arch=arch, hw_freq_hz=eff_freq,
         n_gpus=max(int(n_gpus), len(timelines)), gpu_index=int(gpu_index),
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
-        power=power, power_block=power_block,
+        power=power, power_block=power_block, multi_gpu=multi_gpu,
     )
-    meta = _build_figure_metadata(panels, shown, requested=requested)
+    meta = _build_figure_metadata(panels, shown, requested=requested, multi_gpu=multi_gpu)
     meta.update(
         clock_drawn=bool(info.get("clock_drawn")),
         power_drawn=bool(info.get("power_drawn")),
@@ -359,7 +587,8 @@ def write(
 
 
 def _build_figure_metadata(
-    panels: Sequence[Panel], shown: Selection, requested: Selection | None = None
+    panels: Sequence[Panel], shown: Selection, requested: Selection | None = None,
+    multi_gpu: MultiGpuOverview | None = None,
 ) -> dict[str, Any]:
     """Assemble structured `panel_c` / `panel_d` metadata + backward-compat zoom keys."""
     meta: dict[str, Any] = {}
@@ -419,6 +648,20 @@ def _build_figure_metadata(
         meta["panel_d"] = {
             "sm": None, "cta": None, "scope": "omitted", "window_us": None,
             "selection": "omitted", "reason": omit,
+        }
+    if multi_gpu is not None:
+        stg = multi_gpu.launch_stagger_us
+        meta["panel_gpus"] = {
+            "n_gpus": len(multi_gpu.rows), "shown_gpu": multi_gpu.shown_gpu,
+            "fastest_gpu": multi_gpu.fastest_gpu, "slowest_gpu": multi_gpu.slowest_gpu,
+            "min_us": round(float(multi_gpu.min_us), 3),
+            "p50_us": round(float(multi_gpu.p50_us), 3),
+            "max_us": round(float(multi_gpu.max_us), 3),
+            "skew_ratio": round(float(multi_gpu.skew_ratio), 4),
+            "shared_clock": multi_gpu.shared_clock,
+            "launch_stagger_us": round(float(stg), 3) if stg is not None else None,
+            "wait_pct_range": [round(float(multi_gpu.min_wait_pct), 2),
+                               round(float(multi_gpu.max_wait_pct), 2)],
         }
     return meta
 
@@ -997,6 +1240,7 @@ def _prepare_clock_strip(
 def _draw_clock_strip(
     ax: Any, clock: PlottedCurve, span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, has_ref: bool = False,
+    xlim_span: tuple[float, float] | None = None,
 ) -> None:
     """Compact SM clock strip sharing Panel A's time axis, with the boost reference dashed."""
     mk = "o" if len(clock.times_us) < 2 else None
@@ -1016,7 +1260,7 @@ def _draw_clock_strip(
     y0, y1 = max(0.0, lo - pad), hi + pad
     if zoom_span is not None:
         _draw_zoom_box(ax, zoom_span[0], zoom_span[1], y0, y1, lw=1.30, fill=True)
-    ax.set_xlim(*(span if span[1] > span[0] else (0.0, 1.0)))
+    ax.set_xlim(*_eff_xlim(span, xlim_span))
     ax.set_ylim(y0, y1)
     ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
     ax.set_ylabel("SM MHz", fontsize=8.0, fontweight="bold", color="#1E293B")
@@ -1111,6 +1355,7 @@ def _prepare_power_card_item(
 def _draw_power_strip(
     ax: Any, plotted: tuple[np.ndarray, np.ndarray, np.ndarray], span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, limit_kind: str | None = None,
+    xlim_span: tuple[float, float] | None = None,
 ) -> None:
     """Compact board-power strip sharing Panel A's time axis and zoom highlight."""
     times_us, watts, limits = plotted
@@ -1151,7 +1396,7 @@ def _draw_power_strip(
     y0, y1 = max(0.0, lo - pad), hi + pad
     if zoom_span is not None:
         _draw_zoom_box(ax, zoom_span[0], zoom_span[1], y0, y1, lw=1.30, fill=True)
-    ax.set_xlim(*(span if span[1] > span[0] else (0.0, 1.0)))
+    ax.set_xlim(*_eff_xlim(span, xlim_span))
     ax.set_ylim(y0, y1)
     ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
     ax.set_ylabel("Power W", fontsize=8.0, fontweight="bold", color="#1E293B")
@@ -3837,6 +4082,7 @@ def _select_legend_regions(
     timeline: Timeline,
     probe: ProbeSpec,
     flagged: frozenset[int],
+    multi_gpu: MultiGpuOverview | None = None,
 ) -> tuple[tuple[int, ...], int]:
     """Return `(kept_region_indices, omitted_minor_count)` for a clean top stage legend.
 
@@ -3883,6 +4129,17 @@ def _select_legend_regions(
                 share_sum[kind_i] = share_sum.get(kind_i, 0.0) + row_sh
 
     executed_on_gpu: set[int] = set()
+    painted_mgpu = {
+        k for r in (multi_gpu.rows if multi_gpu is not None else ())
+        for s0, e0, k in r.timeline_segments if 0 <= k < n_reg and e0 > s0
+    }
+    executed_on_gpu |= painted_mgpu
+    for r in (multi_gpu.rows if multi_gpu is not None else ()):
+        for k, sh in r.stage_shares:
+            if 0 <= k < n_reg and sh > 0.0:
+                visible_share[k] = max(visible_share.get(k, 0.0), float(sh))
+                share_sum[k] = share_sum.get(k, 0.0) + float(sh)
+                executed_on_gpu.add(k)
     if len(timeline.nested):
         pos_mask = timeline.nested["end"] > timeline.nested["start"]
         for ref_i in np.unique(timeline.nested["ref"][pos_mask]).tolist():
@@ -3897,6 +4154,7 @@ def _select_legend_regions(
         i
         for i in range(n_reg)
         if i in flagged
+        or i in painted_mgpu
         or (visible_share.get(i, 0.0) + _LEGEND_SHARE_EPS) >= LEGEND_MIN_VISIBLE_SHARE
     ]
     if not kept:
@@ -3934,6 +4192,7 @@ def _draw(
     hw_freq_hz: int | None = None, n_gpus: int = 1, gpu_index: int = 0,
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
     power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
+    multi_gpu: MultiGpuOverview | None = None,
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 260 DPI."""
     _cache_chosen()
@@ -3979,7 +4238,7 @@ def _draw(
     colours = _region_colours(probe.regions)
     name_counts = Counter(r.name for r in probe.regions)
     dup_names = frozenset(name for name, cnt in name_counts.items() if cnt > 1)
-    kept_regions, omitted_minor = _select_legend_regions(panels, timeline, probe, flagged)
+    kept_regs, omitted_minor = _select_legend_regions(panels, timeline, probe, flagged, multi_gpu)
 
     handles: list[Any] = [
         Patch(
@@ -3987,7 +4246,7 @@ def _draw(
             linewidth=0.85 if probe.regions[i].waiting else 0.40,
             label=_label(probe.regions[i], dup_names) + (FLAGGED if i in flagged else ""),
         )
-        for i in kept_regions
+        for i in kept_regs
     ]
     if omitted_minor > 0:
         pct_str = f"{LEGEND_MIN_VISIBLE_SHARE * 100.0:.1f}".rstrip("0").rstrip(".")
@@ -4043,11 +4302,12 @@ def _draw(
         )[1]
     ]
     left_m = _estimate_left_margin(max((len(lbl) for lbl in est_ticks), default=8))
+    right_m = min(RIGHT_M, 0.855) if multi_gpu is not None else RIGHT_M
 
     # Pre-wrap software-only header lines so long hardware_why never clips right
     sw_only_lines: list[str] = []
     if not has_hw:
-        avail_chars = max(55, int((RIGHT_M - left_m) * fig_w * 9.5))
+        avail_chars = max(55, int((right_m - left_m) * fig_w * 9.5))
         for raw_line in header(capture, list(notes), hardware_why):
             sw_only_lines.extend(
                 textwrap.wrap(raw_line, width=avail_chars, break_long_words=True) or [raw_line]
@@ -4064,6 +4324,12 @@ def _draw(
         + ([POWER_STRIP_H_IN] if has_power else [])
     )
     panel_heights: list[float] = [sum(a_ratios)]
+    if multi_gpu is not None:
+        n_g = len(multi_gpu.rows)
+        panel_heights.append(
+            max(1.55, min(3.20, 0.24 * n_g + 0.65)) if n_g <= 16
+            else max(2.25, min(4.30, 0.044 * n_g + 1.15))
+        )
     for p in panels:
         if p.kind == "sm_waterfall":
             base_h = max(2.05, min(4.85, 0.025 * len(p.rows) + 1.10))
@@ -4091,7 +4357,7 @@ def _draw(
     FigureCanvasAgg(figure)
     gs = GridSpec(len(panel_heights), 1, figure=figure, height_ratios=panel_heights)
     figure.subplots_adjust(
-        left=left_m, right=RIGHT_M, top=1.0 - header_in / fig_h,
+        left=left_m, right=right_m, top=1.0 - header_in / fig_h,
         bottom=footer_in / fig_h, hspace=gap_in / max(sum(panel_heights) / len(panel_heights), 0.5),
     )
 
@@ -4107,8 +4373,10 @@ def _draw(
             ax_power = figure.add_subplot(a_gs[cur], sharex=ax_a)
     else:
         ax_a = figure.add_subplot(gs[0])
+    ax_gpus = figure.add_subplot(gs[1]) if multi_gpu is not None else None
+    panel_start = 2 if multi_gpu is not None else 1
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
-    for idx, p in enumerate(panels, start=1):
+    for idx, p in enumerate(panels, start=panel_start):
         if p.kind == "sm_waterfall":
             hm_ratio = max(1.4, panel_heights[idx] - 0.38)
             sub_gs = gs[idx].subgridspec(2, 1, height_ratios=[0.30, hm_ratio], hspace=0.06)
@@ -4181,8 +4449,16 @@ def _draw(
 
     # --- Panel A ---
     panel_a_texts: list[Any] = []
+    shared_span = (
+        (min(float(panel_b.span[0]), float(multi_gpu.span_us[0])),
+         max(float(panel_b.span[1]), float(multi_gpu.span_us[1])))
+        if multi_gpu is not None else panel_b.span
+    )
     if has_hw:
-        _draw_curves(ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols)
+        _draw_curves(
+            ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
+            xlim_span=shared_span,
+        )
     else:
         ax_a.axis("off")
         step_y = 0.86 / max(len(sw_only_lines), 1)
@@ -4196,7 +4472,8 @@ def _draw(
         if has_hw:
             ax_a.tick_params(labelbottom=False)
         _draw_clock_strip(
-            ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref
+            ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref,
+            xlim_span=shared_span,
         )
     if ax_power is not None and plotted_power is not None:
         if ax_clock is not None:
@@ -4205,20 +4482,24 @@ def _draw(
             ax_a.tick_params(labelbottom=False)
         _draw_power_strip(
             ax_power, plotted_power, panel_b.span, zoom_span=zoom_span,
-            limit_kind=str((power_block or {}).get("limit_kind") or ""),
+            limit_kind=str((power_block or {}).get("limit_kind") or ""), xlim_span=shared_span,
         )
+    if multi_gpu is not None and ax_gpus is not None:
+        _draw_multi_gpu_panel(ax_gpus, multi_gpu, probe, colours, shared_span, zoom_span=zoom_span)
 
     # --- Panels B, C, D ---
-    plot_w_px = _estimate_plot_width_px(left_m)
+    plot_w_px = _estimate_plot_width_px(left_m, right_m=right_m)
     warp_axes: list[Any] = []
     warp_fs_by_ax: list[float] = []
     for ax, conc_ax, p in panel_axes:
-        if p.kind == "sm_waterfall":
-            _draw_panel_b(ax, p, conc_ax=conc_ax)
+        p_d = _shift_panel_for_multi_gpu(p, multi_gpu.shown_gpu) if multi_gpu is not None else p
+        if p_d.kind == "sm_waterfall":
+            _draw_panel_b(ax, p_d, conc_ax=conc_ax, xlim_span=shared_span)
         else:
-            yt_fs = _choose_ytick_fontsize(len(p.rows))
+            yt_fs = _choose_ytick_fontsize(len(p_d.rows))
             _draw_warp_panel(
-                ax, p, probe, colours, is_zoom=(p.kind == "zoom"), yt_fs=yt_fs, plot_w_px=plot_w_px
+                ax, p_d, probe, colours, is_zoom=(p_d.kind == "zoom"), yt_fs=yt_fs,
+                plot_w_px=plot_w_px, xlim_span=None if p_d.kind == "zoom" else shared_span,
             )
             warp_axes.append(ax)
             warp_fs_by_ax.append(yt_fs)
@@ -4253,6 +4534,7 @@ def _draw(
             for t in panel_a_texts if (bb := t.get_window_extent(rnd)) is not None
         ],
         "hw_card_drawn": has_card,
+        "multi_gpu_drawn": multi_gpu is not None,
         "hw_card_texts": hw_card_texts,
         "hw_curves": [c.name for c in plotted_hw],
         "clock_drawn": has_clock,
@@ -4275,6 +4557,7 @@ def _draw(
 def _draw_curves(
     ax: Any, plotted: Sequence[PlottedCurve], span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, n_cols: int = 4,
+    xlim_span: tuple[float, float] | None = None,
 ) -> None:
     peak_max = 100.0
     for c in plotted:
@@ -4289,7 +4572,7 @@ def _draw_curves(
     y_top = max(108.0, peak_max * 1.08)
     if zoom_span is not None:
         _draw_zoom_box(ax, zoom_span[0], zoom_span[1], -4.0, y_top + 4.0, lw=1.50, fill=True)
-    ax.set_xlim(*(span if span[1] > span[0] else (0.0, 1.0)))
+    ax.set_xlim(*_eff_xlim(span, xlim_span))
     ax.set_ylim(-4.0, y_top)
     ax.set_yticks([0, 25, 50, 75, 100])
     ax.tick_params(axis="both", labelsize=8.4, colors="#334155")
@@ -4323,7 +4606,137 @@ def _nice_sm_tick_step(n_rows: int) -> int:
     return max(1, int(math.ceil(raw / 50.0) * 50))
 
 
-def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
+def _shift_panel_for_multi_gpu(panel: Panel, shown_gpu: str) -> Panel:
+    title = panel.title
+    if title.startswith("(B) "):
+        head, sep, tail = title[4:].partition(" — ")
+        tag = f"(GPU {shown_gpu})"
+        title = f"(C) {head} {tag}{sep}{tail}" if sep else f"(C) {head} {tag}"
+    elif title.startswith(("(C) ", "(D) ")):
+        title = ("(D) " if title[1] == "C" else "(E) ") + title[4:]
+    xl = panel.x_label.replace("Panel (D)", "Panel (E)").replace(
+        "raw events in D", "raw events in E"
+    )
+    return replace(panel, title=title, x_label=xl)
+
+
+def _draw_multi_gpu_panel(
+    ax: Any, multi_gpu: MultiGpuOverview, probe: ProbeSpec, colours: Sequence[Any],
+    xlim_span: tuple[float, float], *, zoom_span: tuple[float, float] | None = None,
+) -> None:
+    n_rows = len(multi_gpu.rows)
+    if n_rows == 0:
+        ax.axis("off")
+        return
+    compact, bar_h = n_rows > 16, (0.78 if n_rows > 16 else 0.70)
+    x_min = min(float(xlim_span[0]), float(multi_gpu.span_us[0]))
+    x_max = max(float(xlim_span[1]), float(multi_gpu.span_us[1]), x_min + 1e-6)
+    x_span_disp = max(x_max - x_min, 1e-6)
+    unprobed_hex = "#{:02X}{:02X}{:02X}".format(*PANEL_B_UNOBSERVED_RGB)
+    for sep in range(8, n_rows, 8) if n_rows >= 16 else ():
+        ax.axhline(sep - 0.5, color="#CBD5E1", lw=0.75, zorder=1.2)
+    for r in (r for r in range(n_rows) if not compact and (n_rows < 16 or (r + 1) % 8 != 0)):
+        ax.axhline(r + 0.5, color="#F1F5F9", lw=0.45, zorder=0.5)
+    for idx, row in enumerate(multi_gpu.rows):
+        if row.is_shown:
+            ax.axhspan(idx - 0.5, idx + 0.5, color="#EFF6FF", zorder=0.6)
+        by_col: dict[Any, list[tuple[float, float]]] = {}
+        for s0, e0, k in row.timeline_segments:
+            if e0 > s0:
+                c = colours[k] if 0 <= k < len(colours) else unprobed_hex
+                by_col.setdefault(c, []).append((s0, e0 - s0))
+        for col, bars in (by_col or ({unprobed_hex: [(row.start_us, row.duration_us)]}
+                                     if row.duration_us > 0.0 else {})).items():
+            ax.broken_barh(bars, (idx - bar_h / 2.0, bar_h), facecolors=col, lw=0.0, zorder=2.0)
+        if row.is_shown or (not compact and (row.is_slowest or row.is_fastest)):
+            edge = "#0F172A" if row.is_shown else ("#B81D56" if row.is_slowest else "#0F766E")
+            ax.broken_barh([(row.start_us, max(row.duration_us, x_span_disp * 0.002))],
+                           (idx - bar_h / 2.0, bar_h), facecolors="none", edgecolors=edge,
+                           lw=1.15 if row.is_shown else 0.85, zorder=2.5)
+    if valid_ends := [r.end_us for r in multi_gpu.rows if r.duration_us > 0.0]:
+        min_end, max_end, p50_end = min(valid_ends), max(valid_ends), float(np.median(valid_ends))
+        if max_end - min_end > x_span_disp * 0.008:
+            ax.axvspan(min_end, max_end, color="#FEF2F2", alpha=0.55, zorder=0.4)
+        ax.axvline(p50_end, color="#475569", ls="--", lw=0.85, alpha=0.8, zorder=3)
+        if abs(max_end - p50_end) > x_span_disp * 0.01:
+            ax.axvline(max_end, color=ZOOM_ACCENT, ls=":", lw=0.95, alpha=0.85, zorder=3)
+    if zoom_span is not None:
+        _draw_zoom_box(ax, zoom_span[0], zoom_span[1], -0.5, n_rows, lw=1.55, fill=False)
+    y_trans = ax.get_yaxis_transform()
+    if not compact:
+        for idx, row in enumerate(multi_gpu.rows):
+            tags = ("★" if row.is_shown else "") + ("▲" if row.is_slowest else "") + (
+                "▼" if row.is_fastest else ""
+            )
+            wait_s = f" · wait {row.wait_pct:.0f}%" if row.wait_pct >= 1.0 else ""
+            txt = f"{tags + ' ' if tags else ''}{_format_duration_us(row.duration_us)}{wait_s}"
+            col = "#0F172A" if row.is_shown else (ZOOM_ACCENT if row.is_slowest else "#475569")
+            ax.text(1.012, idx, txt, transform=y_trans, va="center", ha="left", fontsize=7.3,
+                    fontweight="bold" if (row.is_shown or row.is_slowest) else "normal",
+                    color=col, clip_on=False, zorder=4)
+    else:
+        marks = [
+            (idx, row, " / ".join(ts),
+             ZOOM_ACCENT if row.is_slowest else ("#0F172A" if row.is_shown else "#0F766E"))
+            for idx, row in enumerate(multi_gpu.rows)
+            if (ts := [t for c, t in ((row.is_shown, "★ shown"), (row.is_slowest, "▲ slowest"),
+                                      (row.is_fastest, "▼ fastest")) if c])
+        ]
+        min_gap, ys = max(2.8, n_rows * 0.075), [float(i) for i, *_ in marks]
+        for k in range(1, len(ys)):
+            ys[k] = max(ys[k], ys[k - 1] + min_gap)
+        if ys and ys[-1] > n_rows - 0.6:
+            ys = [y - (ys[-1] - (n_rows - 0.6)) for y in ys]
+            for k in range(len(ys) - 2, -1, -1):
+                ys[k] = min(ys[k], ys[k + 1] - min_gap)
+        for (idx, row, tag_s, col), y_pos in zip(marks, ys, strict=True):
+            ax.annotate(
+                f"{tag_s} G{row.gpu_label} ({_format_duration_us(row.duration_us)})",
+                xy=(row.end_us, idx), xycoords="data",
+                xytext=(1.014, max(0.3, min(n_rows - 0.6, y_pos))), textcoords=y_trans,
+                arrowprops={"arrowstyle": "-", "color": col, "lw": 0.65, "alpha": 0.75,
+                            "shrinkA": 0, "shrinkB": 0},
+                va="center", ha="left", fontsize=7.2, fontweight="bold", color=col,
+                clip_on=False, annotation_clip=False, zorder=4,
+            )
+    if compact:
+        step = 8 if n_rows % 8 == 0 else _nice_sm_tick_step(n_rows)
+        locs = list(range(0, n_rows, step))
+        if (n_rows - 1) not in locs and (n_rows - 1 - locs[-1]) >= max(2, step // 2):
+            locs.append(n_rows - 1)
+        ax.set_yticks(locs, [f"GPU {multi_gpu.rows[i].gpu_label}" for i in locs], fontsize=7.4)
+    else:
+        lbls_s = [f"{'★ ' if r.is_shown else ''}GPU {r.gpu_label}" for r in multi_gpu.rows]
+        ax.set_yticks(range(n_rows), lbls_s, fontsize=7.6)
+    ax.set_ylim(n_rows - 0.5, -0.5)
+    ax.set_xlim(x_min, x_max)
+    ax.tick_params(axis="x", labelsize=7.9, colors="#334155")
+    ax.tick_params(axis="y", colors="#334155")
+    ax.set_ylabel(f"GPUs ({n_rows})", fontsize=8.6, fontweight="bold", color="#1E293B")
+    for s in ("top", "right", "left", "bottom"):
+        ax.spines[s].set_color("#E2E8F0" if s in ("top", "right") else "#94A3B8")
+    f_dur, mg = _format_duration_us, multi_gpu
+    ax.set_title(
+        f"(B) All {n_rows} GPUs — Multi-GPU Timeline (skew {mg.skew_ratio:.2f}×"
+        f" · min {f_dur(mg.min_us)} · p50 {f_dur(mg.p50_us)}"
+        f" · max {f_dur(mg.max_us)} · Δ{f_dur(max(0.0, mg.max_us - mg.min_us))})",
+        loc="left", fontsize=9.8, fontweight="bold", color="#0F172A", pad=6,
+    )
+    cues = [
+        f"shared clock · stagger {f_dur(mg.launch_stagger_us)}"
+        if mg.shared_clock and mg.launch_stagger_us is not None else "per-GPU local t=0"
+    ]
+    if mg.max_wait_pct >= 1.0:
+        cues.append(f"wait {mg.min_wait_pct:.1f}–{mg.max_wait_pct:.1f}%")
+    cues.append(f"★ G{mg.shown_gpu} unfolded in (C)")
+    ax.text(1.0, 1.03, " · ".join(cues), transform=ax.transAxes, ha="right", va="bottom",
+            fontsize=7.5, color="#475569")
+
+
+def _draw_panel_b(
+    ax: Any, panel: Panel, conc_ax: Any | None = None,
+    xlim_span: tuple[float, float] | None = None,
+) -> None:
     """Panel B: top aligned CTAs/SM concurrency waveform strip + 1-row-per-SM waterfall."""
     from matplotlib.collections import LineCollection
 
@@ -4391,7 +4804,8 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
         ax.set_yticks(locs, [panel.rows[i] for i in locs], fontsize=8.2)
     else:
         ax.set_yticks([])
-    ax.set_xlim(*(panel.span if panel.span[1] > panel.span[0] else (0.0, 1.0)))
+    final_xlim = _eff_xlim(panel.span, xlim_span)
+    ax.set_xlim(*final_xlim)
     ax.tick_params(axis="x", labelsize=8.3, colors="#334155")
     ax.tick_params(axis="y", colors="#334155")
     ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
@@ -4432,6 +4846,7 @@ def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
             conc_ax.spines[s].set_color("#E2E8F0")
         for s in ("left", "bottom"):
             conc_ax.spines[s].set_color("#94A3B8")
+        conc_ax.set_xlim(*final_xlim)
         if top_tick <= 1:
             cue = "Hue = stage · 1 CTA/SM max"
         elif top_tick <= PANEL_B_MAX_SUBLANES:
@@ -4638,6 +5053,7 @@ def _format_binned_row_ranges(row_ids: Sequence[int], row_labels: Sequence[str])
 def _draw_warp_panel(
     ax: Any, panel: Panel, probe: ProbeSpec, colours: list[tuple[float, float, float]],
     *, is_zoom: bool, yt_fs: float, plot_w_px: float,
+    xlim_span: tuple[float, float] | None = None,
 ) -> None:
     """Shared renderer for Panel C (unfolded warps or folded CTA/lane tracks) and Panel D."""
     from matplotlib.collections import LineCollection
@@ -4650,7 +5066,9 @@ def _draw_warp_panel(
     main_bar_rows_draw = set(bars["row"][bars["kind"] >= 0].tolist()) if len(bars) else set()
     x0_ax, x1_ax = panel.span
     x_span = max(x1_ax - x0_ax, 1e-9)
-    px_per_us = plot_w_px / x_span
+    eff_xlim = _eff_xlim(panel.span, xlim_span)
+    disp_span = max(eff_xlim[1] - eff_xlim[0], 1e-9)
+    px_per_us = plot_w_px / disp_span
 
     def _has_sub_strip(row_id: int) -> bool:
         st = strip_by_row.get(row_id)
@@ -5010,8 +5428,8 @@ def _draw_warp_panel(
 
     # 2. Lower async depth strip + adaptive LOD indigo ▼ issue pins
     pin_stems, pin_x, pin_y, tick_segs = [], [], [], []
-    min_pin_gap = x_span * ((10.5 if is_zoom else 26.0) / max(plot_w_px, 400.0))
-    min_tick_gap = x_span * (3.0 / max(plot_w_px, 400.0))
+    min_pin_gap = disp_span * ((10.5 if is_zoom else 26.0) / max(plot_w_px, 400.0))
+    min_tick_gap = disp_span * (3.0 / max(plot_w_px, 400.0))
 
     if panel.async_rail_spans and x1_ax > x0_ax:
         rail_by_row: dict[int, list[tuple[float, float]]] = {}
@@ -5129,7 +5547,7 @@ def _draw_warp_panel(
         ax.set_yticks(t_locs, t_lbls, fontsize=yt_fs)
     else:
         ax.set_yticks([])
-    ax.set_xlim(*(panel.span if panel.span[1] > panel.span[0] else (0.0, 1.0)))
+    ax.set_xlim(*eff_xlim)
     ax.tick_params(axis="x", labelsize=8.3, colors="#334155")
     ax.tick_params(axis="y", colors="#334155")
     ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
