@@ -276,6 +276,39 @@ def warp_anchor_sets(warps: Any) -> tuple[set[int], set[int]]:
     return observed, observed - reliable
 
 
+# Two warps calibrate independently against a 32 ns quantized global timer, so their
+# decoded timestamps can sit up to two timer steps apart around a tick boundary.
+CROSS_WARP_JITTER_NS = 2.0 * 32.0
+
+
+def async_pair_causal(
+    issue_time: Any,
+    wait_start: Any,
+    wait_end: Any,
+    same_warp: Any,
+    *,
+    jitter_ns: float = CROSS_WARP_JITTER_NS,
+) -> Any:
+    """Whether one paired `(issue, wait)` obeys the one causality rule of async pairing.
+
+    Same warp: strict (`issue <= wait_start` and `wait_end > issue`), because one warp's
+    timestamps share one calibration. Cross warp: the global timer's quantization slack
+    (`wait_end + jitter_ns >= issue`). Scalars or numpy arrays, elementwise.
+
+    Decode's summary statistics and the figure's async strips both call this, so the two
+    can never disagree about the same pair of events.
+    """
+    if isinstance(same_warp, np.ndarray):
+        return np.where(
+            same_warp,
+            (issue_time <= wait_start) & (wait_end > issue_time),
+            (wait_end + jitter_ns) >= issue_time,
+        )
+    if same_warp:
+        return issue_time <= wait_start and wait_end > issue_time
+    return wait_end + jitter_ns >= issue_time
+
+
 def local_async_ctas(waits: Any, issue: Any, warps_per_cta: int) -> frozenset[int]:
     """Return CTAs whose async op uses per-warp private queues (2+ issuing warps/CTA).
 
@@ -328,7 +361,8 @@ def local_async_ctas(waits: Any, issue: Any, warps_per_cta: int) -> frozenset[in
             continue
         ilist = i_times.get((c_i, s_i, sl_i), ())
         if len(ilist) != len(wlist) or any(
-            it > ws or we <= it for it, (ws, we) in zip(ilist, wlist, strict=True)
+            not async_pair_causal(it, ws, we, True)
+            for it, (ws, we) in zip(ilist, wlist, strict=True)
         ):
             bad.add(c_i)
     return frozenset(cands - bad)

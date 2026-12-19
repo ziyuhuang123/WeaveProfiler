@@ -58,12 +58,14 @@ from weaveprof.formats.probe import (
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import InjectionPlan, RecorderConstants, SiteKind
 from weaveprof.model import (
+    CROSS_WARP_JITTER_NS,
     RATE_NONE,
     RATE_OTHERS,
     RATE_OWN,
     RATE_SM_FIT,
     CaptureData,
     Timeline,
+    async_pair_causal,
     bimodal_empty_stats,
     local_async_ctas,
     warp_anchor_sets,
@@ -93,9 +95,7 @@ WARP = np.dtype(
 _FIT_MIN_WARPS = 3
 _FIT_MIN_SPAN_NS = 10_000.0
 _GLOBAL_TIMER_STEP_NS = 32.0
-# Two warps calibrate independently against a 32 ns quantized global timer, so their
-# decoded timestamps can sit up to two timer steps apart around a tick boundary.
-_CROSS_WARP_JITTER_NS = 2.0 * _GLOBAL_TIMER_STEP_NS
+_CROSS_WARP_JITTER_NS = CROSS_WARP_JITTER_NS
 SPAN = np.dtype(
     [("segment", "<i8"), ("start", "<f8"), ("end", "<f8"), ("slot", "<u4"), ("parent", "<i8")]
 )
@@ -1611,11 +1611,10 @@ def _reconstructed_depth_stats(
         v_starts = i_time[v_pos]
         v_ends = waits["end"][valid]
         v_same = waits["segment"][valid] == i_seg[v_pos]
-        same_bad = v_same & ((v_starts > waits["start"][valid]) | (v_ends <= v_starts))
-        if same_bad.any():
+        causal = async_pair_causal(v_starts, waits["start"][valid], v_ends, v_same)
+        if (v_same & ~causal).any():
             return None, False
-        xwarp_bad = (~v_same) & (v_ends + _CROSS_WARP_JITTER_NS < v_starts)
-        if xwarp_bad.any():
+        if ((~v_same) & ~causal).any():
             return None, bool(clamped)
     if not valid.all():
         return None, True

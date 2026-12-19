@@ -4519,12 +4519,14 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
     pc_mc = figure.layout(tl_mc, PROBE, Selection((0,), (0,)), sm_count=1)[1]
     assert pc_mc.async_strips[0].segments == ((0.1, 0.75, 1),)
 
-    # 2. Causal violation (issue [100, 300], wait_end [200, 250]) rejects entire CTA (keeps pins)
+    # 2. Causal violation (issue [100, 400], wait_end [200, 250]) rejects entire CTA (keeps
+    # pins). The second issue is beyond the 64 ns cross-warp quantization slack decode allows,
+    # so the figure and the summary agree that this CTA's pairing is not causal.
     tl_caus = decode.timeline_of(
         make(
             {
                 0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
-                    "records": [(100, iss, 0), (300, iss, 0)]},
+                    "records": [(100, iss, 0), (400, iss, 0)]},
                 1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
                     "records": [(120, wb, 0), (200, we, 0), (210, wb, 0), (250, we, 0)]},
             },
@@ -4537,7 +4539,7 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
     assert pc_caus.async_rail_spans == ()
     caus_by_row = {s.row: s for s in pc_caus.async_strips}
     assert set(caus_by_row) == {0}
-    assert caus_by_row[0].segments == () and caus_by_row[0].issues == (0.1, 0.3)
+    assert caus_by_row[0].segments == () and caus_by_row[0].issues == (0.1, 0.4)
 
     # 3. Intra-warp & folded per-lane sequential valid/invalid/valid CTAs exclude [1, 2] rail
     tl_intra = decode.timeline_of(

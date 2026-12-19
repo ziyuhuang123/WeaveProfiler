@@ -68,7 +68,7 @@ from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.frontends import get as frontend_of
 from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
-from weaveprof.model import CaptureData, RunPlan, Timeline
+from weaveprof.model import CaptureData, Instance, RunPlan, Timeline
 from weaveprof.platforms import detect as detect_platform
 from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
@@ -657,6 +657,13 @@ def _match_hardware_indices(
     return indices
 
 
+def _process_ordinal(process: Any) -> int | None:
+    """The device ordinal one process's helper reported, or None when it reported none."""
+    result = process.result if process is not None else {}
+    raw = (result.get("device") or {}).get("ordinal")
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
 def _resolve_recorded_windows(
     run6: tuple[Mapping[str, Any], Any],
     mangled: str,
@@ -681,13 +688,7 @@ def _resolve_recorded_windows(
         if "pid" not in res:
             continue
         pid = int(res["pid"])
-        dev_info = res.get("device") or {}
-        raw_ord = dev_info.get("ordinal")
-        ord_id = (
-            int(raw_ord)
-            if isinstance(raw_ord, int) and not isinstance(raw_ord, bool)
-            else None
-        )
+        ord_id = _process_ordinal(proc)
         hw_idx = hw_indices.get(gpu)
         dev_cand = ord_id if ord_id is not None else hw_idx
         win = _recorded_window(
@@ -865,6 +866,13 @@ class _Call:
             vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
             for copy in (orig, inst)
         ]
+        if spec.binary:
+            found = [
+                _declared_binary(rows, spec.binary, copy, build)
+                for rows, copy, build in zip(
+                    found, (orig, inst), ("original", "instrumented"), strict=True
+                )
+            ]
         observed_inst = _observed_mangled(run3[1]) or _observed_mangled(run4[1])
         observed_orig = _observed_mangled(run1[1]) or _observed_mangled(run5[1])
         kernel = checks.compiled_kernel(
@@ -2000,6 +2008,46 @@ def _final_constants(
     return RecorderConstants(False, segments, probe.launch or 0, log2, warps_per_cta), most
 
 
+def _binary_matches(file: Path, declared: str, copy: Path) -> bool:
+    """Whether a scanned binary is the one run.json's `binary` names: a file name, a path
+    inside the copy, or an absolute path."""
+    want = Path(declared)
+    if len(want.parts) == 1:
+        return file.name == declared
+    if want.is_absolute():
+        return file == want or os.path.realpath(file) == os.path.realpath(want)
+    rel = file.relative_to(copy) if file.is_relative_to(copy) else None
+    return rel is not None and (rel == want or rel.as_posix().endswith(f"/{want.as_posix()}"))
+
+
+def _declared_binary(
+    instances: Sequence[Instance], declared: str, copy: Path, build: str
+) -> list[Instance]:
+    """Constrain the scanned binaries to run.json's `binary`; never silently ignore it."""
+    kept = [i for i in instances if _binary_matches(i.file, declared, copy)]
+    if kept:
+        return kept
+    raise Rejected(
+        [
+            Problem(
+                check=Check.INPUT,
+                what=f"run.json's binary {declared!r} matched none of the {len(instances)} "
+                f"compiled binaries scanned in the {build} build",
+                measured={
+                    "binary": declared,
+                    "build": build,
+                    "scanned": sorted({str(i.file) for i in instances}),
+                },
+                where="run.json:/binary",
+                action=Action.NONE,
+                who="agent",
+            )
+        ],
+        "Point run.json's `binary` at a file the build really produces (its file name, or a "
+        "path inside the copy), then call again.",
+    )
+
+
 _TIMED_RUN_NAMES = ("run1-orig", "run3-inst", "run4-inst", "run5-orig")
 
 
@@ -2021,7 +2069,10 @@ def _with_kernel_times(
             out.append((processes, data))
             continue
         pids = {int(p.result["pid"]): gpu for gpu, p in processes.items()}
-        durations = capture.profiled_launches(data, name, list(pids))
+        durations = {
+            pid: capture.process_durations(data, name, pid, device=_process_ordinal(processes[gpu]))
+            for pid, gpu in pids.items()
+        }
         diag = capture.launch_diagnostics(data, name, list(pids))
         _, found = checks.launches_per_call(
             {pid: len(d) for pid, d in durations.items()},
@@ -2036,10 +2087,10 @@ def _with_kernel_times(
             continue
         launch = probe.launch or 0
         per_call = {pid: len(d) // TIMED for pid, d in durations.items()}
-        timed = {
-            gpu: _replace(processes[gpu], durations[pid][launch :: per_call[pid]])
-            for pid, gpu in pids.items()
-        }
+        timed = {}
+        for gpu, process in processes.items():
+            pid = int(process.result["pid"])
+            timed[gpu] = _replace(process, durations[pid][launch :: per_call[pid]])
         out.append((timed, data))
     unique = list({(p.what, json.dumps(p.measured, sort_keys=True)): p for p in problems}.values())
     return out, unique

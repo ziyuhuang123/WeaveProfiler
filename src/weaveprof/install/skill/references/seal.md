@@ -1,7 +1,7 @@
 # Seals and `verify`
 
-Every passing `profile` call writes `seal.json` into its artifact directory.
-Check whether an artifact directory still matches its seal with:
+`profile` writes `seal.json` when `code == 0` and a signing key is available; with
+no key it writes a notice instead and `code == 0` stands. Check the seal with:
 
 ```
 weaveprof verify <artifact dir> <source dir>
@@ -24,10 +24,9 @@ Each field is `ok`, `differs`, or `not_checked`. Any `not_checked` prevents
 
 ## Read-only key handling
 
-`verify` is strictly read-only: if this machine does not have a sealing key
-(`~/.weaveprof/seal.key`), `verify` **never** creates one — it returns
-`signature: "not_checked"` and `code: 2`. Because keys are per-machine, run
-`verify` on the machine that generated the artifacts.
+`verify` is strictly read-only and **never** creates a key: without
+`~/.weaveprof/seal.key` it returns `signature: "not_checked"` and `code: 2`.
+Keys are per-machine, so run `verify` where the artifacts were produced.
 
 ## Exit codes
 

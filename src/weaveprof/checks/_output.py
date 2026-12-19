@@ -416,21 +416,35 @@ def _evaluate_output(
                         measured={**measured, "calls": [early, diff_call], **within},
                     )
                 )
-            elif across or within:
+            elif (hit := across or within) is not None:
                 recorded_ok = False
-                beyond = " beyond the declared tolerance" if tolerance else ""
-                problems.append(
-                    _problem(
-                        Check.OUTPUT,
-                        f"the original kernel's output {name!r} differs{beyond} between runs "
-                        "given the same input, or holds memory the kernel never writes "
-                        "(allocated with `empty`)",
-                        Action.DECLARE_TOLERANCE,
-                        "user",
-                        where="run.json:/tolerance",
-                        measured={**measured, **(across or within)},
+                if (size := hit.get("size_mismatch")) is not None:
+                    problems.append(
+                        _problem(
+                            Check.OUTPUT,
+                            f"output {name!r} is truncated or mis-sized: {size['bytes_actual']} "
+                            f"bytes on disk, {size['bytes_expected']} implied by {size['dtype']}"
+                            f"{size['shape']}, {size['bytes_declared']} declared by the helper",
+                            Action.NONE,
+                            "user",
+                            where="run_once.py",
+                            measured={**measured, **hit},
+                        )
                     )
-                )
+                else:
+                    beyond = " beyond the declared tolerance" if tolerance else ""
+                    problems.append(
+                        _problem(
+                            Check.OUTPUT,
+                            f"the original kernel's output {name!r} differs{beyond} between runs "
+                            "given the same input, or holds memory the kernel never writes "
+                            "(allocated with `empty`)",
+                            Action.DECLARE_TOLERANCE,
+                            "user",
+                            where="run.json:/tolerance",
+                            measured={**measured, **hit},
+                        )
+                    )
             else:
                 if inst_problem_found is not None:
                     problems.append(
@@ -674,6 +688,7 @@ class _Saved:
     path: Path
     dtype: str
     shape: tuple[int, ...]
+    nbytes: int | None = None  # what the helper said it copied; None when it said nothing
 
 
 @dataclass(frozen=True)
@@ -681,6 +696,7 @@ class _Array:
     raw: bytes
     dtype: str
     shape: tuple[int, ...]
+    nbytes: int | None = None
 
 
 @dataclass
@@ -698,6 +714,7 @@ class _Stats:
     bytes_total: int = 0
     bytes_outputs_differing: list[dict[str, str]] = field(default_factory=list)
     shape_or_dtype_mismatches: list[dict[str, Any]] = field(default_factory=list)
+    size_mismatches: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def has_diff(self) -> bool:
@@ -705,9 +722,15 @@ class _Stats:
             self.elements_differing > 0
             or self.bytes_elements_differing > 0
             or bool(self.shape_or_dtype_mismatches)
+            or bool(self.size_mismatches)
         )
 
     def record(self, ref: _Array, diff: dict[str, Any] | None, gpu: str, output: str) -> None:
+        if diff is not None and (size := diff.get("size_mismatch")) is not None:
+            entry = {"gpu": gpu, "output": output, **size}
+            if entry not in self.size_mismatches:
+                self.size_mismatches.append(entry)
+            return
         if diff is not None and "dtype" in diff and "shape" in diff:
             entry = {
                 "gpu": gpu,
@@ -772,6 +795,8 @@ class _Stats:
                 out["compared"] = "bytes"
         if self.shape_or_dtype_mismatches:
             out["shape_or_dtype_mismatches"] = list(self.shape_or_dtype_mismatches)
+        if self.size_mismatches:
+            out["size_mismatches"] = list(self.size_mismatches)
         return out
 
 
@@ -795,7 +820,12 @@ def _saved(process: Process) -> dict[int, dict[str, _Saved]]:
     """The outputs one process saved: call number -> output name -> where it is."""
     return {
         int(call): {
-            name: _Saved(process.directory / entry["file"], entry["dtype"], tuple(entry["shape"]))
+            name: _Saved(
+                process.directory / entry["file"],
+                entry["dtype"],
+                tuple(entry["shape"]),
+                entry.get("bytes"),
+            )
             for name, entry in outputs.items()
         }
         for call, outputs in process.result.get("outputs", {}).items()
@@ -803,7 +833,7 @@ def _saved(process: Process) -> dict[int, dict[str, _Saved]]:
 
 
 def _load(saved: _Saved) -> _Array:
-    return _Array(saved.path.read_bytes(), saved.dtype, saved.shape)
+    return _Array(saved.path.read_bytes(), saved.dtype, saved.shape, saved.nbytes)
 
 
 # Element types as the helper writes them (torch's names, or an array interface's
@@ -960,12 +990,40 @@ def _float_near(x: np.ndarray, y: np.ndarray, tolerance: Tolerance) -> np.ndarra
         return direct | (need_scale & (scaled_gap <= scaled_rhs))
 
 
+def _size_mismatch(array: _Array) -> dict[str, Any] | None:
+    """Whether one saved output holds fewer (or more) bytes than it declares.
+
+    Two runs truncated the same way agree bit for bit, so equality alone cannot say the
+    output is whole: the bytes on disk must match both the helper's declared `bytes` and
+    the length the declared shape and dtype imply.
+    """
+    kind = _dtype_of(array.dtype)
+    expected = math.prod(array.shape) * kind.itemsize if kind is not None else None
+    actual = len(array.raw)
+    if (array.nbytes is not None and actual != array.nbytes) or (
+        expected is not None and actual != expected
+    ):
+        return {
+            "size_mismatch": {
+                "bytes_actual": actual,
+                "bytes_declared": array.nbytes,
+                "bytes_expected": expected,
+                "dtype": array.dtype,
+                "shape": list(array.shape),
+            }
+        }
+    return None
+
+
 def _difference(a: _Array, b: _Array, tolerance: Tolerance | None) -> dict[str, Any] | None:
     """None when equal: bit for bit, or within the tolerance. Otherwise where and by how much.
 
     `a` is the reference output and `b` is the output being checked against it, so both the
     relative tolerance bound and the reported relative difference scale by `|a|`.
     """
+    for array in (a, b):
+        if (bad := _size_mismatch(array)) is not None:
+            return bad
     if (a.dtype, a.shape) != (b.dtype, b.shape) or len(a.raw) != len(b.raw):
         return {"dtype": [a.dtype, b.dtype], "shape": [list(a.shape), list(b.shape)]}
     if a.raw == b.raw:

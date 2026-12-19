@@ -722,26 +722,42 @@ def launch_diagnostics(
     return out
 
 
-def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> dict[int, Any]:
-    """Per process: durations (ns) of the profiled kernel launches in the traced range."""
-    named = [i for i, name in enumerate(data.mangled) if name == mangled]
-    mine = data.kernels[np.isin(data.kernels["name"], named)]
-    return {pid: (mine["end"] - mine["start"])[mine["pid"] == pid] for pid in sorted(set(pids))}
+def _named_launches(data: CaptureData, mangled: str, pid: int, device: int | None) -> Any:
+    """One process's launches of `mangled`, narrowed to `device` when the PID spans several.
 
-
-def profiled_windows(
-    data: CaptureData, mangled: str, pid: int, device: int | None = None
-) -> list[tuple[int, int]]:
-    """Chronological `(start_ns, end_ns)` windows for one process's launches of `mangled`."""
+    The one `(PID, device)` rule of launch attribution: a process that launched the
+    profiled kernel on more than one device is attributed only when its device is known
+    and among them; otherwise nothing is attributed rather than another device's work.
+    """
     named = [i for i, name in enumerate(data.mangled) if name == mangled]
     mine = data.kernels[np.isin(data.kernels["name"], named) & (data.kernels["pid"] == pid)]
     if len(mine) and "device" in (mine.dtype.names or ()):
         devs = np.unique(mine["device"])
         if len(devs) > 1:
             if device is None or int(device) not in devs:
-                return []
+                return mine[:0]
             mine = mine[mine["device"] == int(device)]
-    mine = np.sort(mine, order="start")
+    return mine
+
+
+def process_durations(
+    data: CaptureData, mangled: str, pid: int, device: int | None = None
+) -> Any:
+    """Durations (ns) of one process's launches of `mangled`, in trace order."""
+    mine = _named_launches(data, mangled, pid, device)
+    return mine["end"] - mine["start"]
+
+
+def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> dict[int, Any]:
+    """Per process: durations (ns) of the profiled kernel launches in the traced range."""
+    return {pid: process_durations(data, mangled, pid) for pid in sorted(set(pids))}
+
+
+def profiled_windows(
+    data: CaptureData, mangled: str, pid: int, device: int | None = None
+) -> list[tuple[int, int]]:
+    """Chronological `(start_ns, end_ns)` windows for one process's launches of `mangled`."""
+    mine = np.sort(_named_launches(data, mangled, pid, device), order="start")
     return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
 
 

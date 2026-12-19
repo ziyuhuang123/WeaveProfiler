@@ -34,7 +34,14 @@ import numpy as np
 from weaveprof.export import Selection, cta_spans, warp_roles_of
 from weaveprof.formats import paths
 from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
-from weaveprof.model import RATE_OTHERS, CaptureData, Timeline, local_async_ctas
+from weaveprof.model import (
+    CROSS_WARP_JITTER_NS,
+    RATE_OTHERS,
+    CaptureData,
+    Timeline,
+    async_pair_causal,
+    local_async_ctas,
+)
 
 BAR = np.dtype(
     [("row", "<i8"), ("start", "<f8"), ("end", "<f8"), ("kind", "<i8"), ("level", "<i8")]
@@ -778,17 +785,23 @@ def _synth_non_grey_hex(index: int) -> str:
     return _rgb_f_to_hex(colorsys.hsv_to_rgb(hue, sat, val))
 
 
-def _tokenize_ident(text: str) -> set[str]:
+def _tokenize_ident(text: str) -> tuple[str, ...]:
+    """Identifier tokens, deduplicated in declaration order.
+
+    Order is the contract: `_region_family` returns the first token it recognises, so a
+    set here would let the interpreter's hash seed pick the family (and the colour).
+    """
     if not text:
-        return set()
+        return ()
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     raw = [t.lower() for t in re.split(r"[^0-9A-Za-z]+", spaced) if t]
-    tokens = set(raw)
+    tokens: dict[str, None] = {}
     for tok in raw:
+        tokens[tok] = None
         stripped = re.sub(r"\d+$", "", tok)
         if len(stripped) >= 2:
-            tokens.add(stripped)
-    return tokens
+            tokens[stripped] = None
+    return tuple(tokens)
 
 
 _NAME_FAMILY_RULES: tuple[tuple[str, frozenset[str]], ...] = (
@@ -849,12 +862,12 @@ def _region_family(region: Any) -> str | None:
 
     name_toks = _tokenize_ident(str(getattr(region, "name", "")))
     for fam, vocab in _NAME_FAMILY_RULES:
-        if name_toks & vocab:
+        if any(tok in vocab for tok in name_toks):
             return fam
 
     role_toks = _tokenize_ident(str(getattr(region, "role", "") or ""))
     for fam, vocab in _ROLE_FAMILY_RULES:
-        if role_toks & vocab:
+        if any(tok in vocab for tok in role_toks):
             return fam
     return None
 
@@ -2496,8 +2509,9 @@ def _analyze_async_ops(
                     continue
                 ilist = issues_by_cs[(cta, slot)]
                 for k, (ws, we) in enumerate(wlist):
-                    if k >= len(ilist) or we <= ilist[k][1] or (
-                        wseg == ilist[k][0] and ilist[k][1] > ws
+                    if k >= len(ilist) or not async_pair_causal(
+                        ilist[k][1], ws, we, wseg == ilist[k][0],
+                        jitter_ns=CROSS_WARP_JITTER_NS / 1e3,
                     ):
                         causal_bad.add(cta)
                         break
@@ -3981,8 +3995,10 @@ def _apply_left_margin_rescue(
         return changed
 
     min_x0 = _min_left_x0(fig.axes, rnd)
+    # A list, not a generator: `any()` would stop at the first axis it repaired and leave
+    # the rest of the colliding axes untouched.
     step1_changed = any(
-        _enforce_ytick_vertical_clearance(ax, rnd, MIN_YTICK_GAP_PX) for ax in fig.axes
+        [_enforce_ytick_vertical_clearance(ax, rnd, MIN_YTICK_GAP_PX) for ax in fig.axes]
     )
     if min_x0 < 2.0:
         new_left = min(LEFT_M_MAX, left_m + (4.0 - min_x0) / max(fig.bbox.width, 1.0))
@@ -4017,7 +4033,7 @@ def _apply_left_margin_rescue(
         min_x0 < 2.0 or clipped_titles or overlay_clip or min_vgap < MIN_YTICK_GAP_PX
     ) and extra_draws < LEFT_RESCUE_MAX_EXTRA_DRAWS:
         need_redraw = any(
-            _enforce_ytick_vertical_clearance(ax, rnd, MIN_YTICK_GAP_PX) for ax in fig.axes
+            [_enforce_ytick_vertical_clearance(ax, rnd, MIN_YTICK_GAP_PX) for ax in fig.axes]
         )
         if min_x0 < 2.0 and warp_axes:
             for ax, yt_fs in zip(warp_axes, warp_fs_by_ax, strict=True):

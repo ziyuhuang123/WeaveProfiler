@@ -1,0 +1,294 @@
+"""Regressions for the six Astra P0 defects: each one fails on the pre-fix engine."""
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import replace as dc_replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests.unit.test_checks import CALLS, H20, INST_KERNEL, ORIG_KERNEL
+from tests.unit.test_decode import PLAN, PROBE, two_warps
+from tests.unit.test_pipeline import call  # noqa: F401 - the profile fixture
+from weaveprof import capture, checks, decode, model, pipeline
+from weaveprof.checks._output import output_with_recorded
+from weaveprof.formats.feedback import Rejected
+from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
+from weaveprof.model import CaptureData, Instance
+
+# --- P0.1: identically truncated outputs must not pass the output gate ---------
+
+
+def _saving_process(directory: Path, raw: bytes, declared: int | None, calls=(4, 5), dtype="<f4"):
+    directory.mkdir(parents=True)
+    saved = {}
+    for number in calls:
+        file = f"C.{number}.bin"
+        (directory / file).write_bytes(raw)
+        entry = {"file": file, "dtype": dtype, "shape": [4]}
+        if declared is not None:
+            entry["bytes"] = declared
+        saved[str(number)] = {"C": entry}
+    result = {"pid": 1, "device": {"ordinal": 0}, "call_us": list(CALLS), "outputs": saved}
+    return checks.Process(directory, result)
+
+
+def _truncated_evidence(tmp_path: Path, raw: bytes, declared: int | None, dtype="<f4"):
+    """Runs 1/5/3 save calls 4 and 5, run 4 saves nothing, run 6 saves call 4."""
+    runs = {
+        n: {"0": _saving_process(tmp_path / f"run{n}", raw, declared, dtype=dtype)}
+        for n in (1, 3, 5)
+    }
+    runs[4] = {"0": _saving_process(tmp_path / "run4", raw, declared, calls=(), dtype=dtype)}
+    recorded = {"0": _saving_process(tmp_path / "run6", raw, declared, calls=(4,), dtype=dtype)}
+    timeline = dc_replace(decode.timeline_of(two_warps(), 2, PLAN), block=(64, 1, 1))
+    evidence = checks.Evidence(
+        probe=PROBE,
+        plan=PLAN,
+        tolerance=None,
+        warmup=3,
+        original=(runs[1], runs[5]),
+        instrumented=(runs[3], runs[4]),
+        records={"0": timeline},
+        platform=H20,
+        kernel=(ORIG_KERNEL, INST_KERNEL),
+    )
+    return evidence, recorded
+
+
+@pytest.mark.parametrize("nbytes", [16, 4, 0])
+def test_identically_truncated_float32_outputs_fail_the_output_gate(tmp_path, nbytes):
+    """float32[4] is 16 bytes: two runs truncated the same way are still not whole."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * nbytes, nbytes)
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    if nbytes == 16:
+        assert result.passed and result.summary["recorded_call_verified"] is True
+        return
+    assert not result.passed
+    assert result.summary["recorded_call_verified"] is False
+    (problem,) = result.problems
+    assert "truncated or mis-sized" in problem.what
+    assert problem.measured["size_mismatch"]["bytes_actual"] == nbytes
+    assert problem.measured["size_mismatch"]["bytes_expected"] == 16
+    assert result.summary["orig_vs_orig"]["size_mismatches"]
+
+
+def test_declared_bytes_metadata_is_kept_and_enforced_for_unreadable_dtypes(tmp_path):
+    """bfloat16 has no numpy dtype: only the helper's declared `bytes` can catch this."""
+    whole = b"\x02" * 8
+    ok, rec_ok = _truncated_evidence(tmp_path / "ok", whole, 8, dtype="torch.bfloat16")
+    assert output_with_recorded(ok, rec_ok, recorded_call=4).passed
+    cut, rec_cut = _truncated_evidence(tmp_path / "cut", whole[:4], 8, dtype="torch.bfloat16")
+    result = output_with_recorded(cut, rec_cut, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert result.problems[0].measured["size_mismatch"]["bytes_declared"] == 8
+
+
+# --- P0.2: category classification must not depend on PYTHONHASHSEED -----------
+
+_SEED_PROBE = """
+import json
+from types import SimpleNamespace
+from weaveprof.export import figure
+cats = ["load_compute", "compute_store", "memory_compute", "store_load", "wait_compute"]
+regions = [SimpleNamespace(category=c, name="r", role=None, waiting=False) for c in cats]
+print(json.dumps({
+    "families": [figure._region_family(r) for r in regions],
+    "colours": figure._region_hex_colours(regions),
+    "tokens": [list(figure._tokenize_ident(c)) for c in cats],
+}))
+"""
+
+
+def test_region_family_and_colours_are_identical_under_every_hash_seed():
+    answers = []
+    for run_seed in (1, 7, 42):
+        ran = subprocess.run(
+            [sys.executable, "-c", _SEED_PROBE],
+            env={**os.environ, "PYTHONHASHSEED": str(run_seed)},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert ran.returncode == 0, ran.stderr
+        answers.append(json.loads(ran.stdout))
+    assert all(a == answers[0] for a in answers)
+    assert answers[0]["families"] == ["load", "compute", "load", "store", "wait"]
+    assert answers[0]["tokens"][0] == ["load", "compute"]
+
+
+def test_tokenize_ident_keeps_declaration_order_and_deduplicates():
+    from weaveprof.export import figure
+
+    assert figure._tokenize_ident("load_compute_load") == ("load", "compute")
+    assert figure._tokenize_ident("mma2") == ("mma2", "mma")
+    assert figure._tokenize_ident("") == ()
+
+
+# --- P0.3: the left-margin rescue must visit every colliding axis --------------
+
+
+def test_left_margin_rescue_repairs_every_colliding_axis_in_one_pass(tmp_path):
+    pytest.importorskip("matplotlib")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from weaveprof.export import figure
+
+    fig = Figure(figsize=(8.0, 6.0), dpi=100)
+    FigureCanvasAgg(fig)
+    fig.subplots_adjust(left=0.30, right=0.95, top=0.95, bottom=0.05, hspace=0.6)
+    for i in range(4):
+        ax = fig.add_subplot(4, 1, i + 1)
+        ax.set_ylim(0.0, 1.0)
+        ax.set_yticks(np.linspace(0.0, 1.0, 24))
+        ax.set_yticklabels([f"r{j}" for j in range(24)], fontsize=8.0)
+    fig.canvas.draw()
+    rnd = fig.canvas.get_renderer()
+    assert figure._min_ytick_vertical_gap(fig.axes, rnd) < figure.MIN_YTICK_GAP_PX
+    figure._apply_left_margin_rescue(fig, 0.30, [], [])
+    fig.canvas.draw()
+    rnd = fig.canvas.get_renderer()
+    assert figure._min_ytick_vertical_gap(fig.axes, rnd) >= figure.MIN_YTICK_GAP_PX
+    for ax in fig.axes:
+        assert figure._min_ytick_vertical_gap([ax], rnd) >= figure.MIN_YTICK_GAP_PX
+
+
+# --- P0.4: run.json's `binary` really constrains the candidates ----------------
+
+
+def _instance(name: str) -> Instance:
+    return Instance(Path(name), "_Z1kPf", "sm_90a", 32, 0, {}, frozenset())
+
+
+def test_declared_binary_resolves_ambiguity_by_name_path_and_absolute_path(tmp_path):
+    copy = tmp_path / "inst"
+    a, b = _instance(str(copy / "a.o")), _instance(str(copy / "build" / "b.o"))
+    assert pipeline._declared_binary([a, b], "b.o", copy, "instrumented") == [b]
+    assert pipeline._declared_binary([a, b], "build/b.o", copy, "instrumented") == [b]
+    assert pipeline._declared_binary([a, b], str(copy / "a.o"), copy, "instrumented") == [a]
+
+
+def test_a_declared_binary_that_matches_nothing_is_refused_not_ignored(tmp_path):
+    copy = tmp_path / "inst"
+    with pytest.raises(Rejected) as caught:
+        pipeline._declared_binary([_instance(str(copy / "a.o"))], "ghost.o", copy, "original")
+    (problem,) = caught.value.problems
+    assert problem.check is Check.INPUT and problem.who == "agent"
+    assert problem.where == "run.json:/binary"
+    assert "ghost.o" in problem.what and problem.measured["build"] == "original"
+
+
+def test_profile_honours_run_json_binary_and_stops_when_it_names_nothing(call):  # noqa: F811
+    source, inputs, out, _ = call
+    run = json.loads((inputs / "run.json").read_text())
+    (inputs / "run.json").write_text(json.dumps(run | {"binary": "no-such-binary.o"}))
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.AGENT_CAN_FIX
+    feedback = json.loads((out / "feedback.json").read_text())
+    assert any(p["where"] == "run.json:/binary" for p in feedback["problems"])
+
+
+# --- P0.5: one (PID, device) rule, and one async causality rule ----------------
+
+_KERNEL_ROWS = np.dtype(
+    [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
+)
+
+
+def _two_device_capture() -> CaptureData:
+    rows = np.array(
+        [(42, 0, i * 1000, i * 1000 + 300, 0) for i in range(pipeline.TIMED)]
+        + [(42, 1, 500_000 + i * 1000, 500_000 + i * 1000 + 900, 0) for i in range(pipeline.TIMED)],
+        dtype=_KERNEL_ROWS,
+    )
+    return CaptureData("trace", None, rows, ("k",), ("k",), None)
+
+
+def test_launch_attribution_shares_one_pid_device_rule():
+    data = _two_device_capture()
+    assert capture.process_durations(data, "k", 42, device=0).tolist() == [300] * pipeline.TIMED
+    assert capture.process_durations(data, "k", 42, device=1).tolist() == [900] * pipeline.TIMED
+    assert capture.process_durations(data, "k", 42).tolist() == []
+    assert capture.profiled_windows(data, "k", 42, device=0)[0] == (0, 300)
+    assert capture.profiled_windows(data, "k", 42) == []
+
+
+def test_with_kernel_times_does_not_mix_another_devices_launches(tmp_path):
+    probe = PROBE
+    processes = {
+        "0": checks.Process(tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0}}),
+    }
+    out, problems = pipeline._with_kernel_times(
+        [(processes, _two_device_capture())], ("k",), probe, run_names=("run1-orig",)
+    )
+    assert problems == []
+    assert out[0][0]["0"].kernel_ns.tolist() == [300] * pipeline.TIMED
+
+
+def test_with_kernel_times_refuses_attribution_when_the_device_is_unknown(tmp_path):
+    processes = {"0": checks.Process(tmp_path / "p0", {"pid": 42})}
+    out, problems = pipeline._with_kernel_times(
+        [(processes, _two_device_capture())], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems and out[0][0]["0"].kernel_ns is None
+
+
+def _cross_warp_timeline(wait_end_ns: float):
+    """One issue on warp 0, one wait on warp 1 of the same CTA, slot 0."""
+    issue = np.zeros(1, decode.ISSUE)
+    issue[0] = (0, 1000.0, 0)
+    wait = np.zeros(1, decode.SPAN)
+    wait[0] = (1, 1010.0, wait_end_ns, 0, -1)
+    base = decode.timeline_of(two_warps(), 2, PLAN)
+    spans = {k: v for k, v in base.spans.items() if "/wait/" not in k}
+    spans["/async/0/wait/0"] = wait
+    return dc_replace(base, issues={"/async/0": issue}, spans=spans)
+
+
+@pytest.mark.parametrize(
+    ("wait_end", "causal"), [(968.0, True), (936.0, True), (935.0, False), (2000.0, True)]
+)
+def test_cross_warp_async_causality_is_one_rule_for_summary_and_figure(wait_end, causal):
+    assert bool(model.async_pair_causal(1000.0, 1010.0, wait_end, False)) is causal
+    tl = _cross_warp_timeline(wait_end)
+    stats, _ = decode._reconstructed_depth_stats(
+        tl.spans["/async/0/wait/0"], tl.issues["/async/0"], 2, 400.0, "consumer"
+    )
+    analysis = figure_analysis(tl)
+    assert (stats is not None) is causal
+    assert (0 in analysis.valid_xwarp_ctas.get("/async/0", frozenset())) is causal
+    assert (0 in analysis.invalid_any_ctas) is not causal
+
+
+def figure_analysis(tl):
+    from weaveprof.export import figure
+
+    return figure._analyze_async_ops(tl, PROBE, {0})
+
+
+def test_same_warp_async_causality_stays_strict():
+    assert model.async_pair_causal(1000.0, 999.0, 2000.0, True) is False
+    assert model.async_pair_causal(1000.0, 1000.0, 1000.0, True) is False
+    assert model.async_pair_causal(1000.0, 1000.0, 1001.0, True) is True
+    same = np.array([True, False])
+    got = model.async_pair_causal(
+        np.array([1000.0, 1000.0]), np.array([999.0, 1010.0]), np.array([2000.0, 968.0]), same
+    )
+    assert got.tolist() == [False, True]
+
+
+# --- P0.6: the bundled skill says what the engine does -------------------------
+
+
+def test_the_skill_seal_reference_matches_the_engines_keyless_pass():
+    from weaveprof import install
+
+    text = (install.SKILL_SOURCE / "references" / "seal.md").read_text(encoding="utf-8")
+    assert "Every passing" not in text
+    assert "code == 0" in text and "notice" in text
+    skill = (install.SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
+    assert "both original runs" in skill and ">=65% of warp lifetime" in skill
