@@ -1440,6 +1440,66 @@ def test_pipeline_hardware_wires_expected_dispatch_and_device_in_production():
     assert ok is not None and blk_ok["available"] and blk_ok["alignment_confidence"] == "ok"
 
 
+def test_pipeline_expected_dispatch_id_never_falls_back_across_devices():
+    """Astra R6 P1: when `kernels` carries a `device` column, a matching (pid, window)
+    launch on another device must never certify the target device's sample row."""
+    from types import SimpleNamespace
+
+    from weaveprof.formats.vocab import HardwareMode
+    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.pipeline import _Call
+
+    pipe = _Call.__new__(_Call)
+    pipe.hardware = HardwareMode.DIRECT
+    timeline = _timeline(100)
+    processes = {
+        "0": SimpleNamespace(result={"pid": 1234, "device": {"uuid": "ascend-0", "ordinal": 0}})
+    }
+    probe = SimpleNamespace(launch=0)
+
+    kdtype = np.dtype([
+        ("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("dispatch_id", "<i8"),
+    ])
+
+    def _run_with_kernels(kernels: np.ndarray, row_did: int):
+        samples = np.zeros(1, dtype=[
+            ("time", "<i8"), ("device", "<i8"), ("dispatch_id", "<i8"), ("sm_active_pct", "<f8"),
+        ])
+        samples["time"], samples["device"] = [150], [0]
+        samples["dispatch_id"], samples["sm_active_pct"] = [row_did], [55.0]
+        hw = HardwareData(
+            source="collector",
+            frequency_hz=0,
+            samples={0: samples},
+            uuids={0: "ascend-0"},
+            missing=(),
+            resolution="per_dispatch",
+        )
+        data = CaptureData(
+            source="collector", visible_devices="0", kernels=kernels,
+            names=(), mangled=(), hardware=hw, session_start_mono_ns=0, session_start_unix_ns=0,
+        )
+        return pipe._hardware(
+            (processes, data), "k", {"0": timeline}, probe, None,
+            windows={"0": (100, 200)},
+        )["0"]
+
+    # Only device 1 launched at (100, 200) for pid 1234 -> device 0 must reject, never borrow did 8.
+    other_dev = np.array([(1234, 1, 100, 200, 8)], dtype=kdtype)
+    bad, blk_bad = _run_with_kernels(other_dev, row_did=8)
+    assert bad is None and blk_bad["alignment_confidence"] == "rejected"
+    assert "no independent target launch dispatch_id" in blk_bad["why"]
+
+    # Target device 0 has unique launch did 7 alongside device 1's did 8 -> accepts did 7.
+    both_devs = np.array([(1234, 1, 100, 200, 8), (1234, 0, 100, 200, 7)], dtype=kdtype)
+    good, blk_good = _run_with_kernels(both_devs, row_did=7)
+    assert good is not None and blk_good["available"] and blk_good["alignment_confidence"] == "ok"
+    # And device 0 still rejects device 1's did 8.
+    wrong, blk_wrong = _run_with_kernels(both_devs, row_did=8)
+    assert wrong is None and blk_wrong["alignment_confidence"] == "rejected"
+    assert "dispatch_id 8" in blk_wrong["why"] and "7" in blk_wrong["why"]
+
+
 def test_reference_and_metadata_columns_never_satisfy_per_dispatch_or_time_series():
     """Astra R5 P1-2 exact counterexamples: finite reference or identity-metadata columns
     must never mask all-NaN real metrics in either per_dispatch or time_series mode."""

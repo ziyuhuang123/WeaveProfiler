@@ -871,9 +871,7 @@ def _expected_dispatch_id(
     if pid is not None and "pid" in names:
         mask = mask & (kernels["pid"] == int(pid))
     if "device" in names:
-        dev_mask = mask & (kernels["device"] == key[0])
-        if dev_mask.any():
-            mask = dev_mask
+        mask = mask & (kernels["device"] == key[0])
     dids = sorted({int(v) for v in kernels["dispatch_id"][mask].tolist()})
     return dids[0] if len(dids) == 1 else None
 
