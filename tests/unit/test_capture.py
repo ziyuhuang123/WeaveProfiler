@@ -560,6 +560,9 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     monkeypatch.setattr(nvidia_module, "_user", lambda: "me")
     monkeypatch.setattr(nvidia_module.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(capture.os, "geteuid", lambda: 1000)
+    # The assertion below is that the engine adds no sudo identity of its own: a host
+    # that already exports SUDO_USER must not leak it into the run's own environment.
+    monkeypatch.delenv("SUDO_USER", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setenv("RUN_VARIABLE", "from run.json")
     monkeypatch.setenv("LD_PRELOAD", "mine.so")

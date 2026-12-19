@@ -174,13 +174,33 @@ def test_the_collector_asks_for_device_metrics_on_every_collection(tmp_path, mon
     assert not any(c.startswith("--ppu-metrics") for c in off)
 
 
-def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatch):
+def _kernel_db(path, dispatches):
+    """dispatches: (globalPid, deviceId, start, end) rows; one kernel name pair."""
     import sqlite3
 
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+        db.execute("INSERT INTO StringIds VALUES (1, '_Z10tiled_gemmPK6__halfS1_Pfiii')")
+        db.execute("INSERT INTO StringIds VALUES (2, 'tiled_gemm')")
+        db.execute(
+            "CREATE TABLE HGPTI_ACTIVITY_KIND_KERNEL (globalPid INTEGER, deviceId INTEGER,"
+            " start INTEGER, end INTEGER, mangledName INTEGER, demangledName INTEGER)"
+        )
+        for gpid, device, start, end in dispatches:
+            db.execute(
+                "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?, 1, 2)",
+                (gpid, device, start, end),
+            )
+
+
+def _kern_row(device, pid, start, name="tiled_gemm"):
+    return {"Device ID": str(device), "PID": str(pid), "Kernel Name": name,
+            "Kernel Start (ns)": str(start)}
+
+
+def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatch):
     database = tmp_path / "collect-x.sqlite"
-    with sqlite3.connect(database) as db:
-        db.execute("CREATE TABLE HGPTI_ACTIVITY_KIND_KERNEL (start INTEGER)")
-        db.execute("INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (1000000)")
+    _kernel_db(database, [(347322 << 24, 2, 1000000, 1000100), (347322 << 24, 2, 1200000, 1200100)])
     report = tmp_path / "collect-x.asysrep"
     report.write_bytes(b"")
     metric_rows = [
@@ -197,7 +217,8 @@ def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatc
         {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_memory_utilization",
          "Value": "9.0"},
     ]
-    kernel_rows = [{"Kernel Start (ns)": "500"}]
+    # Two common dispatches, out of order in the report: both must agree on the offset.
+    kernel_rows = [_kern_row(2, 347322, 200500), _kern_row(2, 347322, 500)]
 
     def fake_stats(_report, stem, _rule):
         return metric_rows if stem == "metrics" else kernel_rows
@@ -208,12 +229,113 @@ def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatc
     )
     assert hardware is not None
     table = hardware.samples[2]
-    # 1000000 (absolute kernel start) - 500 (relative kernel start) = 999500 offset.
+    # 1000000 (absolute kernel start) - 500 (relative kernel start) = 999500 offset,
+    # confirmed by the second dispatch: 1200000 - 200500 = 999500.
     assert table["time"].tolist() == [999500, 1099500]
     assert table["sm_active_pct"].tolist() == [42.0, 55.0]
     assert table["memory_bw_pct"].tolist() == [7.5, 9.0]
     assert np.allclose(table["sm_clock_mhz"], 1300.0)
     assert hardware.missing == ()
+
+
+@pytest.mark.parametrize(
+    "kernel_rows, match",
+    [
+        # No common (device, pid, kernel): a different process's report.
+        ([_kern_row(2, 999, 500)], "no common"),
+        # Same pid/device and counts, but a different kernel name.
+        ([_kern_row(2, 347322, 500, name="other_kernel"),
+          _kern_row(2, 347322, 200500, name="other_kernel")], "does not match"),
+        # The offset disagrees between the two matched dispatches.
+        ([_kern_row(2, 347322, 500), _kern_row(2, 347322, 200700)], "disagree"),
+        # One dispatch missing from the report: counts differ.
+        ([_kern_row(2, 347322, 500)], "not the same capture"),
+        # A report row without the dispatch identity cannot be aligned at all.
+        ([{"Kernel Start (ns)": "500"}], "lacks Device ID"),
+    ],
+)
+def test_the_dispatch_offset_refuses_unmatched_or_inconsistent_events(
+    tmp_path, monkeypatch, kernel_rows, match
+):
+    """P1-2: never 'DB min start minus CSV first row' -- mismatched or absent common
+    dispatches refuse the hardware alignment explicitly."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(347322 << 24, 2, 1000000, 1000100), (347322 << 24, 2, 1200000, 1200100)])
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: [{"Device ID": "2", "Start (ns)": "0",
+                                       "Name": "device__state_compute_utilization", "Value": "1"}]
+        if stem == "metrics" else kernel_rows,
+    )
+    with pytest.raises(ValueError, match=match):
+        _hardware(report, database, load("zw_m890p"), [(2, "GPU-a")], 10000)
+
+
+def test_the_dispatch_offset_matches_each_process_and_device_separately(tmp_path, monkeypatch):
+    """P1-2: multi-process, multi-device, interleaved and shuffled rows still pair
+    k-th-with-k-th inside each (device, pid, kernel) group."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(
+        database,
+        [
+            (100 << 24, 0, 5000, 5100), (200 << 24, 1, 9000, 9100),
+            (100 << 24, 0, 7000, 7100), (200 << 24, 1, 11000, 11100),
+        ],
+    )
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    kernel_rows = [
+        _kern_row(1, 200, 5000), _kern_row(0, 100, 1000),
+        _kern_row(1, 200, 7000), _kern_row(0, 100, 3000),
+    ]
+    metric_rows = [
+        {"Device ID": str(d), "Start (ns)": "0",
+         "Name": "device__state_compute_utilization", "Value": "8"}
+        for d in (0, 1)
+    ]
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: metric_rows if stem == "metrics" else kernel_rows,
+    )
+    hardware = _hardware(report, database, load("zw_m890p"), [(0, "GPU-a"), (1, "GPU-b")], 10000)
+    assert hardware is not None
+    # Every pair agrees on offset 4000; each device's samples land on its own axis.
+    assert hardware.samples[0]["time"].tolist() == [4000]
+    assert hardware.samples[1]["time"].tolist() == [4000]
+
+
+def test_a_report_and_an_export_of_different_stems_are_refused(tmp_path, monkeypatch):
+    """P1-2: A.asysrep must never be blindly paired with B.sqlite."""
+    _kernel_db(tmp_path / "collect-b.sqlite", [(347322 << 24, 2, 100, 200)])
+    (tmp_path / "collect-a.asysrep").write_bytes(b"")
+    monkeypatch.setattr(Ppu, "hardware_devices", lambda self, env: [(2, "GPU-a")])
+    with pytest.raises(ValueError, match="not the same collection"):
+        Ppu().read(tmp_path, load("zw_m890p"), None)
+
+
+def test_an_unseen_physical_device_is_isolated_not_collided_onto_ordinal_zero(
+    tmp_path, monkeypatch
+):
+    """P0-2: only physical GPU 2 is visible (ordinal 0). An interfering event on
+    physical GPU 0 must not fall back to ordinal 0 and steal the run's attribution."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(
+        database,
+        [(347322 << 24, 2, 100, 200), (347322 << 24, 0, 150, 250)],
+    )
+    monkeypatch.setattr(Ppu, "hardware_devices", lambda self, env: [(2, "GPU-2")])
+    vendor = Ppu()
+    scoped = vendor.read(tmp_path, load("zw_m890p"), "2")
+    assert scoped.kernels["device"].tolist() == [0, -1]
+    # Launch attribution on the run's ordinal sees only the visible device's launch.
+    from weaveprof import capture
+
+    assert capture.process_durations(scoped, "_Z10tiled_gemmPK6__halfS1_Pfiii", 347322, device=0) \
+        .tolist() == [100]
+    assert capture.process_durations(scoped, "_Z10tiled_gemmPK6__halfS1_Pfiii", 347322, device=1) \
+        .tolist() == []
 
 
 def test_the_tools_merge_prefers_the_ppu_disassembler():

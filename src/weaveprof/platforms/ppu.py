@@ -201,6 +201,11 @@ class Ppu(Nvidia):
             raise ValueError(f"more than one collection in {source_dir}")
         if not reports and not exports:
             raise FileNotFoundError(f"no collection in {source_dir}")
+        if reports and exports and reports[0].stem != exports[0].stem:
+            raise ValueError(
+                f"{source_dir}: {reports[0].name} and {exports[0].name} are not the same "
+                "collection: the report and its export must share one stem"
+            )
         database = exports[0] if exports else reports[0].with_suffix(".sqlite")
         if not exports:
             done = _ask([_collector(), "export", f"--output={database}", str(reports[0])])
@@ -210,7 +215,10 @@ class Ppu(Nvidia):
         if visible_devices is not None:  # asys IDs are physical; the run reports ordinals
             scope = {**os.environ, HW_DEVICES_ENV: "all", self.devices_variable: visible_devices}
             order = {d: i for i, (d, _) in enumerate(self.hardware_devices(scope))}
-            kernels["device"] = [order.get(int(d), int(d)) for d in kernels["device"]]
+            # A physical ID outside the run's visible map is isolated as -1: it can never
+            # collide with a reported ordinal (>= 0) in launch attribution. Falling back
+            # to the raw ID would map an unseen device onto ordinal 0's work.
+            kernels["device"] = [order.get(int(d), -1) for d in kernels["device"]]
         hardware = (
             _hardware(reports[0], database, platform, devices, frequency_hz)
             if devices and reports else None
@@ -448,6 +456,70 @@ def _stats_csv(report: Path, stem: str, rule: str) -> list[dict[str, str]]:
             return list(csv.DictReader(handle))
 
 
+def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
+    """The export-to-report time offset, matched dispatch by dispatch.
+
+    Events are paired by `(device, pid, kernel name)` in start order within each group,
+    and every matched pair must agree on one integer offset. No common dispatch, a
+    group whose counts or names differ, or disagreeing offsets raise `ValueError`:
+    the offset is never 'the DB's earliest start minus the report's first row', which
+    pairs unrelated events whenever the two lists do not begin with the same launch.
+    """
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if KERNEL_TABLE not in tables:
+            raise ValueError(f"{database} holds no kernel activity table")
+        rows = db.execute(
+            "SELECT k.globalPid, k.deviceId, k.start, m.value, d.value"
+            f" FROM {KERNEL_TABLE} AS k JOIN StringIds AS m ON m.id = k.mangledName"
+            " JOIN StringIds AS d ON d.id = k.demangledName ORDER BY k.start"
+        ).fetchall()
+    db_groups: dict[tuple[int, int], list[tuple[int, tuple[str, str]]]] = {}
+    for gpid, device, start, mangled, demangled in rows:
+        key = (int(device), (int(gpid) >> 24) & 0xFFFFFF)
+        db_groups.setdefault(key, []).append((int(start), (mangled, demangled)))
+    csv_groups: dict[tuple[int, int], list[tuple[int, str]]] = {}
+    for row in kern:
+        try:
+            key = (int(row["Device ID"]), int(row["PID"]))
+            at = int(row["Kernel Start (ns)"])
+            name = row["Kernel Name"]
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(
+                "the kernel execution report lacks Device ID / PID / Kernel Name / "
+                "Kernel Start (ns): dispatch-level alignment is impossible"
+            ) from None
+        csv_groups.setdefault(key, []).append((at, name))
+    offsets: set[int] = set()
+    matched = 0
+    for key, events in csv_groups.items():
+        mine = db_groups.get(key)
+        if mine is None:
+            continue
+        if len(mine) != len(events):
+            raise ValueError(
+                f"device {key[0]} pid {key[1]}: {len(mine)} traced dispatches vs "
+                f"{len(events)} reported ones: not the same capture"
+            )
+        for (db_start, names), (csv_start, name) in zip(
+            sorted(mine), sorted(events), strict=True
+        ):
+            if name not in names:
+                raise ValueError(
+                    f"device {key[0]} pid {key[1]}: reported dispatch {name!r} does not "
+                    f"match the traced kernel {names}"
+                )
+            offsets.add(db_start - csv_start)
+            matched += 1
+    if not matched:
+        raise ValueError(
+            "no common (device, pid, kernel) dispatch between the export and the report"
+        )
+    if len(offsets) != 1:
+        raise ValueError(f"dispatch time offsets disagree: {sorted(offsets)}")
+    return offsets.pop()
+
+
 def _hardware(
     report: Path, database: Path, platform: Platform,
     devices: Sequence[tuple[int, str]], frequency_hz: int | None,
@@ -455,15 +527,10 @@ def _hardware(
     rows = _stats_csv(report, "metrics", METRIC_REPORT)
     if not rows:
         return None
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
-        first = db.execute(f"SELECT MIN(start) FROM {KERNEL_TABLE}").fetchone()
     kern = _stats_csv(report, "kernels", KERNEL_REPORT)
-    if not kern or first is None or first[0] is None:
+    if not kern:
         return None
-    try:
-        offset = int(first[0]) - int(kern[0]["Kernel Start (ns)"])
-    except (KeyError, TypeError, ValueError):
-        return None
+    offset = _dispatch_offset(database, kern)
     by_device: dict[int, dict[int, dict[str, float]]] = {}
     for row in rows:
         try:
