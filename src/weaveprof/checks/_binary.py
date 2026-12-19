@@ -738,7 +738,10 @@ def structure(evidence: Evidence) -> _Found:
     warnings: list[str] = []
     # What the binary reader really decoded, said plainly: a parity number computed
     # from two empty readings is not a measurement, and a reader must not read it as one.
-    decoded = (bool(original.instructions), bool(instrumented.instructions))
+    decoded = (
+        any(v > 0 for v in original.instructions.values()),
+        any(v > 0 for v in instrumented.instructions.values()),
+    )
     instruction_evidence = (
         "disassembled" if all(decoded)
         else "unavailable" if not any(decoded)
