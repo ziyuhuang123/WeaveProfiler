@@ -280,6 +280,28 @@ def plan_inputs(
             for sc in plan.scopes
         ],
     }
+    if plan.enclosed_loops:
+        shell_warnings = []
+        for ref, (ls, le) in sorted(plan.enclosed_loops.items()):
+            idx = int(ref.rsplit("/", 1)[1])
+            reg = probe.regions[idx]
+            has_inner = any(
+                s.file == reg.file
+                and (ls, le) in s.loops
+                and any(m.ref != ref for m in s.marks)
+                for s in plan.sites
+            ) or any(
+                sc.file == reg.file and any(ls <= ca <= le for ca, _ in sc.call_sites)
+                for sc in plan.scopes
+            )
+            if not has_inner:
+                shell_warnings.append(
+                    f"probe.json:{ref} ({reg.name!r}) wraps loop {reg.file}:{ls}-{le} from "
+                    "outside with no inner probes; move probes inside the loop for per-tile "
+                    "granularity (full-warp outer shells fail Check.RECORDS with code 1)"
+                )
+        if shell_warnings:
+            payload["warnings"] = shell_warnings
     if include_diff:
         safe_parent = _safe_plan_temp_parent(source, inputs)
         with tempfile.TemporaryDirectory(prefix="weaveprof-plan-", dir=safe_parent) as tmp:

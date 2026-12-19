@@ -86,6 +86,8 @@ def records(evidence: Evidence) -> _Found:
                     "executions": sum(_executions(t, ref) for t in gpus.values()),
                 },
             )
+    if not n_full:
+        _outer_loop_shells(evidence, problem, unpaired)
     without_issue = 0
     for index, op in enumerate(probe.async_ops):
         ref = f"/async/{index}"
@@ -354,6 +356,119 @@ def _issued_more_often(evidence: Evidence) -> list[dict[str, Any]]:
                 }
             )
     return marked
+
+
+_SHELL_MAX_EXEC_PER_WARP = 1.05
+_SHELL_MIN_MEAN_NS = 25_000.0
+_SHELL_MIN_WARP_SHARE = 0.65
+
+
+def _has_runtime_inner_events(t: Timeline, ref: str, span: np.ndarray) -> bool:
+    """True when `t` recorded any nested child region or in-span async issue/wait inside `ref`."""
+    if ref in t.refs and len(t.nested):
+        ref_idx = t.refs.index(ref)
+        parents = t.nested["parent"]
+        has_p = parents >= 0
+        if has_p.any() and bool((t.nested["ref"][parents[has_p]] == ref_idx).any()):
+            return True
+    if not len(span):
+        return False
+    by_seg: dict[int, list[tuple[float, float]]] = {}
+    for seg_i, s_i, e_i in zip(
+        span["segment"].tolist(), span["start"].tolist(), span["end"].tolist(), strict=True
+    ):
+        by_seg.setdefault(int(seg_i), []).append((float(s_i), float(e_i)))
+    for arr in t.issues.values():
+        if not len(arr):
+            continue
+        sub = arr[np.isin(arr["segment"], list(by_seg))]
+        for seg_i, tm in zip(sub["segment"].tolist(), sub["time"].tolist(), strict=True):
+            if any(a <= float(tm) <= b for a, b in by_seg[int(seg_i)]):
+                return True
+    for s_ref, arr in t.spans.items():
+        if "/wait/" not in s_ref or not len(arr):
+            continue
+        sub = arr[np.isin(arr["segment"], list(by_seg))]
+        for seg_i, ws, we in zip(
+            sub["segment"].tolist(), sub["start"].tolist(), sub["end"].tolist(), strict=True
+        ):
+            if any(a <= float(ws) and float(we) <= b for a, b in by_seg[int(seg_i)]):
+                return True
+    return False
+
+
+def _outer_loop_shells(
+    evidence: Evidence,
+    problem: Callable[..., None],
+    unpaired: Mapping[str, int],
+) -> None:
+    """Reject loop-depth-0 regions that wrap an entire loop into one full-warp monolith span."""
+    enclosed = getattr(evidence.plan, "enclosed_loops", None) or {}
+    if not enclosed:
+        return
+    for ref, (loop_s, loop_e) in sorted(enclosed.items()):
+        if unpaired.get(ref, 0) or _loops(evidence.plan, ref):
+            continue
+        parts = ref.strip("/").split("/")
+        if len(parts) != 2 or parts[0] != "regions" or not parts[1].isdigit():
+            continue
+        idx = int(parts[1])
+        if idx >= len(evidence.probe.regions):
+            continue
+        region = evidence.probe.regions[idx]
+        for gpu, t in sorted(evidence.records.items()):
+            span = t.spans.get(ref)
+            if span is None or not len(span):
+                continue
+            active_gpu = {r for r, _ in _declared(evidence.probe) if _executions(t, r) > 0}
+            has_static_inner = any(
+                site.file == region.file
+                and (loop_s, loop_e) in site.loops
+                and any(
+                    m.ref != ref
+                    and (m.ref in active_gpu or m.ref.split("/wait/")[0] in active_gpu)
+                    for m in site.marks
+                )
+                for site in evidence.plan.sites
+            )
+            if has_static_inner or _has_runtime_inner_events(t, ref, span):
+                continue
+            total_execs = len(span)
+            uniq_segs = np.unique(span["segment"])
+            exec_warps = len(uniq_segs)
+            inc_ns = float(np.maximum(0.0, span["end"] - span["start"]).sum())
+            w_mask = np.isin(t.warps["segment"], uniq_segs)
+            w_dur = np.maximum(0.0, t.warps["end"][w_mask] - t.warps["start"][w_mask])
+            warp_ns = float(w_dur.sum())
+            if not exec_warps or warp_ns <= 0.0:
+                continue
+            epw = total_execs / exec_warps
+            mean_ns = inc_ns / total_execs
+            share = inc_ns / warp_ns
+            if (
+                epw <= _SHELL_MAX_EXEC_PER_WARP
+                and mean_ns >= _SHELL_MIN_MEAN_NS
+                and share >= _SHELL_MIN_WARP_SHARE
+            ):
+                problem(
+                    f"region {region.name!r} ({region.file}:{region.lines[0]}-{region.lines[1]}) "
+                    f"wraps an outer loop at lines {loop_s}-{loop_e} into a single full-warp span "
+                    f"on GPU {gpu} ({epw:.2f} executions/warp, {share * 100.0:.1f}% of warp "
+                    f"lifetime) with no inner probes: move probes inside lines {loop_s}-{loop_e} "
+                    "to record per-tile stages",
+                    Action.MOVE,
+                    where=f"probe.json:{ref}/lines",
+                    measured={
+                        "gpu": gpu,
+                        "executions": total_execs,
+                        "executing_warps": exec_warps,
+                        "executions_per_warp": round(epw, 3),
+                        "mean_duration_us": round(mean_ns / 1e3, 3),
+                        "warp_lifetime_share": round(share, 4),
+                        "enclosed_loop_lines": [loop_s, loop_e],
+                    },
+                )
+                break
 
 
 def _records_problem(found: list[Problem]) -> Callable[..., None]:

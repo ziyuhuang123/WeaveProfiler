@@ -33,9 +33,10 @@ class CudaCpp:
         sources = parse_files(probe.sources, source_dir)
         sites = local.place(probe, sources)
         scopes = scope.scopes(probe, sources, sites)
+        enclosed = local.enclosed_loops(probe, sources)
         touched = sorted({site.file for site in sites} | {site.file for site in scopes})
         originals = {name: sources[name].raw for name in touched}
-        return InjectionPlan(self.name, sites, scopes, originals)
+        return InjectionPlan(self.name, sites, scopes, originals, enclosed)
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
         """Each file the plan touches, with the recorder for these constants at its top.
