@@ -155,6 +155,106 @@ def test_resources_are_read_per_function():
     assert found == {"_Z10tiled_gemmPK6__halfS1_Pfiii": (128, 16384)}
 
 
+def _ops(body, addresses, labels=None):
+    from weaveprof.platforms.ppu import _code, _mnemonic
+
+    mnemonics = [_mnemonic(text.split("\t", 1)[0]) for text in body]
+    return _code(body, addresses, mnemonics, labels)
+
+
+def test_a_forward_jump_marks_no_loop_and_a_back_edge_marks_its_body():
+    """P1-1: the displacement is signed; a backward branch's target..branch span is a
+    loop, a forward jump's is not. Before the fix every in_loop was False."""
+    body = [
+        "v.mov.b32\tvreg1, 0x0",
+        "s.nop",
+        "v.mma.f32.f16.m16n16k16\tvreg[1:2], vreg[3:4]",
+        "s.cbr.az\temsk, -0x3 <BB0_1>",  # at 0x18: 0x18 + 8 - 3*8 = 0x08
+        "s.nop",
+        "s.cbr.az\temsk, 0x1 <BB0_2>",  # at 0x28: forward to 0x38
+        "s.nop",
+    ]
+    addresses = [0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30]
+    assert [op.in_loop for op in _ops(body, addresses)] == [
+        False, True, True, True, False, False, False
+    ]
+
+
+def test_an_unsigned_twos_complement_displacement_is_sign_extended():
+    """P1-1: -3 printed as the 32-bit word 0xfffffffd is the same back-edge."""
+    body = [
+        "s.nop",
+        "v.mma.f32.f16.m16n16k16\tvreg[1:2], vreg[3:4]",
+        "s.cbr.az\temsk, 0xfffffffd <BB0_1>",  # at 0x10: 0x10 + 8 - 3*8 = 0x00
+        "s.nop",
+    ]
+    addresses = [0x00, 0x08, 0x10, 0x18]
+    assert [op.in_loop for op in _ops(body, addresses)] == [True, True, True, False]
+
+
+def test_nested_loops_mark_both_bodies():
+    body = [
+        "s.nop",  # 0x00 outer head
+        "s.nop",  # 0x08 inner head
+        "v.mma.f32.f16.m16n16k16\tvreg[1:2], vreg[3:4]",  # 0x10 inner body
+        "s.cbr.az\temsk, -0x3 <BB0_2>",  # 0x18 -> 0x08 (inner)
+        "s.nop",  # 0x20 outer-only body
+        "s.cbr.az\temsk, -0x6 <BB0_1>",  # 0x28 -> 0x00 (outer)
+        "s.nop",  # 0x30 after both
+    ]
+    addresses = [0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30]
+    assert [op.in_loop for op in _ops(body, addresses)] == [
+        True, True, True, True, True, True, False
+    ]
+
+
+def test_an_absolute_target_annotation_and_a_resolved_label_are_back_edges():
+    from weaveprof.platforms.ppu import _branch_labels
+
+    body = [
+        "s.nop",  # 0x00
+        "s.nop",  # 0x08
+        "s.cbr.az\temsk, 0x0 <0x8>",  # 0x10: absolute annotation -> 0x08
+        "s.nop",  # 0x18
+        "s.cbr.az\temsk, 0x2 <BB0_1>",  # 0x20: label resolves to 0x08, not +2 forward
+        "s.nop",  # 0x28
+    ]
+    addresses = [0x00, 0x08, 0x10, 0x18, 0x20, 0x28]
+    labels = {"BB0_1": 0x08}
+    assert [op.in_loop for op in _ops(body, addresses, labels)] == [
+        False, True, True, True, True, False
+    ]
+    text = (
+        "Disassembly of section .text.kernel.k:\n\n"
+        "0000000000000000 <k>:\n"
+        "       0: 00 00 00 00 00 00 00 00      \ts.nop\n"
+        "0000000000000008 <BB0_1>:\n"
+        "       8: 00 00 00 00 00 00 00 00      \ts.nop\n"
+    )
+    assert _branch_labels(text) == [{"k": 0x00, "BB0_1": 0x08}]
+
+
+def test_the_binary_reader_wires_branch_labels_into_the_loop_flags(tmp_path, monkeypatch):
+    isa_text = (
+        "Disassembly of section .text.kernel._Z10tiled_gemmPK6__halfS1_Pfiii:\n\n"
+        "0000000000000000 <_Z10tiled_gemmPK6__halfS1_Pfiii>:\n"
+        "       0: 00 00 00 00 00 00 00 00      \ts.nop\n"
+        "0000000000000008 <BB0_1>:\n"
+        "       8: 00 00 00 00 00 00 00 00      \tv.mov.b32\tvreg1, 0x0\n"
+        "      10: 00 00 00 00 00 00 00 00      \ts.cbr.az\temsk, 0x2 <BB0_1>\n"
+        "      18: 00 00 00 00 00 00 00 00      \ts.nop\n"
+    )
+
+    def fake_ask(command, timeout=60, env=None):
+        return _Done(isa_text if "--dump-isa" in command else RESOURCES)
+
+    monkeypatch.setattr("weaveprof.platforms.ppu._ask", fake_ask)
+    binary = tmp_path / "k.o"
+    binary.write_bytes(b"")
+    (instance,) = Ppu().read_binaries([binary])
+    assert [op.in_loop for op in instance.code] == [False, True, True, False]
+
+
 def test_the_collector_asks_for_device_metrics_on_every_collection(tmp_path, monkeypatch):
     monkeypatch.setattr("weaveprof.platforms.ppu._collector", lambda: "/usr/bin/asys")
     monkeypatch.setattr(

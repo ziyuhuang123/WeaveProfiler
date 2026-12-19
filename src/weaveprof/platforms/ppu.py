@@ -47,7 +47,10 @@ _VREG = re.compile(r"^vreg_number:(\d+)")
 _SHARED = re.compile(r"^shared_memory_size:(\d+)")
 _STORE4 = re.compile(r"^vmem\.st\.b32x4\S*\s+vreg\[(\d+):(\d+)\]")
 _STORE1 = re.compile(r"^vmem\.st\.b32(?:x2)?\S*\s+vreg(?:\[(\d+):(\d+)\]|(\d+))")
-_BRANCH = re.compile(r"^s\.cbr\S*\s+(?:\S+,\s*)?(0x[0-9a-f]+)\s+<")
+_BRANCH = re.compile(r"^s\.cbr\S*\s+(?:\S+,\s*)?(-?0x[0-9a-f]+)\s+<([^>]*)>")
+_LABEL = re.compile(r"^\s*([0-9a-f]+)\s+<([^>]+)>:")
+# The ISA's branch displacement is a signed 32-bit count of 8-byte instructions.
+_BRANCH_IMM_BITS = 32
 _CLOCK_READ = re.compile(r"^smem\.get\.time\b")
 _SET_HELP = re.compile(r"^\s{2,}([a-z][a-z0-9_]*)\s{2,}\S")
 _LOOKBACK = 32
@@ -237,7 +240,8 @@ class Ppu(Nvidia):
             if isa is None or isa.returncode != 0:
                 continue
             resources = _resources(_ask([DISASSEMBLER, "--dump-resource-usage=all", str(file)]))
-            for name, body, addresses in _functions(isa.stdout):
+            sections, label_maps = _functions(isa.stdout), _branch_labels(isa.stdout)
+            for (name, body, addresses), labels in zip(sections, label_maps, strict=True):
                 usage = resources.get(name)
                 if usage is None:
                     raise ValueError(f"{file}: {DISASSEMBLER} does not list resources of {name}")
@@ -245,7 +249,7 @@ class Ppu(Nvidia):
                 mnemonics = [_mnemonic(text.split("\t", 1)[0]) for text in body]
                 found.append(Instance(
                     file, name, None, registers, shared, dict(Counter(mnemonics)),
-                    _tags(body), _code(body, addresses, mnemonics),
+                    _tags(body), _code(body, addresses, mnemonics, labels),
                 ))
         return tuple(found)
 
@@ -380,11 +384,45 @@ def _tags(body: list[str]) -> frozenset[int]:
     return frozenset(tags)
 
 
-def _loop_spans(body: list[str], addresses: list[int]) -> list[tuple[int, int]]:
+def _branch_labels(text: str) -> list[dict[str, int]]:
+    """Per disassembled section: the address of every labeled basic block (and the
+    function entry), so a branch's `<label>` annotation resolves to a real target."""
+    found: list[dict[str, int]] = []
+    for line in text.splitlines():
+        if _SECTION.match(line):
+            found.append({})
+        elif found and (m := _LABEL.match(line)):
+            found[-1][m.group(2)] = int(m.group(1), 16)
+    return found
+
+
+def _branch_target(operand: str, label: str, here: int, labels: Mapping[str, int]) -> int:
+    """The real address a branch goes to: an absolute target annotation, a labeled
+    basic block's address, or the PC-relative displacement. The immediate is signed
+    (an explicit `-`, or two's complement in the ISA's 32-bit field); treating it as
+    unsigned made every back-edge test mathematically false."""
+    if re.fullmatch(r"0x[0-9a-f]+", label):
+        return int(label, 16)
+    if label in labels:
+        return labels[label]
+    negative = operand.startswith("-")
+    value = int(operand.lstrip("-"), 16) & ((1 << _BRANCH_IMM_BITS) - 1)
+    if value >= 1 << (_BRANCH_IMM_BITS - 1):
+        value -= 1 << _BRANCH_IMM_BITS
+    if negative:
+        value = -value
+    return here + 8 + value * 8
+
+
+def _loop_spans(
+    body: list[str], addresses: list[int], labels: Mapping[str, int] | None = None
+) -> list[tuple[int, int]]:
     spans = []
     for text, here in zip(body, addresses, strict=True):
-        if (m := _BRANCH.match(text)) and (target := here + 8 + int(m.group(1), 16) * 8) <= here:
-            spans.append((target, here))
+        if m := _BRANCH.match(text):
+            target = _branch_target(m.group(1), m.group(2), here, labels or {})
+            if target <= here:
+                spans.append((target, here))
     return spans
 
 
@@ -405,8 +443,11 @@ def _windows(body: list[str]) -> dict[int, int]:
     return found
 
 
-def _code(body: list[str], addresses: list[int], mnemonics: list[str]) -> tuple[Op, ...]:
-    spans = _loop_spans(body, addresses)
+def _code(
+    body: list[str], addresses: list[int], mnemonics: list[str],
+    labels: Mapping[str, int] | None = None,
+) -> tuple[Op, ...]:
+    spans = _loop_spans(body, addresses, labels)
     probe_of = _windows(body)
     return tuple(
         Op(mnemonic=mnemonic, in_loop=any(first <= address <= last for first, last in spans),
