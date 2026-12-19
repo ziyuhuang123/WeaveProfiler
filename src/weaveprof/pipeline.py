@@ -415,43 +415,25 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
         timer_hz = 1_000_000_000
     offsets_raw = env.get("timer_domain_offsets_ticks")
     offsets = None
-    valid = offsets_raw is None or isinstance(offsets_raw, dict)
-    if isinstance(offsets_raw, dict):
-        offsets = {}
-        for domain, offset in offsets_raw.items():
-            if isinstance(domain, bool):
-                valid = False
-                break
-            if isinstance(domain, int):
-                index = domain
-            elif isinstance(domain, str):
-                try:
-                    index = int(domain, 10)
-                except ValueError:
-                    valid = False
-                    break
-            else:
-                valid = False
-                break
-            if (
-                index < 0 or index in offsets
-                or not isinstance(offset, int) or isinstance(offset, bool)
-            ):
-                valid = False
-                break
-            offsets[index] = offset
-    if not valid:
-        raise _no_trace(
-            f"{SUMMARY}'s env.timer_domain_offsets_ticks is not a domain-to-integer map: "
-            f"{offsets_raw!r}",
-            "Re-export from a call whose cross-domain calibration was recorded.",
-        )
+    if offsets_raw is not None:
+        try:
+            offsets = _domain_offset_map(offsets_raw)
+        except ValueError as error:
+            raise _no_trace(
+                f"{SUMMARY}'s env.timer_domain_offsets_ticks is not a domain-to-integer map: "
+                f"{offsets_raw!r}",
+                "Re-export from a call whose cross-domain calibration was recorded.",
+            ) from error
+    domains = env.get("timer_domains") or ()
     try:
+        # The calibration of THIS GPU's own card, looked up by its UUID: a card without
+        # one refuses the export instead of borrowing another card's offsets.
+        offsets, uncertainty = _export_calibration(summary, env, offsets, gpu, domains)
         timeline = decode.read_timeline(
             records_file, constants, plan,
-            timer_hz=timer_hz, timer_domains=env.get("timer_domains") or (),
+            timer_hz=timer_hz, timer_domains=domains,
             timer_domain_offsets_ticks=offsets,
-            timer_domain_uncertainty_ns=env.get("timer_domain_uncertainty_ns"),
+            timer_domain_uncertainty_ns=uncertainty,
         )
     except decode.Uncalibrated as error:
         raise _no_trace(str(error), error.next) from error
@@ -962,6 +944,196 @@ def _commit_power_artifact(
             "gpus": {g: {"available": False, "why": why} for g in timelines},
         }
         return retracted_rows, retracted_summary
+
+
+def _bound_calibration(calibration: Any, uuid: Any, *, cards: int) -> Any:
+    """The calibration measured on the card whose UUID this is, or None (uncalibrated).
+
+    A per-UUID measurement is looked up strictly by that card's UUID: the vendor's listing
+    and the target process spell the same UUID differently, so both are normalized before
+    they are compared. A card missing from the measurement is NEVER answered with another
+    card's offsets -- one device's cross-domain zeros are not another's, and borrowing them
+    turns real serial scheduling into fabricated concurrency at the same total span.
+
+    A legacy single-card measurement (no `by_uuid`) can only be attributed when the call
+    used exactly one physical GPU; with several, there is no card it can be said to be of.
+    """
+    if calibration is None:
+        return None
+    by_uuid = getattr(calibration, "by_uuid", None) or {}
+    if by_uuid:
+        key = _norm_uuid(uuid)
+        if not key:
+            return None
+        for raw, card in by_uuid.items():
+            if _norm_uuid(raw) == key:
+                return card
+        return None
+    return calibration if cards == 1 else None
+
+
+def _calibration_single_view(
+    calibration: Any,
+) -> tuple[dict[int, int] | None, int | None, str | None]:
+    """The one measurement that is true of every card of the call, for the legacy
+    single-card metadata: that card's own when one was measured, the shared one when
+    several agree, and nothing when they disagree -- no offset is then true of all."""
+    if calibration is None:
+        return None, None, None
+    by_uuid = getattr(calibration, "by_uuid", None) or {}
+    cards = list(by_uuid.values()) or [calibration]
+    first = cards[0]
+    if all(
+        c.offsets_ticks == first.offsets_ticks and c.uncertainty_ns == first.uncertainty_ns
+        for c in cards
+    ):
+        return dict(first.offsets_ticks), first.uncertainty_ns, first.source
+    return None, None, None
+
+
+def _domain_offset_map(raw: Any) -> dict[int, int]:
+    """A domain-to-integer-tick map as JSON holds it (keys are ints or their strings).
+    ValueError on anything else: a bool, a fractional tick, a negative or repeated domain."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"not a domain-to-integer map: {raw!r}")
+    found: dict[int, int] = {}
+    for domain, offset in raw.items():
+        if isinstance(domain, bool):
+            raise ValueError(f"domain {domain!r} is not a domain number")
+        if isinstance(domain, int):
+            index = domain
+        elif isinstance(domain, str):
+            try:
+                index = int(domain, 10)
+            except ValueError:
+                raise ValueError(f"domain {domain!r} is not a domain number") from None
+        else:
+            raise ValueError(f"domain {domain!r} is not a domain number")
+        if (
+            index < 0 or index in found
+            or not isinstance(offset, int) or isinstance(offset, bool)
+        ):
+            raise ValueError(f"domain {index!r} offset {offset!r} is not an integer tick")
+        found[index] = offset
+    return found
+
+
+def _artifact_cards(summary: Any) -> int:
+    """How many physical GPUs the artifact's own per-GPU rows describe."""
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    uuids = {
+        _norm_uuid((r.get("device") or {}).get("uuid"))
+        for r in rows if isinstance(r, dict) and isinstance(r.get("device"), dict)
+    }
+    return len(uuids - {""}) or len(rows)
+
+
+def _gpu_uuid(summary: Any, gpu: int) -> str | None:
+    """The physical UUID of GPU `gpu` as the artifact recorded it: the target process's
+    own report first, then the single card of a one-GPU artifact. None when the artifact
+    does not say which card this GPU is -- an unbindable calibration is then refused."""
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if isinstance(row, dict) and row.get("gpu") == gpu:
+            device = row.get("device")
+            if isinstance(device, dict) and device.get("uuid"):
+                return str(device["uuid"])
+    env = summary.get("env") if isinstance(summary, dict) else {}
+    used = env.get("gpus_used") if isinstance(env, dict) else None
+    if isinstance(used, list) and len(used) == 1 and isinstance(used[0], dict):
+        value = used[0].get("uuid")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _calibration_by_uuid(summary: Any) -> dict[str, dict[str, Any]] | None:
+    """The artifact's per-card calibration, validated; None when it holds none at all."""
+    raw = summary.get("calibration_by_uuid") if isinstance(summary, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        raise decode.Uncalibrated(
+            f"{SUMMARY}'s calibration_by_uuid is not a per-UUID calibration map: {raw!r}",
+            {"calibration_by_uuid": str(raw)},
+        )
+    found: dict[str, dict[str, Any]] = {}
+    for uuid, card in raw.items():
+        if not isinstance(uuid, str) or not uuid or not isinstance(card, dict):
+            raise decode.Uncalibrated(
+                f"{SUMMARY}'s calibration_by_uuid holds a broken entry for {uuid!r}",
+                {"uuid": str(uuid)},
+            )
+        try:
+            offsets = _domain_offset_map(card.get("offsets_ticks"))
+        except ValueError as error:
+            raise decode.Uncalibrated(
+                f"{SUMMARY}'s calibration of GPU {uuid} is not a domain-to-integer map: "
+                f"{card.get('offsets_ticks')!r}",
+                {"uuid": uuid},
+            ) from error
+        uncertainty = card.get("uncertainty_ns")
+        source = card.get("source")
+        if (
+            not isinstance(uncertainty, int) or isinstance(uncertainty, bool) or uncertainty < 0
+            or not isinstance(source, str) or not source
+        ):
+            raise decode.Uncalibrated(
+                f"{SUMMARY}'s calibration of GPU {uuid} lacks a non-negative integer "
+                f"uncertainty_ns and a source: {card!r}",
+                {"uuid": uuid},
+            )
+        found[uuid] = {
+            "offsets_ticks": offsets,
+            "uncertainty_ns": uncertainty,
+            "source": source,
+            "representative_units": card.get("representative_units"),
+        }
+    return found
+
+
+def _export_calibration(
+    summary: Any, env: Mapping[str, Any], offsets: dict[int, int] | None, gpu: int,
+    domains: Sequence[Any],
+) -> tuple[dict[int, int] | None, Any]:
+    """The offsets and error bound of GPU `gpu`'s OWN card, for the post-hoc trace.
+
+    The per-card record is authoritative; the legacy single-card env view must agree with
+    the card it is read for. A card with no calibration of its own refuses the export
+    (`Uncalibrated`) instead of borrowing another card's, and an artifact that holds one
+    broadcast offset for several GPUs cannot answer for any of them.
+    """
+    uncertainty = env.get("timer_domain_uncertainty_ns")
+    by_uuid = _calibration_by_uuid(summary)
+    if by_uuid is None:
+        if offsets is not None and len(domains) > 1 and _artifact_cards(summary) > 1:
+            raise decode.Uncalibrated(
+                f"{SUMMARY} holds one cross-domain offset for {_artifact_cards(summary)} GPUs "
+                "and no per-UUID calibration: which card it was measured on is not recorded, "
+                "so it cannot be used for any of them",
+                {"gpus": _artifact_cards(summary)},
+            )
+        return offsets, uncertainty
+    uuid = _gpu_uuid(summary, gpu)
+    key = _norm_uuid(uuid)
+    card = next(
+        (c for u, c in by_uuid.items() if _norm_uuid(u) == key), None
+    ) if key else None
+    if card is None:
+        raise decode.Uncalibrated(
+            f"GPU {gpu} ({uuid or 'UUID not recorded'}) has no cross-domain calibration in "
+            f"{SUMMARY}: another card's offsets are never borrowed for it",
+            {"gpu": gpu, "uuid": uuid, "calibrated_uuids": sorted(by_uuid)},
+        )
+    if offsets is not None and offsets != card["offsets_ticks"]:
+        raise decode.Uncalibrated(
+            f"{SUMMARY}'s env.timer_domain_offsets_ticks {offsets} is not GPU {gpu}'s own "
+            f"calibration {card['offsets_ticks']}: the artifact's timer metadata disagrees "
+            "with itself",
+            {"gpu": gpu, "env": offsets, "by_uuid": card["offsets_ticks"]},
+        )
+    return dict(card["offsets_ticks"]), card["uncertainty_ns"]
 
 
 class _Call:
@@ -1622,32 +1794,32 @@ class _Call:
         }
         return processes, data
 
-    def _timer_offsets(self, platform: Platform | None) -> tuple[dict[int, int] | None, int | None]:
-        """Calibrated cross-domain wall-timer offsets for this call, measured once.
+    def _measure_timer_calibration(self, platform: Platform | None) -> Any:
+        """This machine's cross-domain calibration, measured once per call.
 
-        Only a platform declaring more than one timer domain needs them. The vendor's
-        calibration probe runs on this machine; when it cannot complete, the answer is
-        None (uncalibrated) and the decoder refuses a unified cross-domain timeline --
-        the offsets are never guessed from the records.
+        Only a platform declaring more than one timer domain needs it. The vendor's probe
+        runs on this machine once per target card, inside this call's isolated working
+        directory, and answers per GPU UUID; when it cannot complete, the answer is None
+        (uncalibrated) and the decoder refuses a unified cross-domain timeline -- the
+        offsets are never guessed from the records, nor taken from another card.
         """
         if platform is None or len(platform.timer_domains) < 2:
-            return None, None
+            return None
         if not self._timer_calibration_looked:
             self._timer_calibration_looked = True
             calibrate = getattr(vendor_of(platform), "calibrate_timer_domains", None)
             if callable(calibrate):
                 try:
-                    self._timer_calibration = calibrate(platform, self.run_env)
+                    self._timer_calibration = calibrate(
+                        platform, self.run_env, work_dir=self.work
+                    )
                 except Exception as error:  # noqa: BLE001 - uncalibrated, never guessed
                     self.notices.append(
                         f"cross-domain timer calibration did not complete "
                         f"({type(error).__name__}): a unified cross-domain timeline "
                         "will be refused if the records span domains"
                     )
-        calibration = self._timer_calibration
-        if calibration is None:
-            return None, None
-        return dict(calibration.offsets_ticks), calibration.uncertainty_ns
+        return self._timer_calibration
 
     def _decode_recording_run(
         self,
@@ -1670,14 +1842,24 @@ class _Call:
         """
         timer_hz = platform.timer_hz if platform is not None else 1_000_000_000
         domains = tuple(d.units for d in platform.timer_domains) if platform is not None else ()
-        offsets, uncertainty = self._timer_offsets(platform)
-        timelines = {
-            gpu: decode.read_timeline(
-                p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains,
-                timer_domain_offsets_ticks=offsets, timer_domain_uncertainty_ns=uncertainty,
-            )
-            for gpu, p in run6[0].items()
+        calibration = self._measure_timer_calibration(platform)
+        uuids = {
+            _norm_uuid((p.result.get("device") or {}).get("uuid")) for p in run6[0].values()
         }
+        cards = len(uuids - {""}) or len(run6[0])
+        timelines = {}
+        for gpu, p in run6[0].items():
+            # Each GPU is decoded with the offsets measured on ITS OWN card: a card the
+            # measurement does not cover gets None, and the decoder refuses its
+            # cross-domain timeline rather than borrowing another card's zeros.
+            card = _bound_calibration(
+                calibration, (p.result.get("device") or {}).get("uuid"), cards=cards
+            )
+            timelines[gpu] = decode.read_timeline(
+                p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains,
+                timer_domain_offsets_ticks=dict(card.offsets_ticks) if card is not None else None,
+                timer_domain_uncertainty_ns=card.uncertainty_ns if card is not None else None,
+            )
         windows = _resolve_recorded_windows(
             run6,
             mangled,
@@ -2036,6 +2218,9 @@ class _Call:
             row["hardware"] = {
                 k: v for k, v in block.items() if k != "not_collected" and not k.startswith("_")
             }
+            ordering = timelines[gpu].cross_domain_ordering
+            if ordering is not None:
+                row["cross_domain_ordering"] = ordering
             per_gpu.append(row)
         check_part = {r.check.value: r.summary for r in results}
         for p in (p for p in extra if p.check != Check.ENVIRONMENT):
@@ -2098,6 +2283,29 @@ class _Call:
                             shown_in_figure["zoom_reason"] = str(pd_reason)
                 elif panel_d is None:
                     shown_in_figure["panel_d"] = None
+        calibration = self._measure_timer_calibration(platform)
+        offsets_view, uncertainty_view, source_view = _calibration_single_view(calibration)
+        by_uuid = dict(getattr(calibration, "by_uuid", None) or {})
+        if not by_uuid and calibration is not None and len(cards) == 1 and cards[0].get("uuid"):
+            # A backend that measured one card without naming it: the call's own GPU is
+            # the card it was measured on, so the artifact still records it per UUID.
+            by_uuid = {str(cards[0]["uuid"]): calibration}
+        calibration_payload = {
+            str(uuid): {
+                "offsets_ticks": {str(d): int(o) for d, o in card.offsets_ticks.items()},
+                "uncertainty_ns": int(card.uncertainty_ns),
+                "source": card.source,
+                "representative_units": [int(u) for u in card.representative_units],
+            }
+            for uuid, card in by_uuid.items()
+        }
+        ordering_bound = max(
+            (
+                r["cross_domain_ordering"]["cross_domain_ordering_uncertainty_ns"]
+                for r in per_gpu if "cross_domain_ordering" in r
+            ),
+            default=None,
+        )
         primary_row = next(
             (r for r in per_gpu if r["gpu"] == shown_gpu), per_gpu[0] if per_gpu else None
         )
@@ -2137,10 +2345,12 @@ class _Call:
                 "timer_hz": platform.timer_hz,
                 "timer_domains": [list(d.units) for d in platform.timer_domains],
                 "timer_domain_offsets_ticks": (
-                    {str(d): int(o) for d, o in self._timer_offsets(platform)[0].items()}
-                    if self._timer_offsets(platform)[0] is not None else None
+                    {str(d): int(o) for d, o in offsets_view.items()}
+                    if offsets_view is not None else None
                 ),
-                "timer_domain_uncertainty_ns": self._timer_offsets(platform)[1],
+                "timer_domain_uncertainty_ns": uncertainty_view,
+                "timer_domain_calibration_source": source_view,
+                "cross_domain_ordering_uncertainty_ns": ordering_bound,
                 "gpus_used": cards,
                 "gpus_by_run": by_run,
                 "weaveprof": _engine_version(),
@@ -2151,6 +2361,7 @@ class _Call:
             },
             "time": time_part,
             "per_gpu": per_gpu,
+            **({"calibration_by_uuid": calibration_payload} if calibration_payload else {}),
             "checks": check_part,
             "flags": list(flags),
             **({"spill": dict(spill)} if spill is not None else {}),

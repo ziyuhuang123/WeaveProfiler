@@ -238,7 +238,9 @@ def test_marker_runtime_reuses_loaded_library_before_the_original_fallback(tmp_p
     harness = tmp_path / "marker.c"
     harness.write_text(
         r'''
+#define _GNU_SOURCE /* before any include: wp_runonce.c asks the linker for loaded objects */
 #include <dlfcn.h>
+#include <link.h>
 
 #define MAX_CALLS 16
 static const char* already_loaded;

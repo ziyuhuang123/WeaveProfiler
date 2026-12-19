@@ -536,7 +536,7 @@ def test_a_calibration_that_raises_is_uncalibrated_and_says_so(call, monkeypatch
 
     source, inputs, out = _multi_domain_call(call, monkeypatch)
 
-    def broken(self, platform, env=None):
+    def broken(self, platform, env=None, *, work_dir=None):
         raise RuntimeError("the handshake probe could not run")
 
     monkeypatch.setattr(nvidia.Nvidia, "calibrate_timer_domains", broken, raising=False)
@@ -554,18 +554,26 @@ def test_calibrated_offsets_are_measured_once_recorded_and_reused_by_export(call
     source, inputs, out = _multi_domain_call(call, monkeypatch)
     asked = []
 
-    def calibrate(self, platform, env=None):
-        asked.append(dict(env or {}))
+    def calibrate(self, platform, env=None, *, work_dir=None):
+        asked.append((dict(env or {}), work_dir))
         return TimerCalibration({0: 0, 1: 10}, 5, "test handshake probe")
 
     monkeypatch.setattr(nvidia.Nvidia, "calibrate_timer_domains", calibrate, raising=False)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
     assert result.code == ExitCode.PASS, result.error
     assert len(asked) == 1  # one measurement per call, reused by decode and summary
+    # P2-4: the probe is built and run in the call's own isolated working directory.
+    assert asked[0][1] is not None and Path(asked[0][1]).name.startswith("weaveprof-")
     summary = json.loads((out / "summary.json").read_text())
     assert summary["env"]["timer_domain_offsets_ticks"] == {"0": 0, "1": 10}
     assert summary["env"]["timer_domain_uncertainty_ns"] == 5
+    assert summary["env"]["timer_domain_calibration_source"] == "test handshake probe"
     assert summary["env"]["timer_domains"] == [list(range(20)), list(range(20, 40))]
+    # The measurement is persisted per GPU UUID, with its source, for the post-hoc export.
+    (card,) = summary["calibration_by_uuid"].values()
+    assert list(summary["calibration_by_uuid"]) == ["u0"]
+    assert card["offsets_ticks"] == {"0": 0, "1": 10}
+    assert card["uncertainty_ns"] == 5 and card["source"] == "test handshake probe"
     # Both warps start together after the calibrated subtraction: the +10-tick constant
     # is removed, and the timeline is the fixture's ordinary one.
     assert summary["per_gpu"][0]["kernel_window_us"] == [0.0, 2.0]
@@ -602,13 +610,20 @@ def test_export_refuses_invalid_or_uncalibrated_timer_metadata(call, monkeypatch
 
     monkeypatch.setattr(
         nvidia.Nvidia, "calibrate_timer_domains",
-        lambda self, platform, env=None: TimerCalibration({0: 0, 1: 10}, 5, "test"),
+        lambda self, platform, env=None, *, work_dir=None: TimerCalibration(
+            {0: 0, 1: 10}, 5, "test"
+        ),
         raising=False,
     )
     assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
     summary_path = out / "summary.json"
     summary = json.loads(summary_path.read_text())
     summary["env"].update(change)
+    if "timer_domain_offsets_ticks" in change:
+        # The legacy env view is the only calibration a pre-per-UUID artifact holds:
+        # drop the per-card record so this reads as that artifact, not as a newer one
+        # whose card entry would still answer for this GPU.
+        del summary["calibration_by_uuid"]
     summary_path.write_text(json.dumps(summary))
     with pytest.raises(Rejected) as refused:
         pipeline.export_trace(out, 0, Selection((3,), None), None)
@@ -624,7 +639,9 @@ def test_export_defaults_the_rate_only_when_the_legacy_key_is_absent(call, monke
 
     monkeypatch.setattr(
         nvidia.Nvidia, "calibrate_timer_domains",
-        lambda self, platform, env=None: TimerCalibration({0: 0, 1: 10}, 5, "test"),
+        lambda self, platform, env=None, *, work_dir=None: TimerCalibration(
+            {0: 0, 1: 10}, 5, "test"
+        ),
         raising=False,
     )
     assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS

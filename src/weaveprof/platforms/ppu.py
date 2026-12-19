@@ -270,17 +270,30 @@ class Ppu(Nvidia):
         return tuple(found)
 
     def calibrate_timer_domains(
-        self, platform: Platform, env: Mapping[str, str] | None = None
+        self,
+        platform: Platform,
+        env: Mapping[str, str] | None = None,
+        *,
+        work_dir: Path | None = None,
     ) -> TimerCalibration | None:
-        """Measure the constant offset between this device's two wall-timer domains.
+        """Measure the constant offset between the two wall-timer domains of EACH card.
 
-        A small probe kernel elects one representative CTA per domain (by SM id); the
-        two exchange `_CALIBRATION_ROUNDS` atomic ping-pong handshakes, each giving the
-        pair's wall-timer readings `(t0_a, t1, t0_b)`. The minimum-RTT round yields
-        `offset[1] = t1 - (t0_a + t0_b)//2` with error at most half the round trip.
+        The zeros of a device's dies belong to that device: two cards of the same model
+        need not share them, so the probe is run once per target device, restricted to
+        that physical device, and every answer is kept under its GPU UUID. A small probe
+        kernel elects one representative CTA per domain (by SM id); the two exchange
+        `_CALIBRATION_ROUNDS` atomic ping-pong handshakes, each giving the pair's
+        wall-timer readings `(t0_a, t1, t0_b)`. The intersection of the rounds' feasible
+        offset intervals gives `offset[1]`, with error at most half its width.
+
         Returns None -- honestly uncalibrated, for the gate to refuse -- when this
-        machine has no such device, the probe cannot be built or run, or its readings
-        are not causal. Never a guess from the records.
+        machine has no such device or the probe cannot be built. A card whose own run
+        fails or whose readings are not causal is left OUT of `by_uuid`: the gate then
+        refuses that card's cross-domain timeline, and no other card's offsets are
+        borrowed for it. Never a guess from the records.
+
+        The probe is built and run inside `work_dir` (the caller's isolated working
+        directory) when given, never in a shared system temporary directory.
         """
         if len(platform.timer_domains) != 2 or not self.gpus():
             return None
@@ -294,7 +307,8 @@ class Ppu(Nvidia):
             return None
         units0 = platform.timer_domains[0].units
         units1 = platform.timer_domains[1].units
-        with tempfile.TemporaryDirectory(prefix="weaveprof-calibrate-") as temp:
+        parent = Path(work_dir) if work_dir is not None else None
+        with tempfile.TemporaryDirectory(prefix="weaveprof-calibrate-", dir=parent) as temp:
             source, binary = Path(temp) / "probe.cu", Path(temp) / "probe"
             source.write_text(_CALIBRATION_PROBE, encoding="utf-8")
             built = _ask(
@@ -302,35 +316,33 @@ class Ppu(Nvidia):
             )
             if built is None or built.returncode != 0:
                 return None
-            run_env = {
-                **os.environ, **(env or {}), self.devices_variable: str(devices[0][0]),
-            }
-            done = _ask(
-                [str(binary), ",".join(map(str, units0)), ",".join(map(str, units1))],
-                timeout=120, env=run_env,
+            by_uuid: dict[str, TimerCalibration] = {}
+            for index, uuid in devices:
+                run_env = {**os.environ, **(env or {}), self.devices_variable: str(index)}
+                done = _ask(
+                    [str(binary), ",".join(map(str, units0)), ",".join(map(str, units1))],
+                    timeout=120, env=run_env,
+                )
+                if done is None or done.returncode != 0:
+                    continue
+                card = _card_calibration(done.stdout, platform, units0, units1, uuid)
+                if card is not None:
+                    by_uuid[uuid] = card
+        if not by_uuid:
+            return None
+        if len(by_uuid) == 1:
+            only = next(iter(by_uuid.values()))
+            return TimerCalibration(
+                dict(only.offsets_ticks), only.uncertainty_ns, only.source,
+                representative_units=only.representative_units, by_uuid=by_uuid,
             )
-            if done is None or done.returncode != 0:
-                return None
-        try:
-            parsed = _parse_probe(done.stdout)
-        except ValueError:
-            return None
-        if parsed is None:
-            return None
-        rounds, smids = parsed
-        if (
-            len(rounds) != _CALIBRATION_ROUNDS
-            or smids[0] not in units0 or smids[1] not in units1
-        ):
-            return None
-        measured = _pingpong_offset(rounds, platform.timer_hz)
-        if measured is None:
-            return None
-        offset, uncertainty_ns = measured
+        # Several cards: no single offset is true of all of them, so the single-card view
+        # stays empty and every reader must go through `by_uuid`.
         return TimerCalibration(
-            {0: 0, 1: offset}, uncertainty_ns,
-            f"atomic ping-pong handshake, {_CALIBRATION_ROUNDS} rounds, minimum RTT "
-            f"(SM {smids[0]} <-> SM {smids[1]})",
+            {}, 0,
+            f"atomic ping-pong handshake on {len(by_uuid)} devices, one measurement per GPU "
+            "UUID: see by_uuid (the cards' offsets are their own, never shared)",
+            by_uuid=by_uuid,
         )
 
 
@@ -421,12 +433,13 @@ def _branch_target(operand: str, label: str, here: int, labels: Mapping[str, int
         return int(label, 16)
     if label in labels:
         return labels[label]
-    negative = operand.startswith("-")
-    value = int(operand.lstrip("-"), 16) & ((1 << _BRANCH_IMM_BITS) - 1)
-    if value >= 1 << (_BRANCH_IMM_BITS - 1):
-        value -= 1 << _BRANCH_IMM_BITS
-    if negative:
-        value = -value
+    # The signed literal first (an explicit `-` is part of the number), then wrapped into
+    # the ISA's signed 32-bit field. Sign-extending the magnitude and negating afterwards
+    # overflowed at the field's minimum: `-0x80000000` became +0x80000000, turning the
+    # longest back-edge into a forward branch.
+    value = int(operand, 16)
+    field = 1 << _BRANCH_IMM_BITS
+    value = (value + (field >> 1)) % field - (field >> 1)
     return here + 8 + value * 8
 
 
@@ -550,7 +563,10 @@ def _frequency_scale_to_mhz(
     return scales.pop()
 
 
-def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
+def _dispatch_offset(
+    database: Path, kern: Sequence[Mapping[str, str]],
+    devices: Sequence[tuple[int, str]] = (),
+) -> int:
     """The export-to-report time offset, matched dispatch by dispatch.
 
     Events are paired by `(device, pid, kernel name)` in start order within each group,
@@ -558,6 +574,13 @@ def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
     group whose counts or names differ, or disagreeing offsets raise `ValueError`:
     the offset is never 'the DB's earliest start minus the report's first row', which
     pairs unrelated events whenever the two lists do not begin with the same launch.
+
+    Same-source verification: the two views must describe the SAME capture, so every
+    `(device, pid)` group of either side must be present and matched on the other, and
+    at least one of the run's own devices must be verified in both. A report of another
+    capture that happens to share a kernel name and one coincident dispatch is refused,
+    not aligned through that one event: skipping a group the export does not know would
+    let a same-named foreign report pass on a single coincidence.
     """
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -586,6 +609,7 @@ def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
         csv_groups.setdefault(key, []).append((at, name))
     offsets: set[int] = set()
     matched = 0
+    report_only = sorted(set(csv_groups) - set(db_groups))
     for key, events in csv_groups.items():
         mine = db_groups.get(key)
         if mine is None:
@@ -635,6 +659,22 @@ def _dispatch_offset(database: Path, kern: Sequence[Mapping[str, str]]) -> int:
         raise ValueError(
             "no common (device, pid, kernel) dispatch between the export and the report"
         )
+    export_only = sorted(set(db_groups) - set(csv_groups))
+    if report_only or export_only:
+        raise ValueError(
+            "the export and the report do not hold the same device/process groups: "
+            f"report-only {report_only}, export-only {export_only}: a same-named report "
+            f"of another capture is not aligned through its {matched} coincident dispatch(es)"
+        )
+    if devices:
+        target = {int(index) for index, _ in devices}
+        verified = {d for d, _ in db_groups} & {d for d, _ in csv_groups}
+        if not target & verified:
+            raise ValueError(
+                f"none of the run's devices {sorted(target)} is verified in both the export "
+                f"and the report (matched devices: {sorted(verified)}): the target process's "
+                "device identity is missing, so the two views are not the same capture"
+            )
     if len(offsets) != 1:
         raise ValueError(f"dispatch time offsets disagree: {sorted(offsets)}")
     return offsets.pop()
@@ -650,7 +690,7 @@ def _hardware(
     kern = _stats_csv(report, "kernels", KERNEL_REPORT)
     if not kern:
         return None
-    offset = _dispatch_offset(database, kern)
+    offset = _dispatch_offset(database, kern, devices)
     frequency_metrics = {
         metric for curve in platform.curves if curve.unit == "mhz" for metric in curve.metrics
     }
@@ -701,28 +741,72 @@ def _pingpong_offset(
     """`(offset[1], uncertainty_ns)` from the handshake's raw wall-timer tick triples.
 
     Each round is `(t0_a, t1, t0_b)`: domain 0 reads before sending and after receiving,
-    domain 1 reads in between. Every round must be causal (`t0_a <= t1 <= t0_b`); the
-    minimum-RTT round gives `offset = t1 - (t0_a + t0_b)//2` (integer arithmetic) with
-    error at most half its round trip, converted to ns at the wall timer's tick rate.
-    None when any round is non-causal or none were given -- never a guess.
+    domain 1 reads in between. The two clocks are NOT comparable as they stand -- domain
+    1's timer reads `d` ticks off domain 0's -- so causality constrains the offset, not
+    the raw readings: `a_i <= t_i - d <= b_i`, i.e. `t_i - b_i <= d <= t_i - a_i`. A round
+    is usable when its own readings are ordered (`b_i >= a_i`); a legal offset may sit
+    far outside `[a_i, b_i]` (a one-way handshake delay smaller than the offset).
+
+    The offset must satisfy EVERY round at once, so the feasible intervals are
+    intersected: `lower = max(t_i - b_i)`, `upper = min(t_i - a_i)`. An empty intersection
+    (`lower > upper`) means the rounds contradict each other -- drift, or an offset that
+    is not constant -- and the calibration is refused. Otherwise the midpoint
+    `(lower + upper) // 2` is the offset and `max(offset - lower, upper - offset)` its
+    error in ticks, converted to ns at the wall timer's tick rate and rounded UP.
+    None when no rounds were given, a reading is not an integer tick count, a round's own
+    readings are unordered, or the intersection is empty -- never a guess.
     """
     if not len(rounds):
         return None
-    best: tuple[int, int, int, int] | None = None
+    lower: int | None = None
+    upper: int | None = None
     for triple in rounds:
-        if len(triple) != 3 or not all(isinstance(v, int) for v in triple):
+        if len(triple) != 3 or not all(
+            isinstance(v, int) and not isinstance(v, bool) for v in triple
+        ):
             return None
         a, t, b = triple
-        if not a <= t <= b:
+        if b < a:
             return None
-        rtt = b - a
-        if best is None or rtt < best[0]:
-            best = (rtt, a, t, b)
-    rtt, a, t, b = best
-    offset = t - (a + b) // 2
-    half_rtt_ticks = (rtt + 1) // 2
-    uncertainty_ns = (half_rtt_ticks * 1_000_000_000 + timer_hz - 1) // timer_hz
+        lo, hi = t - b, t - a
+        lower = lo if lower is None else max(lower, lo)
+        upper = hi if upper is None else min(upper, hi)
+    if lower is None or upper is None or lower > upper:
+        return None
+    offset = (lower + upper) // 2
+    uncertainty_ticks = max(offset - lower, upper - offset)
+    uncertainty_ns = (uncertainty_ticks * 1_000_000_000 + timer_hz - 1) // timer_hz
     return offset, uncertainty_ns
+
+
+def _card_calibration(
+    stdout: str, platform: Platform, units0: Sequence[int], units1: Sequence[int], uuid: str
+) -> TimerCalibration | None:
+    """One card's measurement from its own probe run, or None when that run says nothing
+    usable: a FAULT, a missing representative, the wrong number of rounds, a representative
+    outside its domain, or rounds whose feasible intervals do not intersect."""
+    try:
+        parsed = _parse_probe(stdout)
+    except ValueError:
+        return None
+    if parsed is None:
+        return None
+    rounds, smids = parsed
+    if (
+        len(rounds) != _CALIBRATION_ROUNDS
+        or smids[0] not in units0 or smids[1] not in units1
+    ):
+        return None
+    measured = _pingpong_offset(rounds, platform.timer_hz)
+    if measured is None:
+        return None
+    offset, uncertainty_ns = measured
+    return TimerCalibration(
+        {0: 0, 1: offset}, uncertainty_ns,
+        f"atomic ping-pong handshake, {_CALIBRATION_ROUNDS} rounds, feasible-interval "
+        f"midpoint (SM {smids[0]} <-> SM {smids[1]}) on GPU {uuid}",
+        representative_units=(smids[0], smids[1]),
+    )
 
 
 def _parse_probe(text: str) -> tuple[list[tuple[int, int, int]], tuple[int, int]] | None:
@@ -751,6 +835,15 @@ def _parse_probe(text: str) -> tuple[list[tuple[int, int, int]], tuple[int, int]
 # between. Every spin is bounded so a missing representative faults instead of hanging.
 # The wall timer read is the same one the recorder's anchors use (%globaltimer), so the
 # measured offset is in the anchors' own ticks.
+#
+# The flag carries a MONOTONIC round tag, never a recycled state: round r is announced
+# with `2*r+1` and answered with `2*r+2`, so the sequence is 1,2,3,4,... and the value 0
+# exists only before the first request. A three-state handshake that returns to 0 between
+# rounds loses a round deterministically: domain 0 can write 0 and then the next round's
+# 1 before domain 1 ever observed the 0, and domain 1 then waits for a state that already
+# came and went until it faults. Every read and write of the flag is atomic, and each
+# side fences system-wide before publishing (release) and after observing (acquire), so
+# the wall-timer readings written to `out` are visible to the other domain and the host.
 _CALIBRATION_PROBE = r"""
 #include <cstdint>
 #include <cstdio>
@@ -776,12 +869,21 @@ __device__ __forceinline__ int in_units(uint32_t sm, const uint32_t* units, int 
     return 0;
 }
 
-__device__ __forceinline__ int wait_flag(volatile int* flag, int want, int* fault) {
+/* Acquire: spin on an atomic read until the wanted round tag is published, then fence
+ * so everything the other domain wrote before its release is visible here. */
+__device__ __forceinline__ int wait_flag(int* flag, int want, int* fault) {
     uint64_t start = cycles();
-    while (*flag != want) {
+    while (atomicAdd(flag, 0) != want) {
         if (cycles() - start > (1ULL << 31)) { *fault = 1; return 0; }
     }
+    __threadfence_system();
     return 1;
+}
+
+/* Release: publish this round's tag only after the readings it stands for are visible. */
+__device__ __forceinline__ void post_flag(int* flag, int tag) {
+    __threadfence_system();
+    atomicExch(flag, tag);
 }
 
 __global__ void pingpong(const uint32_t* u0, int n0, const uint32_t* u1, int n1,
@@ -792,29 +894,24 @@ __global__ void pingpong(const uint32_t* u0, int n0, const uint32_t* u1, int n1,
     if (side < 0) return;
     if (atomicCAS(&elect[side], 0, 1) != 0) return;
     out[3 * ROUNDS + side] = sm;
-    volatile int* flag = (volatile int*)&elect[2];
+    int* flag = &elect[2];
     if (side == 0) {
         for (int r = 0; r < ROUNDS; ++r) {
-            if (!wait_flag(flag, 0, fault)) return;
             uint64_t a = wall_ticks();
-            __threadfence();
-            atomicExch(&elect[2], 1);
-            if (!wait_flag(flag, 2, fault)) return;
-            uint64_t b = wall_ticks();
             out[3 * r] = a;
+            post_flag(flag, 2 * r + 1);          /* request of round r */
+            if (!wait_flag(flag, 2 * r + 2, fault)) return;   /* reply of round r */
+            uint64_t b = wall_ticks();
             out[3 * r + 2] = b;
-            __threadfence();
-            atomicExch(&elect[2], 0);
         }
     } else {
         for (int r = 0; r < ROUNDS; ++r) {
-            if (!wait_flag(flag, 1, fault)) return;
+            if (!wait_flag(flag, 2 * r + 1, fault)) return;
             out[3 * r + 1] = wall_ticks();
-            __threadfence();
-            atomicExch(&elect[2], 2);
-            if (r + 1 < ROUNDS && !wait_flag(flag, 0, fault)) return;
+            post_flag(flag, 2 * r + 2);
         }
     }
+    __threadfence_system();
 }
 
 static int fault(const char* what) { printf("FAULT %s\n", what); return 1; }

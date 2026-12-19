@@ -450,6 +450,13 @@ def timeline_of(
         loc_ctas = local_async_ctas(waits, issue, warps_per_cta)
         waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta, loc_ctas).sum())
         back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
+    ordering = (
+        _cross_domain_ordering(
+            warps, spans, issues, _domain_map(timer_domains), timer_domain_uncertainty_ns
+        )
+        if timer_domain_uncertainty_ns and len(timer_domains) > 1
+        else None
+    )
     return Timeline(
         warps_per_cta,
         warps,
@@ -467,7 +474,41 @@ def timeline_of(
         buffer.block,
         len(buffer.state),
         buffer.dynamic_shared if any(buffer.grid) else None,
+        cross_domain_ordering=ordering,
     )
+
+
+def _domain_map(timer_domains: Sequence[Sequence[int]]) -> dict[int, int]:
+    """Unit -> domain index, from declarations that must be non-empty, pairwise disjoint,
+    and made of plain integers.
+
+    A unit is a compute-unit number, so a `bool` or a fractional value is not one: `0.9`
+    truncated to 0 would silently place a warp in the reference domain, and `True` would
+    claim unit 1. Both are refused instead of coerced.
+    """
+    domain_of: dict[int, int] = {}
+    for index, units in enumerate(timer_domains):
+        if not len(units):
+            raise Uncalibrated(
+                f"timer domain {index} declares no units", {"domain": index}
+            )
+        for unit in units:
+            if not isinstance(unit, int) or isinstance(unit, bool):
+                raise Uncalibrated(
+                    f"unit {unit!r} of timer domain {index} is not an integer compute-unit "
+                    "number",
+                    {"domain": index, "unit": str(unit)},
+                )
+            if unit in domain_of:
+                raise Uncalibrated(
+                    f"unit {unit} belongs to timer domains {domain_of[unit]} and {index}",
+                    {"unit": unit, "domains": [domain_of[unit], index]},
+                )
+            domain_of[unit] = index
+    return domain_of
+
+
+_INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 
 
 def _domain_shifts(
@@ -487,20 +528,7 @@ def _domain_shifts(
     shift = np.zeros(len(sm), dtype=np.int64)
     if not len(timer_domains):
         return shift
-    domain_of: dict[int, int] = {}
-    for index, units in enumerate(timer_domains):
-        if not len(units):
-            raise Uncalibrated(
-                f"timer domain {index} declares no units", {"domain": index}
-            )
-        for unit in units:
-            if int(unit) in domain_of:
-                raise Uncalibrated(
-                    f"unit {int(unit)} belongs to timer domains "
-                    f"{domain_of[int(unit)]} and {index}",
-                    {"unit": int(unit), "domains": [domain_of[int(unit)], index]},
-                )
-            domain_of[int(unit)] = index
+    domain_of = _domain_map(timer_domains)
     if not len(sm):
         return shift
     unassigned = sorted({int(s) for s in sm} - set(domain_of))
@@ -531,6 +559,12 @@ def _domain_shifts(
                 f"offset of timer domain {d} is not an integer: {value!r}",
                 {"domain": d, "offset": str(value)},
             )
+        if not _INT64_MIN <= value <= _INT64_MAX:
+            raise Uncalibrated(
+                f"offset of timer domain {d} does not fit the int64 tick arithmetic: "
+                f"{value!r}",
+                {"domain": d, "offset": str(value), "int64_max": _INT64_MAX},
+            )
     if 0 in active and offsets[0] != 0:
         raise Uncalibrated(
             f"domain 0 is the calibration reference: its offset must be 0, got {offsets[0]}",
@@ -539,6 +573,118 @@ def _domain_shifts(
     for i, s in enumerate(sm):
         shift[i] = offsets[domain_of[int(s)]]
     return shift
+
+
+_ORDERING_EXAMPLES = 8  # named ambiguous pairs kept for the reader; the counts are complete
+
+
+def _ordering_window(a: int, b: int, uncertainty_ns: int) -> int:
+    """The error bound on a time DIFFERENCE between two domains: each non-reference
+    domain's offset is known only to +/- `uncertainty_ns`, and the reference (domain 0)
+    contributes nothing, so the two bounds add."""
+    return uncertainty_ns * ((a != 0) + (b != 0))
+
+
+def _cross_domain_ordering(
+    warps: np.ndarray,
+    spans: dict[str, np.ndarray],
+    issues: dict[str, np.ndarray],
+    domain_of: Mapping[int, int],
+    uncertainty_ns: int,
+) -> dict[str, Any] | None:
+    """Which cross-domain orderings the calibration's error window cannot decide.
+
+    A calibrated offset is not exact: it is the midpoint of the handshake's feasible
+    interval, with `uncertainty_ns` on either side. Two events on different domains whose
+    gap falls inside that window are therefore NOT provably ordered -- the measurement
+    cannot say which came first -- and a reader who takes their printed order as causality
+    claims more than was measured. This counts those pairs (warp entries, and the issue
+    and wait events of each async operation) and names a few of them.
+
+    None when there is nothing cross-domain to be unsure about: one active domain, no
+    warps, or an exact calibration (`uncertainty_ns == 0`).
+    """
+    if uncertainty_ns <= 0 or not len(warps):
+        return None
+    dom = np.array([domain_of[int(s)] for s in warps["sm"]], dtype=np.int64)
+    active = sorted(set(dom.tolist()))
+    if len(active) < 2:
+        return None
+    by_domain = {d: np.nonzero(dom == d)[0] for d in active}
+    examples: list[dict[str, Any]] = []
+    starts, segments = warps["start"], warps["segment"]
+    warp_pairs = warp_ambiguous = 0
+    for i, a in enumerate(active):
+        for b in active[i + 1:]:
+            window = _ordering_window(a, b, uncertainty_ns)
+            ia, ib = by_domain[a], by_domain[b]
+            warp_pairs += len(ia) * len(ib)
+            order = np.argsort(starts[ib], kind="stable")
+            other = starts[ib][order]
+            lo = np.searchsorted(other, starts[ia] - window, side="left")
+            hi = np.searchsorted(other, starts[ia] + window, side="right")
+            warp_ambiguous += int((hi - lo).sum())
+            for k in np.nonzero(hi > lo)[0][: _ORDERING_EXAMPLES - len(examples)]:
+                j = order[lo[k]]
+                examples.append({
+                    "kind": "warp_start",
+                    "segments": [int(segments[ia[k]]), int(segments[ib[j]])],
+                    "domains": [a, b],
+                    "times_ns": [round(float(starts[ia[k]]), 3), round(float(starts[ib[j]]), 3)],
+                    "gap_ns": round(float(starts[ib[j]] - starts[ia[k]]), 3),
+                    "window_ns": window,
+                })
+    async_pairs = async_ambiguous = 0
+    for op, issue in sorted(issues.items()):
+        waits = _waits_of(spans, op)
+        if not len(issue) or not len(waits):
+            continue
+        i_dom = np.array([domain_of[int(warps["sm"][np.searchsorted(segments, s)])]
+                          for s in issue["segment"]], dtype=np.int64)
+        w_dom = np.array([domain_of[int(warps["sm"][np.searchsorted(segments, s)])]
+                          for s in waits["segment"]], dtype=np.int64)
+        for a in active:
+            times_a = np.sort(issue["time"][i_dom == a])
+            if not len(times_a):
+                continue
+            for b in active:
+                if a == b:
+                    continue
+                window = _ordering_window(a, b, uncertainty_ns)
+                mine = waits["start"][w_dom == b]
+                async_pairs += len(times_a) * len(mine)
+                lo = np.searchsorted(times_a, mine - window, side="left")
+                hi = np.searchsorted(times_a, mine + window, side="right")
+                async_ambiguous += int((hi - lo).sum())
+                for k in np.nonzero(hi > lo)[0][: _ORDERING_EXAMPLES - len(examples)]:
+                    examples.append({
+                        "kind": "async_issue_wait",
+                        "op": op,
+                        "domains": [a, b],
+                        "wait_start_ns": round(float(mine[k]), 3),
+                        "issue_time_ns": round(float(times_a[lo[k]]), 3),
+                        "gap_ns": round(float(mine[k] - times_a[lo[k]]), 3),
+                        "window_ns": window,
+                    })
+    return {
+        "cross_domain_ordering_uncertainty_ns": uncertainty_ns,
+        "domains_active": active,
+        "widest_ordering_window_ns": max(
+            _ordering_window(a, b, uncertainty_ns)
+            for i, a in enumerate(active) for b in active[i + 1:]
+        ),
+        "cross_domain_warp_pairs": warp_pairs,
+        "ordering_ambiguous_warp_pairs": warp_ambiguous,
+        "cross_domain_async_pairs": async_pairs,
+        "ordering_ambiguous_async_pairs": async_ambiguous,
+        "examples": examples,
+        "note": (
+            "the cross-domain offsets are calibrated to +/- "
+            f"{uncertainty_ns} ns each, so a gap between two domains smaller than the "
+            "sum of their bounds is not a proven ordering: the pairs counted here may "
+            "have happened in the other order, and are not evidence of causality"
+        ),
+    }
 
 
 def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:

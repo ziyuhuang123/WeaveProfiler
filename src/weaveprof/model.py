@@ -160,6 +160,12 @@ class Timeline:
     # Bytes of shared memory the recorded launch added per CTA (dynamic), as the recorder
     # read it on the device; None if no warp opened (the grid is zeros).
     dynamic_shared: int | None
+    # When the cross-domain offsets carry an error bound and activity spans domains:
+    # which cross-domain orderings that bound cannot decide (`cross_domain_ordering_
+    # uncertainty_ns`, the counts of ambiguous warp-entry and async pairs, and a few
+    # named examples). None when there is no cross-domain ordering to be unsure about.
+    # A gap inside the window is not a proven ordering, so it is not evidence of causality.
+    cross_domain_ordering: dict[str, Any] | None = None
 
 
 # Where a warp's rate (ns per cycle, `Timeline.warps["rate_from"]`) came from: its own

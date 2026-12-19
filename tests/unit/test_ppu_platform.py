@@ -557,15 +557,16 @@ def _handshake_rounds(offset: int = 5000, n: int = 16):
     return rounds
 
 
-def test_the_pingpong_estimator_takes_the_minimum_rtt_round_exactly():
+def test_the_pingpong_estimator_intersects_every_rounds_feasible_interval():
     from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS, _pingpong_offset
 
     assert _CALIBRATION_ROUNDS == 16
     offset, uncertainty = _pingpong_offset(_handshake_rounds(), 866_666_667)
     assert offset == 5000
-    # Half of the minimum RTT (10000 ticks), converted to ns and rounded up.
+    # The tightest round (round 0) bounds the intersection to [-5000, 15000]: its
+    # midpoint is 5000 and half its width (10000 ticks) is the error, in ns, rounded up.
     assert uncertainty == (10_000 * 1_000_000_000 + 866_666_666) // 866_666_667
-    # A later round with a smaller RTT wins, and its own midpoint asymmetry is used.
+    # A tighter round narrows the intersection, and its own asymmetry sets the midpoint.
     rounds = _handshake_rounds()
     rounds[7] = (500, 500 + 9500 + 5003, 500 + 19000)
     offset, uncertainty = _pingpong_offset(rounds, 1_000_000_000)
@@ -576,15 +577,42 @@ def test_the_pingpong_estimator_takes_the_minimum_rtt_round_exactly():
     "rounds",
     [
         [],
-        [(100, 50, 200)],  # t1 before t0_a: non-causal
-        [(100, 250, 200)],  # t1 after t0_b: non-causal
+        [(100, 150, 50)],  # b < a: the round's own readings are unordered
         [(100, 150.0, 200)],  # not integer ticks
+        [(100, True, 200)],  # a bool is not a tick count
+        [(0, 9, 10), (10, 30, 20)],  # feasible [-1,9] vs [10,20]: empty intersection
     ],
 )
-def test_non_causal_or_empty_handshakes_are_refused_not_averaged(rounds):
+def test_unordered_or_contradictory_handshakes_are_refused_not_averaged(rounds):
     from weaveprof.platforms.ppu import _pingpong_offset
 
     assert _pingpong_offset(rounds, 1_000_000_000) is None
+
+
+def test_a_legal_offset_outside_the_raw_readings_is_calibrated_not_refused():
+    """P1-1: `a=1000, t=1105, b=1010` is causal for d=100 (1000 <= 1105-100 <= 1010) even
+    though t lies outside [a, b]: comparing the two uncalibrated clocks directly would
+    demand a zero offset and refuse every real one."""
+    from weaveprof.platforms.ppu import _pingpong_offset
+
+    assert _pingpong_offset([(1000, 1105, 1010)], 1_000_000_000) == (100, 5)
+    # A negative offset is equally legal: domain 1's timer reads behind domain 0's.
+    assert _pingpong_offset([(100, 50, 200)], 1_000_000_000) == (-100, 50)
+
+
+def test_rounds_that_contradict_each_other_are_refused_not_min_rtt_picked():
+    """P1-1: round 1 allows d in [-1,9] and round 2 only [-11,1]. The minimum-RTT round
+    would pick 4, which round 2 forbids; the intersection [-1,1] is the honest answer."""
+    from weaveprof.platforms.ppu import _pingpong_offset
+
+    round1, round2 = (0, 9, 10), (0, 1, 12)
+    assert (round1[1] - round1[2], round1[1] - round1[0]) == (-1, 9)
+    assert (round2[1] - round2[2], round2[1] - round2[0]) == (-11, 1)
+    offset, uncertainty = _pingpong_offset([round1, round2], 1_000_000_000)
+    assert offset == 0 and uncertainty == 1
+    assert -1 <= offset <= 9 and -11 <= offset <= 1
+    # Reversing the rounds cannot change the answer: the intersection is order-free.
+    assert _pingpong_offset([round2, round1], 1_000_000_000) == (offset, uncertainty)
 
 
 def _calibration_mocks(monkeypatch, stdout: str, gpus=True, devices=True):
@@ -638,7 +666,8 @@ def test_calibration_measures_the_offset_on_the_device_and_pins_the_probe(monkey
 
 @pytest.mark.parametrize(
     "scenario",
-    ["no_device", "no_visible", "no_compiler", "compile_fails", "fault", "short", "noncausal"],
+    ["no_device", "no_visible", "no_compiler", "compile_fails", "fault", "short",
+     "contradictory", "unordered"],
 )
 def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scenario):
     """P0-1: no multi-domain device, no probe, or bad readings -> None, so the gate
@@ -653,8 +682,12 @@ def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scen
         stdout = "\n".join(
             ["SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds(n=8)]
         )
-    elif scenario == "noncausal":
-        stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 999999 1020000")
+    elif scenario == "contradictory":
+        # Round 0's feasible interval [20000, 40000] cannot meet the other rounds'
+        # [-5500, 15500]: a drifting, non-constant offset, not a measurement.
+        stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 1040000 1020000")
+    elif scenario == "unordered":
+        stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 1015000 999000")
     asked = _calibration_mocks(
         monkeypatch, stdout, gpus=scenario != "no_device", devices=scenario != "no_visible"
     )

@@ -8,7 +8,7 @@ Not responsible for: any particular device or vendor.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -69,13 +69,25 @@ class TimerCalibration:
 
     `offsets_ticks[d] = T_d(t_sync) - T_0(t_sync)` at a common synchronization instant:
     domain 0 is the reference, so its offset is 0. `uncertainty_ns` bounds each offset's
-    error (for a handshake probe, half its round-trip time). `source` says how the
-    measurement was made, for the artifact metadata.
+    error (for a handshake probe, half the width of the rounds' feasible interval).
+    `source` says how the measurement was made, for the artifact metadata.
+    `representative_units` names the compute unit that spoke for each domain, in domain
+    order.
+
+    One measurement belongs to ONE card: the zeros of a device's dies are a property of
+    that device, and the next card has its own. `by_uuid` holds the per-card measurements
+    of a multi-device call, keyed by the GPU UUID the vendor's listing reports. The fields
+    above are then the single-card view: they carry that card's measurement when exactly
+    one card was measured, and empty offsets when several were, so no reader can take one
+    card's offsets for another's. A backend that measures a single card leaves `by_uuid`
+    empty and fills the fields directly.
     """
 
     offsets_ticks: dict[int, int]
     uncertainty_ns: int
     source: str
+    representative_units: tuple[int, ...] = ()
+    by_uuid: dict[str, "TimerCalibration"] = field(default_factory=dict)
 
 
 class Platform(Strict):
@@ -247,12 +259,26 @@ class Vendor(Protocol):
         """Optional run-6 board-power sampler scoped to `env`, or None if unsupported."""
 
     def calibrate_timer_domains(
-        self, platform: Platform, env: Mapping[str, str] | None = None
+        self,
+        platform: Platform,
+        env: Mapping[str, str] | None = None,
+        *,
+        work_dir: Path | None = None,
     ) -> "TimerCalibration | None":
         """Measure the constant wall-timer offsets between the platform's timer domains
-        on this machine, domain 0 the reference. Returns None when the machine cannot
-        calibrate -- no multi-domain device, or the probe could not complete -- so the
-        decoder refuses a unified cross-domain timeline instead of guessing."""
+        on this machine, domain 0 the reference, once per target device and keyed by its
+        GPU UUID (`TimerCalibration.by_uuid`).
+
+        This default answers None and is not an abstract burden: a vendor whose devices
+        have one wall timer, or no probe for their domains, has nothing to calibrate and
+        inherits this answer. None means honestly uncalibrated -- the decoder refuses a
+        unified cross-domain timeline instead of guessing, and a card missing from
+        `by_uuid` is never answered with another card's offsets.
+
+        `work_dir` is the caller's isolated working directory: a probe that has to be
+        built and run does both there, never in a shared system temporary directory.
+        """
+        return None
 
 
 class PowerSampler(Protocol):
