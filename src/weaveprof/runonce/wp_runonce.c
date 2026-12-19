@@ -200,7 +200,9 @@ int wp_copy(void* host, unsigned long long device, unsigned long long bytes) {
  * capture range records. Without a collector these do nothing.
  *
  * The runtime's markers are preferred when its library can be opened: some
- * collectors intercept only those, and the driver pair then records nothing. */
+ * collectors intercept only those, and the driver pair then records nothing.
+ * Reuse the runtime the target already loaded before trying to load another one;
+ * the fallback pass retains the original NVIDIA library order and behavior. */
 static int (*p_rt_start)(void);
 static int (*p_rt_stop)(void);
 static int g_rt_looked;
@@ -209,14 +211,17 @@ static void wp_runtime_marks(void) {
     if (g_rt_looked) return;
     g_rt_looked = 1;
     static const char* names[] = {"libcudart.so.13", "libcudart.so.12", "libcudart.so"};
-    for (unsigned i = 0; i < sizeof names / sizeof names[0] && !p_rt_start; ++i) {
-        void* rt = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
-        if (!rt) continue;
-        void* a = dlsym(rt, "cudaProfilerStart");
-        void* b = dlsym(rt, "cudaProfilerStop");
-        if (a && b) {
-            p_rt_start = (int (*)(void))a;
-            p_rt_stop = (int (*)(void))b;
+    for (unsigned pass = 0; pass < 2 && !p_rt_start; ++pass) {
+        int flags = RTLD_NOW | RTLD_GLOBAL | (pass == 0 ? RTLD_NOLOAD : 0);
+        for (unsigned i = 0; i < sizeof names / sizeof names[0] && !p_rt_start; ++i) {
+            void* rt = dlopen(names[i], flags);
+            if (!rt) continue;
+            void* a = dlsym(rt, "cudaProfilerStart");
+            void* b = dlsym(rt, "cudaProfilerStop");
+            if (a && b) {
+                p_rt_start = (int (*)(void))a;
+                p_rt_stop = (int (*)(void))b;
+            }
         }
     }
 }
