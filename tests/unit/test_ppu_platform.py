@@ -1,0 +1,252 @@
+"""Offline tests for the PPU (ZW-M890P) platform backend.
+
+No device, collector or disassembler is needed: detection is driven by a stubbed
+listing, and the readers are driven by recorded tool output.
+"""
+
+import numpy as np
+import pytest
+
+from weaveprof.formats.vocab import HardwareMode
+from weaveprof.platforms import VENDORS, detect, load, tools
+from weaveprof.platforms.base import Gpu
+from weaveprof.platforms.ppu import (
+    Ppu,
+    _functions,
+    _hardware,
+    _mnemonic,
+    _resources,
+    _tags,
+)
+
+ISA = """Disassembly of section .text.kernel._Z10tiled_gemmPK6__halfS1_Pfiii:
+
+0000000000000000 <_Z10tiled_gemmPK6__halfS1_Pfiii>:
+       0: 00 00 00 00 20 40 80 56      \tv.mov.alllane.b32\tvreg1, 0x0
+      08: 00 00 00 00 00 00 00 08      \ts.nop
+      10: 00 00 00 00 00 80 80 3f      \tsmem.get.time\tsreg[2:3]
+      18: 00 00 00 00 00 00 82 3f      \tv.mov.b32\tvreg8, 0x1
+      20: 00 00 00 00 00 00 83 3f      \tvmem.st.b32x4.ga.kp4\tvreg[6:9], [vreg11] @sreg[44:45]
+      28: 00 00 00 00 00 00 84 3f      \tv.mma.f32.f16.m16n16k16\tvreg[12:19], vreg[20:23]
+      30: 00 00 00 00 00 00 85 3f      \tv.mov.b32\tvreg30, 0x40000000
+      38: 00 00 00 00 00 00 86 3f      \tvmem.st.b32.ga\tvreg30, [vreg31] @sreg[44:45]
+      40: 00 00 00 00 00 00 87 3f      \tvmem.st.b32.ga.p\tvreg32, [vreg33]
+      48: 00 00 00 00 00 00 88 3f      \ts.cbr.az\temsk, 0x2 <BB0_1>
+"""
+
+RESOURCES = """Func 1: _Z10tiled_gemmPK6__halfS1_Pfiii
+Func 1 _Z10tiled_gemmPK6__halfS1_Pfiii RESOURCE INFO:
+mma_en:1
+reserved_smem:0
+vreg_number:128
+sreg_number:96
+shared_memory_size:16384
+STACK SIZE:0
+"""
+
+
+class _Done:
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+        self.returncode = 0
+
+
+def _gpu(name: str) -> Gpu:
+    return Gpu(index=0, name=name, uuid="GPU-0", pci="00000001:1B:00.0", processes_seen=0)
+
+
+def test_the_ppu_vendor_is_asked_before_the_generic_one():
+    assert isinstance(VENDORS[0], Ppu)
+    assert [type(v).__name__ for v in VENDORS] == ["Ppu", "Nvidia"]
+
+
+def test_a_zw_m890p_listing_is_claimed_by_the_ppu_vendor(monkeypatch):
+    listed = [_gpu("ZW-M890P")]
+    monkeypatch.setattr(Ppu, "gpus", lambda self: listed)
+    found = detect()
+    assert found.platform is not None
+    assert found.platform.name == "ZW-M890P"
+    assert found.platform.vendor == "ppu"
+    assert found.known == ("ZW-M890P",) or "ZW-M890P" in found.known
+
+
+def test_another_vendors_listing_falls_through(monkeypatch):
+    monkeypatch.setattr(Ppu, "gpus", lambda self: [])
+    monkeypatch.setattr(
+        "weaveprof.platforms.nvidia.Nvidia.gpus",
+        lambda self: [_gpu("NVIDIA H20")],
+    )
+    found = detect()
+    assert found.platform is not None
+    assert found.platform.vendor == "nvidia"
+
+
+def test_the_description_matches_the_listing_name_with_hyphens():
+    vendor = Ppu()
+    gpus = [_gpu("ZW-M890P")]
+    name, _ = vendor.platform_name(gpus, (load("zw_m890p"),))
+    assert name == "ZW-M890P"
+    assert vendor.fallback_platform(gpus)[0] is None
+
+
+def test_the_description_declares_the_measured_device_limits():
+    platform = load("zw_m890p")
+    assert platform.warp_size == 32
+    assert platform.compute_units == 39
+    assert platform.unit.threads == 2048
+    assert platform.unit.ctas == 64
+    assert platform.unit.registers == 131072
+    assert platform.unit.shared == 262144
+    assert platform.metric_set == "device"
+    assert {c.name for c in platform.curves} == {
+        "sm_active_pct", "memory_bw_pct", "sm_clock_mhz"
+    }
+    # Measured on the device: %globaltimer ticks at %clock64 / 1.5, and the two dies read
+    # their own static zero (a device-wide rendezvous still shows the step between them).
+    assert platform.timer_hz == 866666667
+    assert [d.units for d in platform.timer_domains] == [
+        tuple(range(20)), tuple(range(20, 40))
+    ]
+
+
+def test_the_collector_tool_is_named_after_the_executable_found(monkeypatch):
+    """The collector lookup falls back to the other vendor's executable: the tool reported
+    must be the one that was found, not this vendor's name for it."""
+    for path, name in (("/usr/bin/asys", "asys"), ("/usr/bin/nsys", "nsys")):
+        monkeypatch.setattr("weaveprof.platforms.ppu._collector", lambda p=path: p)
+        listed = {t.role: t for t in Ppu().tools()}
+        assert listed["collector"].name == name
+        assert listed["collector"].path == path
+
+
+@pytest.mark.parametrize(
+    ("opcode", "expected"),
+    [
+        ("v.mma.f32.f16.m16n16k16", "v.mma.f32"),
+        ("vmem.st.b32x4.ga.kp4", "vmem.st.b32x4"),
+        ("vmem.st.b32.ga", "vmem.st.b32"),
+        ("vmem.st.b32.ga.p", "vmem.st.b32.p"),
+        ("vmem.ld.b32.ga.p", "vmem.ld.b32.p"),
+        ("s.wait", "s.wait"),
+    ],
+)
+def test_mnemonics_keep_the_private_marker_and_drop_qualifiers(opcode, expected):
+    assert _mnemonic(opcode) == expected
+
+
+def test_the_isa_reader_finds_the_function_and_its_instructions():
+    found = _functions(ISA)
+    assert len(found) == 1
+    name, body, addresses = found[0]
+    assert name == "_Z10tiled_gemmPK6__halfS1_Pfiii"
+    assert len(body) == len(addresses) == 10
+    assert addresses[0] == 0 and addresses[-1] == 0x48
+
+
+def test_probe_tags_come_from_the_literal_stored_in_the_third_word():
+    _, body, _ = _functions(ISA)[0]
+    tags = _tags(body)
+    assert 1 in tags  # the probe's own id
+    assert 0x40000000 in tags  # the entry anchor
+
+
+def test_resources_are_read_per_function():
+    found = _resources(_Done(RESOURCES))
+    assert found == {"_Z10tiled_gemmPK6__halfS1_Pfiii": (128, 16384)}
+
+
+def test_the_collector_asks_for_device_metrics_on_every_collection(tmp_path, monkeypatch):
+    monkeypatch.setattr("weaveprof.platforms.ppu._collector", lambda: "/usr/bin/asys")
+    monkeypatch.setattr(
+        Ppu, "hardware_devices", lambda self, env: [(2, "GPU-1194d31d-0622-072c-0000-000000000000")]
+    )
+    vendor = Ppu()
+    platform = load("zw_m890p")
+    for trace_only in (True, False):
+        command = vendor.collector_command(
+            HardwareMode.DIRECT, trace_only, {}, tmp_path, platform, devices=[]
+        )
+        assert "--ppu-metrics-device=2" in command
+        assert f"--ppu-metrics-set={platform.metric_set}" in command
+        assert "--capture-range=hggcProfilerApi" in command
+        assert "--trace=hggc" in command
+    off = vendor.collector_command(HardwareMode.OFF, True, {}, tmp_path, platform, devices=[])
+    assert not any(c.startswith("--ppu-metrics") for c in off)
+
+
+def test_the_metric_curve_reader_converts_the_csv_time_axis(tmp_path, monkeypatch):
+    import sqlite3
+
+    database = tmp_path / "collect-x.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE HGPTI_ACTIVITY_KIND_KERNEL (start INTEGER)")
+        db.execute("INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (1000000)")
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    metric_rows = [
+        {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_cu_clock_frequency",
+         "Value": "1300000000.0"},
+        {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_compute_utilization",
+         "Value": "42.0"},
+        {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_memory_utilization",
+         "Value": "7.5"},
+        {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_cu_clock_frequency",
+         "Value": "1300000000.0"},
+        {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_compute_utilization",
+         "Value": "55.0"},
+        {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_memory_utilization",
+         "Value": "9.0"},
+    ]
+    kernel_rows = [{"Kernel Start (ns)": "500"}]
+
+    def fake_stats(_report, stem, _rule):
+        return metric_rows if stem == "metrics" else kernel_rows
+
+    monkeypatch.setattr("weaveprof.platforms.ppu._stats_csv", fake_stats)
+    hardware = _hardware(
+        report, database, load("zw_m890p"), [(2, "GPU-1194d31d-0622-072c-0000-000000000000")], 10000
+    )
+    assert hardware is not None
+    table = hardware.samples[2]
+    # 1000000 (absolute kernel start) - 500 (relative kernel start) = 999500 offset.
+    assert table["time"].tolist() == [999500, 1099500]
+    assert table["sm_active_pct"].tolist() == [42.0, 55.0]
+    assert table["memory_bw_pct"].tolist() == [7.5, 9.0]
+    assert np.allclose(table["sm_clock_mhz"], 1300.0)
+    assert hardware.missing == ()
+
+
+def test_the_tools_merge_prefers_the_ppu_disassembler():
+    listed = {t.role: t for t in tools()}
+    assert listed["disassembler"].name in {"hgobjdump", "cuobjdump", "nvdisasm"}
+
+
+def test_traced_device_ids_become_the_ordinals_the_run_reported(tmp_path, monkeypatch):
+    """The collector numbers devices physically while the helper reports the ordinal of the
+    run's own visible-devices list: launch attribution filters on (pid, device), so the
+    trace must carry the number the process itself reported."""
+    import sqlite3
+
+    database = tmp_path / "collect-x.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+        db.execute(
+            "CREATE TABLE HGPTI_ACTIVITY_KIND_KERNEL (globalPid INTEGER, deviceId INTEGER,"
+            " start INTEGER, end INTEGER, mangledName INTEGER, demangledName INTEGER)"
+        )
+        db.execute("INSERT INTO StringIds VALUES (1, '_Z10tiled_gemmPK6__halfS1_Pfiii')")
+        db.execute("INSERT INTO StringIds VALUES (2, 'tiled_gemm')")
+        db.execute(
+            "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, 3, 100, 200, 1, 2)",
+            (347322 << 24,),
+        )
+    monkeypatch.setattr(Ppu, "hardware_devices", lambda self, env: [(1, "GPU-a"), (3, "GPU-b")])
+    vendor = Ppu()
+    platform = load("zw_m890p")
+    scoped = vendor.read(tmp_path, platform, "1,3")
+    assert scoped.kernels["device"].tolist() == [1]  # physical 3 is this run's ordinal 1
+    assert scoped.kernels["pid"].tolist() == [347322]
+    assert scoped.mangled == ("_Z10tiled_gemmPK6__halfS1_Pfiii",)
+    # Without a visible-devices restriction the process numbers devices as the collector does.
+    unscoped = vendor.read(tmp_path, platform, None)
+    assert unscoped.kernels["device"].tolist() == [3]

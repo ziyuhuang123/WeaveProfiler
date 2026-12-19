@@ -1,0 +1,54 @@
+{
+  "name": "ZW-M890P",
+  "vendor": "ppu",
+  "archs": ["ppu1.5", "sm_89"],
+  "warp_size": 32,
+  "compute_units": 39,
+  "main_instructions": [
+    "v.mma.f32", "v.mat.trans.b16", "tsm.ld.b32", "tsm.st.b16", "vmem.ld.b16"
+  ],
+  "sync_instructions": ["s.wait", "s.blksyn.defer", "s.bar"],
+  "stack_instructions": [
+    "vmem.ld.b32.p", "vmem.st.b32.p", "vmem.ld.b64.p", "vmem.st.b64.p",
+    "vmem.ld.b128.p", "vmem.st.b128.p"
+  ],
+  "unit": {
+    "threads": 2048,
+    "ctas": 64,
+    "registers": 131072,
+    "register_unit": 256,
+    "shared": 262144,
+    "shared_unit": 128,
+    "shared_reserved": 1024
+  },
+  "timer_hz": 866666667,
+  "timer_domains": [
+    {"units": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]},
+    {"units": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]}
+  ],
+  "metric_set": "device",
+  "metric_frequency_hz": 10000,
+  "metric_frequency_secondary_hz": 1000,
+  "power_min_refresh_ns": 120000000,
+  "curves": [
+    {
+      "name": "sm_active_pct",
+      "metrics": ["device__state_compute_utilization"],
+      "label": "CU Compute Utilization %",
+      "short": "CU Util"
+    },
+    {
+      "name": "memory_bw_pct",
+      "metrics": ["device__state_memory_utilization"],
+      "label": "Memory Controller Utilization %",
+      "short": "Mem Util"
+    },
+    {
+      "name": "sm_clock_mhz",
+      "metrics": ["device__state_cu_clock_frequency"],
+      "unit": "mhz",
+      "label": "CU Clock (MHz)",
+      "short": "CU Clock"
+    }
+  ]
+}

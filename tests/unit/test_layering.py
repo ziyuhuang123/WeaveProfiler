@@ -30,7 +30,8 @@ IN_KERNEL = {"recorders", "runonce"}
 # use now and the ones on the roadmap (Spec 4.2). Short ones match as words.
 SPECIFIC_NAMES = re.compile(
     r"cuda|cupti|cuobjdump|nvidia|nvcc|nvdisasm|nsys|h20|b300|sm_90|hgmma|qgmma|tree.?sitter"
-    r"|triton|cutedsl|rocm|rocprof|mi308|\b(amd|hip|ptx|sass)\b",
+    r"|triton|cutedsl|rocm|rocprof|mi308|\b(amd|hip|ptx|sass|ppu|asys)\b"
+    r"|\bzw[-_]?m890p\b|\bt[- ]?head\b",
     re.IGNORECASE,
 )
 

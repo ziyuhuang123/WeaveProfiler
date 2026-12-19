@@ -195,7 +195,7 @@ def test_no_matching_description_leaves_the_modes_unknown(machine, monkeypatch):
     assert facts["device"]["platform"] is None
     assert facts["device"]["compute_units"] is None
     assert "no name is in it" in facts["device"]["why"]
-    assert facts["device"]["known"] == ["B200", "B300", "H20"]
+    assert facts["device"]["known"] == ["B200", "B300", "H20", "ZW-M890P"]
     for mode in ("trace", "direct", "sudo"):
         assert facts["hardware"][mode] == {"available": None, "why": doctor.NO_DESCRIPTION}
     assert facts["hardware"]["metric_set"] is None

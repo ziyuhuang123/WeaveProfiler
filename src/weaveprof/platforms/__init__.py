@@ -12,8 +12,11 @@ from pathlib import Path
 
 from weaveprof.platforms.base import Detection, Platform, Tool, Vendor
 from weaveprof.platforms.nvidia import Nvidia
+from weaveprof.platforms.ppu import Ppu
 
-VENDORS: tuple[Vendor, ...] = (Nvidia(),)
+# Ppu first: its listing only claims ZW-M890P, so the generic SM89 fallback of the
+# NVIDIA backend can never win on a machine whose listing names that device.
+VENDORS: tuple[Vendor, ...] = (Ppu(), Nvidia())
 PLATFORM_FILE_ENV = "WEAVEPROF_PLATFORM_FILE"
 
 
