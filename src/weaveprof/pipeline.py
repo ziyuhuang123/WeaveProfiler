@@ -66,6 +66,7 @@ from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.result import ProfileResult
 from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.frontends import for_sources
 from weaveprof.frontends import get as frontend_of
 from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
 from weaveprof.model import CaptureData, RunPlan, Timeline
@@ -782,6 +783,12 @@ class _Call:
         spec = run_format.load(self.inputs)
         probe = probe_format.load(self.inputs, self.source)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
+        counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
+        pre_fe = for_sources(probe.sources)
+        if getattr(pre_fe, "runtime_injection", False):
+            prep = getattr(pre_fe, "prepare_runtime", None)
+            if callable(prep):
+                prep(None, self.work, counting, spec.env)
         platform = _platform()
         traced, why = capture.available(platform, HardwareMode.OFF)
         if not traced:
@@ -795,7 +802,6 @@ class _Call:
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
         inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
         self._build(orig, spec, "orig", original=True)
-        counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
         inject.write(plan, inst, counting)
         self._build(inst, spec, "inst-counting", original=False)
 

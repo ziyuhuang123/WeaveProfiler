@@ -12,8 +12,9 @@ from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import Frontend
 from weaveprof.frontends.cuda_cpp import CudaCpp
+from weaveprof.frontends.sass_binary import SassBinary
 
-FRONTENDS: tuple[Frontend, ...] = (CudaCpp(),)
+FRONTENDS: tuple[Frontend, ...] = (CudaCpp(), SassBinary())
 
 
 def get(name: str) -> Frontend:

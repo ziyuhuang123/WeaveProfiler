@@ -413,11 +413,11 @@ def _listing(out_dir: Path) -> dict[str, str]:
     }
 
 
-_ENGINE_SUFFIXES = frozenset({".py", ".cuh", ".c", ".json"})
+_ENGINE_SUFFIXES = frozenset({".py", ".cuh", ".cu", ".c", ".json"})
 
 
 def _engine_hash(root: Path | None = None) -> str:
-    """One hash over the engine's own assets: every .py, .cuh, .c and .json under
+    """One hash over the engine's own assets: every .py, .cuh, .cu, .c and .json under
     the package, by sorted relative path.
 
     The path goes into the hash with the bytes, so moving code or calibration data
