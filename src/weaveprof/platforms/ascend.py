@@ -30,14 +30,15 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, HardwareData, Instance, PowerData
+from weaveprof.model import CaptureData, HardwareData, Instance, Op, PowerData
 from weaveprof.platforms.base import Gpu, Platform, Tool, UnitGroup, UnitLimits
 
 SMI = "npu-smi"
@@ -117,22 +118,59 @@ def _ints(text: str) -> list[int]:
     return [int(x) for x in re.split(r"[,\s]+", text or "") if x.strip().isdigit()]
 
 
-def _runtime_devices(env: Mapping[str, str]) -> list[tuple[int, int, str]]:
-    """`(runtime ordinal, physical card id, uuid)` for the devices a run can see.
+@dataclass(frozen=True)
+class DeviceIdentity:
+    """One card's physical identity, shared by everything that names a device.
 
-    The runtime numbers the devices it is allowed to use from 0; the physical card id
-    comes from the container's device list. An ordinal that names no device of that
-    list gets `-1`, never card 0: sampling or attributing another card's work to this
-    run is worse than saying the card is unknown.
+    A runtime ordinal is a per-process number: two runs restricted to different cards
+    both call their first card 0, so a key built from it hands one run's power to
+    another run's card. The physical card id is the key every sensor is matched on;
+    the ordinal, the collector's own device number, the PCIe bus and the board serial
+    travel with it so a reader can see which card a measurement came from.
+    """
+
+    runtime_ordinal: int
+    physical_device_id: int
+    collector_device_id: int
+    pci_bus: str = ""
+    serial: str = ""
+
+    @property
+    def uuid(self) -> str:
+        if self.physical_device_id < 0:
+            return f"ascend-unknown-{self.runtime_ordinal}"
+        return f"ascend-{self.physical_device_id}"
+
+
+def _device_identities(env: Mapping[str, str]) -> list[DeviceIdentity]:
+    """The cards a run can see, in runtime-ordinal order, with their physical ids.
+
+    `ASCEND_VISIBLE_DEVICES` is the container's card list; `ASCEND_RT_VISIBLE_DEVICES`
+    selects from it by position, so the runtime ordinal is the position in the selection
+    and the card is `visible[selected[position]]`. Reading the two the other way round
+    swaps the cards whenever the selection is not sorted (`1,0` over `4,7`). An ordinal
+    naming no card of the list gets `-1`, never card 0: attributing another card's work
+    to this run is worse than saying the card is unknown.
     """
     visible = _ints(env.get("ASCEND_VISIBLE_DEVICES", ""))
-    ordinals = _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", "")) or (
+    selected = _ints(env.get("ASCEND_RT_VISIBLE_DEVICES", "")) or (
         list(range(len(visible))) if visible else [0]
     )
     return [
-        (o, visible[s] if visible and s < len(visible) else _UNKNOWN_DEVICE, f"ascend-rt-{o}")
-        for o, s in enumerate(ordinals)
+        DeviceIdentity(
+            runtime_ordinal=ordinal,
+            physical_device_id=(
+                visible[logical] if visible and logical < len(visible) else _UNKNOWN_DEVICE
+            ),
+            collector_device_id=logical,
+        )
+        for ordinal, logical in enumerate(selected)
     ]
+
+
+def _runtime_devices(env: Mapping[str, str]) -> list[tuple[int, int, str]]:
+    """`(runtime ordinal, physical card id, physical uuid)` for the devices a run can see."""
+    return [(d.runtime_ordinal, d.physical_device_id, d.uuid) for d in _device_identities(env)]
 
 
 def _smi_devices() -> list[dict]:
@@ -210,6 +248,30 @@ def _common(npu_id: int) -> dict[str, str]:
         if sep:
             out[key.strip()] = value.strip()
     return out
+
+
+def _with_board_identity(identity: DeviceIdentity) -> DeviceIdentity:
+    """The same identity carrying the PCIe bus and board serial the driver reports.
+
+    These are facts about the card, never part of the key a measurement is matched on:
+    an unreadable one stays empty rather than renaming the card or inventing a serial.
+    """
+    if identity.physical_device_id < 0:
+        return identity
+    board = _board_info(identity.physical_device_id)
+    return replace(
+        identity,
+        pci_bus=board.get("PCIe Bus Info", ""),
+        serial=board.get("Serial Number", ""),
+    )
+
+
+def _card_label(identity: DeviceIdentity) -> str:
+    what = f"Ascend NPU {identity.physical_device_id}"
+    if identity.pci_bus:
+        tail = f", serial {identity.serial}" if identity.serial else ""
+        what += f" ({identity.pci_bus}{tail})"
+    return what
 
 
 def _dcmi() -> Any | None:
@@ -404,6 +466,12 @@ class Ascend:
         marks = sorted(raw_dir.parent.glob(f"mark.start.{pid}"))
         mark_ns = marks[0].stat().st_mtime_ns if marks else 0
         hz = _sample_hz(platform, frequency_hz)
+        # The card's physical identity is the one the launch recorded from the same
+        # mapping the power sampler uses - never the ordinal the collector happened to
+        # number, which two runs on different cards both call 0.
+        identity = {int(o): u for o, u in devices} or {
+            o: u for o, _p, u in _runtime_devices(os.environ)
+        }
         found, samples, uuids, labels, rates = [], {}, {}, [], []
         for dev_dir in sorted(root.glob("device_*")):
             ordinal = _ordinal_of(int(dev_dir.name.rsplit("_", 1)[-1]), visible_devices)
@@ -415,7 +483,9 @@ class Ascend:
             rows, label, rate = _metric_rows(dev_dir, platform, hz, offset, tasks, session_unix_ns)
             if len(rows):
                 samples[ordinal] = rows
-                uuids[ordinal] = f"ascend-rt-{ordinal}"
+                uuids[ordinal] = identity.get(
+                    ordinal, DeviceIdentity(ordinal, _UNKNOWN_DEVICE, ordinal).uuid
+                )
                 labels.append(label)
                 rates.append(rate)
         names = sorted({name for _o, name, _s, _e in found})
@@ -447,31 +517,60 @@ class Ascend:
         )
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
+        """One instance per compiled function, from that function's own bytes.
+
+        Probe tags are scanned inside each function's `[st_value, st_value + st_size)`
+        slice, never over the whole `.text`: a function that holds no probe must report
+        none, or the structure check would believe every function was instrumented.
+        Instruction counts and the code sequence come from the toolchain's own
+        disassembler; a function it cannot decode gets empty ones, which the structure
+        check reports as missing evidence rather than as a measured zero.
+
+        This image exposes no per-thread register allocation and no on-chip memory
+        reservation (`.ascend.meta` carries the kernel type and the MIX task ratio,
+        `.ascend.stack.size.record` the stack size), so both resource fields are `None`
+        - unmeasured - and never a `0` that would read as "measured zero".
+        """
         objcopy = _ccec_tool("llvm-objcopy")
+        objdump = _ccec_tool("llvm-objdump")
         found = []
         for file in files:
-            device = _device_elf(file, objcopy)
-            if device is None:
-                continue
-            text, funcs = _elf_text_funcs(device)
-            tags = _scan_tags(text)
-            for name in funcs or ["kernel"]:
-                found.append(Instance(file, name, "dav-c220", 0, 0, {}, tags, ()))
+            with _device_elf_path(file, objcopy) as device:
+                if device is None:
+                    continue
+                disasm = _disassemble(device, objdump)
+                for name, body in _elf_functions(device.read_bytes()):
+                    instructions, code = disasm.get(name, ({}, ()))
+                    found.append(Instance(
+                        file, name, "dav-c220", None, None, instructions,
+                        _scan_tags(body), code,
+                    ))
         return tuple(found)
 
     def power_sampler(
         self, env: Mapping[str, str] | None = None, platform: Platform | None = None
     ) -> "_PowerSampler":
         scope = dict(env or os.environ)
-        devs = _runtime_devices(scope)
+        identities = _device_identities(scope)
         if scope.get(HW_DEVICES_ENV, "first") == "all":
             visible = _ints(scope.get("ASCEND_VISIBLE_DEVICES", ""))
             cards = visible or [d["id"] for d in _smi_devices()]
-            devs = [(i, c, f"ascend-rt-{i}") for i, c in enumerate(cards)]
-        elif len(devs) > 1 and scope.get(HW_DEVICES_ENV, "first") == "first":
-            devs = devs[:1]
+            # Every card of the scope, each keyed by its own physical identity and the
+            # runtime ordinal the selection list really assigns it - never its position
+            # in the card list, which swaps the cards under an unsorted selection.
+            known = {d.physical_device_id: d for d in identities if d.physical_device_id >= 0}
+            identities = [
+                known.get(card) or DeviceIdentity(-1, card, -1) for card in cards
+            ]
+        elif len(identities) > 1 and scope.get(HW_DEVICES_ENV, "first") == "first":
+            identities = identities[:1]
+        identities = [_with_board_identity(d) for d in identities]
+        devs = [(d.runtime_ordinal, d.physical_device_id, d.uuid) for d in identities]
         refresh = platform.power_min_refresh_ns if platform is not None else None
-        return _PowerSampler(devs, interval_s=POWER_INTERVAL_S, min_refresh_ns=refresh)
+        return _PowerSampler(
+            devs, interval_s=POWER_INTERVAL_S, min_refresh_ns=refresh,
+            labels={d.uuid: _card_label(d) for d in identities},
+        )
 
 
 def _host_pid(root: Path) -> int:
@@ -580,13 +679,16 @@ def _pipe_samples(
     cells: dict[tuple[int, int], list[float]] = {}
     for ts, core, v in _query(db, f"select timestamp, coreid, pmucount from task_cyc {span}",
                               (lo, hi)):
-        cells[(ts, core)] = [float(v)] + [0.0] * len(tables)
+        # A counter this collection never sampled stays NaN: a zero here would read as
+        # a measured 0% pipe utilisation, which is a different claim from "not collected".
+        cells[(ts, core)] = [float(v)] + [float("nan")] * len(tables)
     for reg in tables:
         for ts, core, v in _query(db, f"select timestamp, coreid, pmucount from {reg} {span}",
                                   (lo, hi)):
             cell = cells.get((ts, core))
             if cell is not None:
-                cell[slot[reg]] += float(v)
+                held = cell[slot[reg]]
+                cell[slot[reg]] = float(v) if not math.isfinite(held) else held + float(v)
     groups: dict[int, dict] = {}
     intervals: list[tuple[int, int, float]] = []
     last: dict[int, int] = {}
@@ -594,12 +696,18 @@ def _pipe_samples(
         if cell[0] <= 0:
             continue
         b = int(ts // tick)
-        g = groups.setdefault(b, {"cyc": 0.0, "n": 0, "ts": 0.0, "regs": [0.0] * len(tables)})
+        g = groups.setdefault(b, {
+            "cyc": 0.0, "n": 0, "ts": 0.0,
+            "regs": [0.0] * len(tables), "seen": [True] * len(tables),
+        })
         g["cyc"] += cell[0]
         g["n"] += 1
         g["ts"] += ts
         for i in range(len(tables)):
-            g["regs"][i] += cell[1 + i]
+            if math.isfinite(cell[1 + i]):
+                g["regs"][i] += cell[1 + i]
+            else:
+                g["seen"][i] = False
         if core in last and ts > last[core]:
             intervals.append((b, ts - last[core], cell[0]))
         last[core] = ts
@@ -615,8 +723,13 @@ def _pipe_samples(
                 rates.setdefault(b, []).append(cyc / dt * 1000.0)
     out = []
     for b, g in groups.items():
+        # A ratio needs both sides really counted: a pipe register no core of this
+        # interval reported leaves the ratio NaN, never a fabricated 0%.
         vals = {
-            name: sum(g["regs"][slot[reg] - 1] for reg in regs) / g["cyc"]
+            name: (
+                sum(g["regs"][slot[reg] - 1] for reg in regs) / g["cyc"]
+                if all(g["seen"][slot[reg] - 1] for reg in regs) else float("nan")
+            )
             for name, regs in registers
         }
         vals["aicore_mhz"] = float(np.mean(rates[b])) if b in rates else float("nan")
@@ -683,17 +796,23 @@ def _qos_samples(dev_dir: Path, lo: int, hi: int, column: str) -> list[tuple[flo
     ]
 
 
-def _hbm_samples(dev_dir: Path, lo: int, hi: int) -> list[tuple[float, dict]]:
+def _hbm_samples(
+    dev_dir: Path, lo: int, hi: int
+) -> tuple[list[tuple[float, dict]], str | None]:
     """Read+write HBM bandwidth (GB/s) summed over the stacks at each real timestamp.
 
     The HBM sensor counts on the device's own clock; the collection's time table gives
-    the constant offset onto the host clock the dispatches are on.
+    the constant offset onto the host clock the dispatches are on. Without that table
+    the two clocks cannot be related, and a zero offset would place every sample tens
+    of seconds away from the kernel it is claimed to measure: the samples are refused
+    with a reason instead of shifted by a guessed zero.
     """
-    db = dev_dir / "sqlite" / "hbm.db"
     clocks = _query(dev_dir / "sqlite" / "time.db", "select dev_mon, host_mon from Time")
-    shift = int(clocks[0][1] - clocks[0][0]) if clocks else 0
+    if not clocks:
+        return [], "no device/host clock mapping table"
+    shift = int(clocks[0][1] - clocks[0][0])
     rows = _query(
-        db,
+        dev_dir / "sqlite" / "hbm.db",
         "select timestamp, bandwidth, event_type from HBMbwData where timestamp between ? and ?",
         (lo - shift, hi - shift),
     )
@@ -701,7 +820,7 @@ def _hbm_samples(dev_dir: Path, lo: int, hi: int) -> list[tuple[float, dict]]:
     for ts, bw, event in rows:
         g = groups.setdefault(int(ts) + shift, [0.0, 0.0])
         g[0 if event == "read" else 1] += float(bw) / 1000.0
-    return sorted((float(ts), {"memory_bw_gbps": g[0] + g[1]}) for ts, g in groups.items())
+    return sorted((float(ts), {"memory_bw_gbps": g[0] + g[1]}) for ts, g in groups.items()), None
 
 
 def _rate_hz(rows: Sequence[tuple[float, dict]]) -> int | None:
@@ -716,10 +835,12 @@ def _rate_hz(rows: Sequence[tuple[float, dict]]) -> int | None:
 def _bandwidth_samples(dev_dir: Path, lo: int, hi: int) -> tuple[list[tuple[float, dict]], str]:
     """The fastest bandwidth sensor that really delivered data in this window.
 
-    The QoS sensor samples the AI Core data bus every ~100 us. When its event or column
-    is absent, or it recorded nothing but zeroes across the window, the HBM sensor's own
-    slower samples are used instead - and the label says which sensor and rate ran, so
-    a 100 Hz curve is never presented as a 10 kHz one.
+    The QoS sensor samples the AI Core data bus every ~100 us on the host's own clock.
+    When its event or column is absent, or it recorded nothing but zeroes across the
+    window, the HBM sensor's own slower samples are used instead - and the label says
+    which sensor and rate ran, so a 100 Hz curve is never presented as a 10 kHz one.
+    The HBM sensor counts on the device clock: without the collection's clock mapping
+    its samples cannot be placed at all, and the curve is reported as not collected.
     """
     column = _qos_column(dev_dir)
     if column is not None:
@@ -727,9 +848,11 @@ def _bandwidth_samples(dev_dir: Path, lo: int, hi: int) -> tuple[list[tuple[floa
         if any(v["memory_bw_gbps"] > 0 for _t, v in rows):
             rate = _rate_hz(rows)
             return rows, f"{QOS_EVENT} {rate} Hz ({column})" if rate else f"{QOS_EVENT} ({column})"
-    rows = _hbm_samples(dev_dir, lo, hi)
-    rate = _rate_hz(rows)
+    rows, refused = _hbm_samples(dev_dir, lo, hi)
     why = "no QoS event/column" if column is None else "QoS samples all zero"
+    if refused is not None:
+        return [], f"HBM read+write not collected ({why}; {refused})"
+    rate = _rate_hz(rows)
     return rows, f"HBM read+write {rate} Hz ({why})" if rate else f"HBM read+write ({why})"
 
 
@@ -790,23 +913,32 @@ def _metric_rows(
     return np.array(rows, dtype=dtype), label, _rate_hz([*aic, *aiv])
 
 
-def _device_elf(file: Path, objcopy: str | None) -> bytes | None:
+@contextmanager
+def _device_elf_path(file: Path, objcopy: str | None):
+    """The extracted device image as a real file, or None when it cannot be extracted.
+
+    The disassembler needs a path, so the image stays on disk for the whole reading of
+    one built file instead of being copied out and thrown away.
+    """
     if objcopy is None:
-        return None
+        yield None
+        return
     with tempfile.TemporaryDirectory(prefix="weaveprof-dev-") as tmp:
         dest = Path(tmp) / "device.elf"
         done = subprocess.run(
             [objcopy, "-O", "binary", "--only-section=.aicore_binary", str(file), str(dest)],
             capture_output=True, text=True,
         )
-        data = dest.read_bytes() if done.returncode == 0 and dest.is_file() else b""
-    return data if data[:4] == b"\x7fELF" else None
+        if done.returncode != 0 or not dest.is_file():
+            yield None
+            return
+        yield dest if dest.read_bytes()[:4] == b"\x7fELF" else None
 
 
-def _elf_text_funcs(data: bytes) -> tuple[bytes, list[str]]:
-    """.text bytes and function symbol names of a little-endian ELF64 device image."""
+def _elf_sections(data: bytes) -> tuple[list[tuple], list[str]]:
+    """Section headers and their names, in order, of a little-endian ELF64 image."""
     if len(data) < 64:
-        return b"", []
+        return [], []
     shoff, = struct.unpack_from("<Q", data, 0x28)
     entsize, num, strndx = struct.unpack_from("<HHH", data, 0x3A)
     secs = [
@@ -814,38 +946,126 @@ def _elf_text_funcs(data: bytes) -> tuple[bytes, list[str]]:
         for i in range(num) if shoff + i * entsize + 64 <= len(data)
     ]
     if strndx >= len(secs):
-        return b"", []
+        return [], []
     sh = secs[strndx]
     names = data[sh[4]:sh[4] + sh[5]]
+    return secs, [
+        names[s[0]:names.find(b"\0", s[0])].decode(errors="replace") for s in secs
+    ]
 
-    def nm(sec) -> str:
-        return names[sec[0]:names.find(b"\0", sec[0])].decode(errors="replace")
 
-    by = {nm(s): s for s in secs}
-    text = b""
-    if ".text" in by:
-        t = by[".text"]
-        text = data[t[4]:t[4] + t[5]]
-    funcs: list[str] = []
-    if ".symtab" in by and ".strtab" in by:
-        st, ss = by[".symtab"], by[".strtab"]
-        strings = data[ss[4]:ss[4] + ss[5]]
-        blob = data[st[4]:st[4] + st[5]]
-        es = st[9] or 24
-        for off in range(0, len(blob) - es + 1, es):
-            st_name, st_info = struct.unpack_from("<IB", blob, off)
-            if (st_info & 0xF) == 2:  # STT_FUNC
-                n = strings[st_name:strings.find(b"\0", st_name)].decode(errors="replace")
-                if n:
-                    funcs.append(n)
-    return text, funcs
+def _elf_functions(data: bytes) -> list[tuple[str, bytes]]:
+    """Each function's own bytes, cut at the symbol table's real function bounds.
+
+    A function is `[st_value, st_value + st_size)` inside `.text`; a symbol that names
+    no range inside it is not a function body and is skipped. An image without a symbol
+    table yields nothing: there is then no way to say which function holds a probe, and
+    guessing one would hand every function the whole section's tags.
+    """
+    secs, names = _elf_sections(data)
+    by = dict(zip(names, secs, strict=True))
+    if not {".text", ".symtab", ".strtab"} <= by.keys():
+        return []
+    t = by[".text"]
+    base, start, size = t[3], t[4], t[5]
+    text = data[start:start + size]
+    text_index = names.index(".text")
+    st, ss = by[".symtab"], by[".strtab"]
+    strings = data[ss[4]:ss[4] + ss[5]]
+    blob = data[st[4]:st[4] + st[5]]
+    es = st[9] or 24
+    found: list[tuple[str, bytes]] = []
+    for off in range(0, len(blob) - es + 1, es):
+        st_name, st_info, _other, shndx, value, fsize = struct.unpack_from("<IBBHQQ", blob, off)
+        if (st_info & 0xF) != 2 or shndx != text_index:  # STT_FUNC inside .text
+            continue
+        lo = value - base
+        if fsize <= 0 or lo < 0 or lo + fsize > len(text):
+            continue
+        name = strings[st_name:strings.find(b"\0", st_name)].decode(errors="replace")
+        if name:
+            found.append((name, text[lo:lo + fsize]))
+    return found
+
+
+_FUNC_HEAD = re.compile(r"^([0-9a-f]+)\s+<(.+)>:\s*$")
+_INSN_LINE = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
+_BRANCH_TARGET = re.compile(r"\b0x([0-9a-f]+)\b")
+
+
+def _disassemble(
+    device: Path, objdump: str | None
+) -> dict[str, tuple[dict[str, int], tuple[Op, ...]]]:
+    """Per-function instruction counts and code from the toolchain's own disassembler.
+
+    A function the disassembler cannot decode gets no entry at all. Empty counts are
+    the honest answer there, and the structure check reports that it had no instruction
+    evidence instead of comparing two zeroes nobody measured.
+    """
+    if objdump is None:
+        return {}
+    done = subprocess.run([objdump, "-d", str(device)], capture_output=True, text=True)
+    return _parse_disassembly(done.stdout) if done.returncode == 0 else {}
+
+
+def _parse_disassembly(text: str) -> dict[str, tuple[dict[str, int], tuple[Op, ...]]]:
+    """One function's mnemonics and code from `objdump -d` output, or nothing for it.
+
+    The disassembler prints `<not available>` for every word of a target it has no
+    decoder for; that is a missing decoder, not an empty function, so the function is
+    left out rather than reported as zero instructions.
+    """
+    found: dict[str, tuple[dict[str, int], tuple[Op, ...]]] = {}
+    name: str | None = None
+    rows: list[tuple[int, str, str]] = []
+    undecodable = False
+
+    def keep() -> None:
+        if name is None or undecodable or not rows:
+            return
+        counts: dict[str, int] = {}
+        spans: list[tuple[int, int]] = []
+        for addr, mnemonic, operands in rows:
+            counts[mnemonic] = counts.get(mnemonic, 0) + 1
+            target = _BRANCH_TARGET.search(operands) if mnemonic[:1] in "bj" else None
+            if target is not None and int(target.group(1), 16) <= addr:
+                spans.append((int(target.group(1), 16), addr))
+        found[name] = (
+            counts,
+            tuple(
+                Op(
+                    mnemonic=mnemonic,
+                    in_loop=any(lo <= addr <= hi for lo, hi in spans),
+                    probe=None,
+                )
+                for addr, mnemonic, _operands in rows
+            ),
+        )
+
+    for line in text.splitlines():
+        if head := _FUNC_HEAD.match(line):
+            keep()
+            name, rows, undecodable = head.group(2), [], False
+            continue
+        if name is None or not (insn := _INSN_LINE.match(line)):
+            continue
+        fields = insn.group(2).split("\t")
+        if insn.group(2).startswith("<") or len(fields) < 2 or not fields[1].strip():
+            undecodable = True
+            continue
+        mnemonic = fields[1].split()[0].split(".")[0]
+        rows.append((int(insn.group(1), 16), mnemonic, fields[-1]))
+    keep()
+    return found
 
 
 def _scan_tags(text: bytes) -> frozenset[int]:
-    """Probe id literals from move-immediate instructions (both begin and end forms).
+    """Probe id literals from move-immediate instructions of ONE function's bytes.
 
     The move sub-opcode encodes the destination register, so every move low half is
     collected; extra constants are harmless (the check intersects with the plan tags).
+    The caller passes one function's slice, never the whole `.text`: a tag found in
+    another function is not this function's probe.
     """
     tags: set[int] = set()
     for off in range(0, len(text) - 3, 4):
@@ -869,9 +1089,10 @@ class _PowerSampler:
 
     def __init__(
         self, devices: Sequence[tuple[int, int, str]], interval_s: float,
-        min_refresh_ns: int | None = None,
+        min_refresh_ns: int | None = None, labels: Mapping[str, str] | None = None,
     ) -> None:
         self._devices = list(devices)
+        self._labels = dict(labels or {})
         self._min_refresh_ns = min_refresh_ns if (min_refresh_ns or 0) > 0 else None
         self._dcmi = _dcmi() if self._devices else None
         self.interval_s = (
@@ -968,7 +1189,7 @@ class _PowerSampler:
             ok = np.isfinite(arr["power_w"]) & (arr["power_w"] > 0)
             if not ok.any():
                 continue
-            samples[uuid], names[uuid] = arr, f"Ascend NPU {phys}"
+            samples[uuid], names[uuid] = arr, self._labels.get(uuid, f"Ascend NPU {phys}")
             codes = {int(c) for c in arr["sensor_code"][ok].tolist() if int(c) in (1, 2)}
             if codes == {1}:
                 kinds[uuid] = "instant"

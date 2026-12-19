@@ -8,12 +8,15 @@ how the device's clock relates to the host's.
 """
 
 import json
+import math
 import os
 import shutil
 import sqlite3
 import struct
 import subprocess
 import time
+from contextlib import contextmanager
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -82,16 +85,16 @@ def test_the_generic_fallback_tiles_the_same_device():
 
 def test_runtime_ordinals_map_through_the_containers_device_list():
     env = {"ASCEND_VISIBLE_DEVICES": "6,7", "ASCEND_RT_VISIBLE_DEVICES": "1"}
-    assert _runtime_devices(env) == [(0, 7, "ascend-rt-0")]
+    assert _runtime_devices(env) == [(0, 7, "ascend-7")]
     assert _runtime_devices({"ASCEND_VISIBLE_DEVICES": "6,7"}) == [
-        (0, 6, "ascend-rt-0"), (1, 7, "ascend-rt-1"),
+        (0, 6, "ascend-6"), (1, 7, "ascend-7"),
     ]
-    assert _runtime_devices({}) == [(0, -1, "ascend-rt-0")]
+    assert _runtime_devices({}) == [(0, -1, "ascend-unknown-0")]
 
 
 def test_an_ordinal_outside_the_device_list_is_unknown_not_card_zero():
     env = {"ASCEND_VISIBLE_DEVICES": "6", "ASCEND_RT_VISIBLE_DEVICES": "0,1"}
-    assert _runtime_devices(env) == [(0, 6, "ascend-rt-0"), (1, -1, "ascend-rt-1")]
+    assert _runtime_devices(env) == [(0, 6, "ascend-6"), (1, -1, "ascend-unknown-1")]
 
 
 def test_the_collectors_device_number_maps_to_the_runtime_ordinal():
@@ -358,7 +361,7 @@ def test_each_sensor_keeps_its_own_timestamps_and_leaves_the_rest_nan(tmp_path):
     assert rows["memory_bw_pct"][fast] == pytest.approx(2.5)  # 40 GB/s of 1600
     assert rows["aic_mac_ratio"][slow] == pytest.approx(50.0)
     assert rows["aiv_vec_ratio"][slow] == pytest.approx(50.0)
-    assert rows["aic_mte2_ratio"][slow] == pytest.approx(10.0)
+    assert "aic_mte2_ratio" not in rows.dtype.names and "aiv_mte2_ratio" not in rows.dtype.names
     # The clock is measured from the cores' own counters; the first tick has no interval.
     clock = rows["sm_clock_mhz"][slow]
     assert np.isnan(clock[0]) and clock[1:] == pytest.approx(1850.0)
@@ -416,8 +419,10 @@ def test_no_dispatch_in_the_range_means_no_rows(tmp_path):
 # --- reading a whole collection ----------------------------------------------
 
 
-def test_read_places_the_dispatch_and_the_curves_on_one_clock(tmp_path):
+def test_read_places_the_dispatch_and_the_curves_on_one_clock(tmp_path, monkeypatch):
     _collection(tmp_path)
+    monkeypatch.setenv("ASCEND_VISIBLE_DEVICES", "6,7")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "1")
     data = Ascend().read(tmp_path, P, "1")
     assert data.mangled == ("tiled_kernel",) and len(data.kernels) == 1
     k = data.kernels[0]
@@ -426,7 +431,8 @@ def test_read_places_the_dispatch_and_the_curves_on_one_clock(tmp_path):
     hw = data.hardware
     assert isinstance(hw, HardwareData)
     assert hw.resolution == "time_series" and hw.frequency_hz == 100
-    assert hw.uuids == {0: "ascend-rt-0"} and hw.missing == ()
+    # Ordinal 0 of the selection "1" is card 7, and the curve is keyed on that card.
+    assert hw.uuids == {0: "ascend-7"} and hw.missing == ()
     assert "AIC/AIV PMU 100 Hz" in hw.source and "AIC_DAT_QOS 10000 Hz" in hw.source
     assert len(hw.samples[0]) == 505
     assert data.session_start_unix_ns == 1_000_000_000
@@ -544,8 +550,8 @@ def test_the_figure_connects_each_curve_through_its_own_measured_points():
     assert slow.sample_rate_hz == pytest.approx(100.0)
     assert fast.sample_rate_hz == pytest.approx(10_000.0)
     assert slow.mean == pytest.approx(50.0) and fast.peak == pytest.approx(2.5)
-    # The grid has 505 rows; neither curve claims the other's points as its own.
-    assert slow.sample_count == 505 and fast.sample_count == 505
+    # The grid has 505 rows; each curve counts only its own measured points.
+    assert slow.sample_count == 5 and fast.sample_count == 500
     assert _distinct_rates([slow, fast]) == [100, 10_000]
 
 
@@ -601,13 +607,14 @@ class _FakeDcmi:
 
 def test_the_sampler_initialises_its_whole_lifecycle_before_starting(monkeypatch):
     monkeypatch.setattr(ascend, "_dcmi", lambda: None)
+    monkeypatch.setattr(ascend, "_ask", lambda command, **kwargs: None)
     sampler = Ascend().power_sampler(
         {"ASCEND_VISIBLE_DEVICES": "6", "ASCEND_RT_VISIBLE_DEVICES": "0"}
     )
-    assert sampler._devices == [(0, 6, "ascend-rt-0")]
+    assert sampler._devices == [(0, 6, "ascend-6")]
     assert sampler._began is None and sampler._ended is None and sampler._error is None
     assert sampler._thread is None and sampler._truncated == set()
-    assert sampler._rows == {"ascend-rt-0": []} and sampler.why is None
+    assert sampler._rows == {"ascend-6": []} and sampler.why is None
     sampler.close()
 
 
@@ -868,11 +875,14 @@ def test_the_acl_core_owns_its_mapping_and_keeps_the_first_error(tmp_path):
          str(Path(runonce.__file__).with_name("wp_runonce_acl.c")), "-ldl"],
         check=True,
     )
-    env = os.environ | {"LD_LIBRARY_PATH": str(tmp_path)}
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
+    } | {"LD_LIBRARY_PATH": str(tmp_path)}
     done = subprocess.run([str(program)], env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     out = done.stdout
-    assert "open=0 ordinal=0 uuid=ascend-rt-0" in out
+    assert "open=0 ordinal=0 uuid=ascend-0" in out
     # The memset failed with 5 and the free with 9: the caller hears about the 5.
     assert "map_fail=5 msg=aclrtMemset returned 5" in out
     assert "map_retry=0 base_nonzero=1" in out
@@ -883,3 +893,295 @@ def test_the_acl_core_owns_its_mapping_and_keeps_the_first_error(tmp_path):
     assert "unmap=0 base_zero=1" in out
     # The failed map freed what it had allocated, and the final unmap freed the rest.
     assert done.stderr.count("[fake runtime] free") == 2
+
+
+# --- the audit's counterexamples: each one is a fabrication the reader must refuse --
+
+
+def _elf64(functions: list[tuple[str, bytes]]) -> bytes:
+    """A little-endian ELF64 device image whose symbols carry real function bounds."""
+    text = b"".join(body for _name, body in functions)
+    strtab, offsets = b"\0", []
+    for name, _body in functions:
+        offsets.append(len(strtab))
+        strtab += name.encode() + b"\0"
+    shstr, name_offsets = b"\0", []
+    for name in (".text", ".symtab", ".strtab", ".shstrtab"):
+        name_offsets.append(len(shstr))
+        shstr += name.encode() + b"\0"
+    symtab = b"\0" * 24  # the null symbol
+    value = 0
+    for (_name, body), off in zip(functions, offsets, strict=True):
+        symtab += struct.pack("<IBBHQQ", off, 0x12, 0, 1, value, len(body))
+        value += len(body)
+    text_off = 64
+    sym_off = text_off + len(text)
+    str_off = sym_off + len(symtab)
+    shstr_off = str_off + len(strtab)
+    sh_off = (shstr_off + len(shstr) + 7) // 8 * 8
+    headers = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+    for name_off, kind, addr, off, size, entsize in (
+        (name_offsets[0], 1, 0, text_off, len(text), 0),
+        (name_offsets[1], 2, 0, sym_off, len(symtab), 24),
+        (name_offsets[2], 3, 0, str_off, len(strtab), 0),
+        (name_offsets[3], 3, 0, shstr_off, len(shstr), 0),
+    ):
+        headers.append(struct.pack(
+            "<IIQQQQIIQQ", name_off, kind, 0, addr, off, size, 0, 0, 1, entsize,
+        ))
+    header = struct.pack(
+        "<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\0" * 9,
+        1, 0, 1, 0, 0, sh_off, 0, 64, 0, 0, 64, len(headers), 4,
+    )
+    body = text + symtab + strtab + shstr
+    return header + body + b"\0" * (sh_off - 64 - len(body)) + b"".join(headers)
+
+
+def _fake_device(monkeypatch, image: bytes, tmp_path: Path, disasm=None):
+    path = tmp_path / "device.elf"
+    path.write_bytes(image)
+
+    @contextmanager
+    def extract(file, objcopy):
+        yield path
+
+    monkeypatch.setattr(ascend, "_ccec_tool", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(ascend, "_device_elf_path", extract)
+    monkeypatch.setattr(ascend, "_disassemble", lambda device, objdump: disasm or {})
+    return path
+
+
+def test_a_function_without_probes_never_receives_anothers_tags(tmp_path, monkeypatch):
+    """Two functions in one .text; only A holds probes. B must report none."""
+    a = b"".join(struct.pack("<I", 0x07200000 | t) for t in (1, 2, 3))
+    b = struct.pack("<I", 0x02000000) * 6  # no move-immediate word at all
+    _fake_device(monkeypatch, _elf64([("kern_a", a), ("kern_b", b)]), tmp_path)
+    found = {i.name: i for i in Ascend().read_binaries([tmp_path / "libk.so"])}
+    assert set(found) == {"kern_a", "kern_b"}
+    assert {1, 2, 3, 0x80000001, 0x80000002, 0x80000003} <= found["kern_a"].probes
+    assert found["kern_b"].probes == frozenset()
+    # The whole-section scan would have handed B every one of A's tags.
+    assert _scan_tags(a + b) == found["kern_a"].probes
+
+
+def test_unmeasured_resources_are_none_and_occupancy_discloses_them(tmp_path, monkeypatch):
+    """No register/shared metadata in the image: None, never a fabricated 0 == 0."""
+    from weaveprof import checks
+
+    body = struct.pack("<I", 0x07200001)
+    _fake_device(monkeypatch, _elf64([("kern", body)]), tmp_path)
+    (instance,) = Ascend().read_binaries([tmp_path / "libk.so"])
+    assert instance.registers is None and instance.shared is None
+    launch = dc_replace(_timeline(1000), block=(1, 1, 1), dynamic_shared=0)
+    found = checks.occupancy(checks.Evidence(
+        probe=None, plan=None, tolerance=None, warmup=0,
+        original=({}, {}), instrumented=({}, {}), records={"0": launch},
+        platform=P, kernel=(instance, instance),
+    ))
+    assert found.passed
+    assert found.summary["registers"] == {"orig": None, "inst": None}
+    assert found.summary["shared"] == {"orig": None, "inst": None}
+    assert found.summary["resource_evidence"] == {
+        "registers": "not_reported_by_toolchain", "shared": "not_reported_by_toolchain",
+    }
+    # Residency rests on the architecture's own limits, and the summary says so.
+    assert found.summary["limits_applied"]["orig"] == ["ctas", "threads"]
+    assert "not by a measured resource" in found.summary["resource_note"]
+    # A measured zero is a different claim and is still reported as measured.
+    measured = dc_replace(instance, registers=0, shared=0)
+    both = checks.occupancy(checks.Evidence(
+        probe=None, plan=None, tolerance=None, warmup=0,
+        original=({}, {}), instrumented=({}, {}), records={"0": launch},
+        platform=P, kernel=(measured, measured),
+    ))
+    assert both.summary["resource_evidence"] == {
+        "registers": "measured", "shared": "measured",
+    }
+    assert "resource_note" not in both.summary
+
+
+def test_an_unsorted_device_selection_never_swaps_the_cards_power(monkeypatch):
+    """ASCEND_VISIBLE_DEVICES=4,7 with ASCEND_RT_VISIBLE_DEVICES=1,0: ordinal 0 is card 7."""
+    monkeypatch.setattr(ascend, "_dcmi", lambda: None)
+    monkeypatch.setattr(ascend, "_ask", lambda command, **kwargs: None)
+    env = {"ASCEND_VISIBLE_DEVICES": "4,7", "ASCEND_RT_VISIBLE_DEVICES": "1,0"}
+    assert _runtime_devices(env) == [(0, 7, "ascend-7"), (1, 4, "ascend-4")]
+    wide = Ascend().power_sampler(env | {"WEAVEPROF_HW_DEVICES": "all"})
+    assert {o: c for o, c, _u in wide._devices} == {0: 7, 1: 4}
+    assert {u: c for _o, c, u in wide._devices} == {"ascend-7": 7, "ascend-4": 4}
+    wide.close()
+    first = Ascend().power_sampler(env)
+    assert first._devices == [(0, 7, "ascend-7")]
+    first.close()
+    # The identity is the card's, not the ordinal's: two runs on different cards never
+    # share a key, and the collector's own device number travels with it.
+    (identity,) = ascend._device_identities({"ASCEND_VISIBLE_DEVICES": "4,7",
+                                             "ASCEND_RT_VISIBLE_DEVICES": "1"})
+    assert (identity.runtime_ordinal, identity.physical_device_id) == (0, 7)
+    assert identity.collector_device_id == 1 and identity.uuid == "ascend-7"
+
+
+def test_a_pmu_table_the_collection_never_wrote_is_nan_not_zero_percent(tmp_path):
+    dev = _collection(tmp_path)
+    con = sqlite3.connect(dev / "sqlite" / "aicore.db")
+    con.execute("drop table r416")
+    con.commit()
+    con.close()
+    rows = ascend._aic_samples(dev, LO, HI, 10_000_000)
+    assert rows
+    # The cube ratio needs r416 + r417; one of them was never collected, so the ratio
+    # is unknown - a 0.0 here would plot a measured 0% cube utilisation.
+    assert all(math.isnan(v["aic_mac"]) for _t, v in rows)
+    assert all(v["aic_scalar"] == pytest.approx(0.05) for _t, v in rows)
+    assert all(v["aic_mte2"] == pytest.approx(0.1) for _t, v in rows)
+
+
+def test_a_dispatch_outside_the_target_window_is_refused_not_placed():
+    samples = np.zeros(2, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
+    samples["time"] = [110, 300]
+    samples["sm_active_pct"] = [40.0, 90.0]
+    aligned, block = decode.align_hardware(
+        None, (100, 200), samples, "collector", resolution="per_dispatch",
+    )
+    assert block["available"] and block["alignment_confidence"] == "ok"
+    assert aligned["time"].tolist() == [10]
+    assert block["samples_in_window"] == 1 and block["samples_out_of_window"] == 1
+    assert block["curves"]["sm_active_pct"]["peak"] == 40.0
+    # Nothing in the window: not collected, never an empty "ok".
+    none, block2 = decode.align_hardware(
+        None, (100, 200), samples[1:], "collector", resolution="per_dispatch",
+    )
+    assert none is None and not block2["available"] and block2["not_collected"]
+    # Two rows in the window naming different devices: the launch is not identified.
+    amb = np.zeros(2, dtype=[("time", "<i8"), ("device", "<i8"), ("sm_active_pct", "<f8")])
+    amb["time"], amb["device"], amb["sm_active_pct"] = [110, 150], [0, 1], [40.0, 50.0]
+    none3, block3 = decode.align_hardware(
+        None, (100, 200), amb, "collector", resolution="per_dispatch",
+    )
+    assert none3 is None and block3["alignment_confidence"] == "rejected"
+    assert "ambiguous per-dispatch identity" in block3["why"]
+
+
+def test_a_slow_curves_sample_count_never_inherits_the_fast_sensors_grid():
+    from weaveprof.export import figure
+
+    n_fast, n_slow = 2500, 25
+    arr = np.zeros(n_fast, dtype=[
+        ("time", "<i8"), ("memory_bw_pct", "<f8"), ("aic_mac_ratio", "<f8"),
+    ])
+    arr["time"] = np.arange(n_fast, dtype=np.int64) * 100_000  # 10 kHz
+    arr["memory_bw_pct"] = 2.5
+    arr["aic_mac_ratio"] = np.nan
+    arr["aic_mac_ratio"][np.arange(n_slow) * (n_fast // n_slow)] = 50.0  # 100 Hz
+    curves = (
+        SimpleNamespace(name="aic_mac_ratio", label="24 AIC Cube %", short="AIC Cube"),
+        SimpleNamespace(name="memory_bw_pct", label="HBM Bandwidth %", short="HBM R+W"),
+    )
+    prepared = {c.name: c for c in figure._prepare_hardware_curves(arr, curves)}
+    assert prepared["aic_mac_ratio"].sample_count == n_slow
+    assert prepared["memory_bw_pct"].sample_count == n_fast
+    assert prepared["aic_mac_ratio"].sample_rate_hz == pytest.approx(100.0)
+    assert prepared["memory_bw_pct"].sample_rate_hz == pytest.approx(10_000.0)
+
+
+def test_the_hbm_fallback_without_a_clock_table_refuses_a_zero_offset(tmp_path):
+    dev = _collection(tmp_path, qos_value=0.0)
+    (dev / "sqlite" / "time.db").unlink()
+    rows, label = _bandwidth_samples(dev, LO, HI)
+    # The HBM sensor counts on the device clock; without the mapping its samples would
+    # land ~37 s away from the kernel, so they are refused instead of shifted by zero.
+    assert rows == [] and "no device/host clock mapping table" in label
+    assert "not collected" in label
+
+
+def test_the_disassembler_gives_each_function_its_own_instructions():
+    text = (
+        "device.elf:\tfile format elf64-hiipu\n\n"
+        "Disassembly of section .text:\n\n"
+        "0000000000000000 <kern_a>:\n"
+        "       0: 07200001    \tmov\tr0, #1\n"
+        "       4: 40000000    \tcube_mmad\tm0, m1\n"
+        "       8: 02000000    \tadd\tr1, r2\n"
+        "       c: 10000000    \tb\t0x4\n"
+        "0000000000000010 <kern_b>:\n"
+        "      10: 02000000    \tadd\tr1, r2\n"
+    )
+    found = ascend._parse_disassembly(text)
+    assert found["kern_a"][0] == {"mov": 1, "cube_mmad": 1, "add": 1, "b": 1}
+    assert found["kern_b"][0] == {"add": 1}
+    code = found["kern_a"][1]
+    assert [op.mnemonic for op in code] == ["mov", "cube_mmad", "add", "b"]
+    # The backward branch covers 0x4..0xc: those instructions are in a loop.
+    assert [op.in_loop for op in code] == [False, True, True, True]
+    assert found["kern_b"][1][0].in_loop is False
+
+
+def test_a_target_the_disassembler_cannot_decode_reports_no_instructions():
+    text = (
+        "0000000000000000 <kern_a>:\n"
+        "       0: <not available>\n"
+        "       4: <not available>\n"
+    )
+    # A missing decoder is not an empty function: no counts, so the structure check
+    # reports missing evidence rather than comparing two zeroes nobody measured.
+    assert ascend._parse_disassembly(text) == {}
+
+
+def test_an_image_without_function_bounds_yields_no_instance_to_gate_on(tmp_path, monkeypatch):
+    """No symbol table: there is no way to say which function holds a probe, so the
+    reader returns nothing and the structure gate rejects the run instead of guessing
+    one function and handing it the whole section's tags."""
+    image = bytearray(_elf64([("kern", struct.pack("<I", 0x07200001))]))
+    shoff, = struct.unpack_from("<Q", image, 0x28)
+    entsize, _num, strndx = struct.unpack_from("<HHH", image, 0x3A)
+    sh = struct.unpack_from("<IIQQQQIIQQ", image, shoff + strndx * entsize)
+    names = bytes(image[sh[4]:sh[4] + sh[5]]).replace(b".symtab", b".nosym\0")
+    image[sh[4]:sh[4] + sh[5]] = names
+    _fake_device(monkeypatch, bytes(image), tmp_path)
+    assert ascend._elf_functions(bytes(image)) == []
+    assert Ascend().read_binaries([tmp_path / "libk.so"]) == ()
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+def test_the_acl_core_keeps_the_device_the_target_already_chose(tmp_path):
+    data = Path(__file__).parent.parent / "data" / "runonce"
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-o", str(tmp_path / "libascendcl.so"),
+         str(data / "fake_ascendcl.c")],
+        check=True,
+    )
+    program = tmp_path / "try_acl"
+    subprocess.run(
+        ["cc", "-std=gnu99", "-o", str(program), str(data / "try_acl.c"),
+         str(Path(runonce.__file__).with_name("wp_runonce_acl.c")), "-ldl"],
+        check=True,
+    )
+    base = {
+        k: v for k, v in os.environ.items()
+        if k not in ("ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
+    } | {"LD_LIBRARY_PATH": str(tmp_path)}
+
+    def run(extra):
+        done = subprocess.run([str(program)], env=base | extra, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout, done.stderr
+
+    # The target chose card 3: the core must not move the run onto card 0.
+    out, err = run({"WP_FAKE_DEVICE": "3"})
+    assert "open=0 ordinal=3 uuid=ascend-3" in out
+    assert "set_device" not in err
+    # No device chosen yet: the core sets the first one and reports its physical card.
+    out, err = run({"WP_FAKE_DEVICE": "2", "WP_FAKE_GETDEVICE": "1",
+                    "WP_FAKE_GETDEVICE_ONCE": "1"})
+    assert "open=0 ordinal=2 uuid=ascend-2" in out
+    assert "set_device=0" in err
+    # The uuid is the physical card the selection names, never the runtime ordinal:
+    # ordinal 0 of "1,0" over "4,7" is card 7, and the power sampler keys on card 7.
+    out, _err = run({"WP_FAKE_DEVICE": "0", "ASCEND_VISIBLE_DEVICES": "4,7",
+                     "ASCEND_RT_VISIBLE_DEVICES": "1,0"})
+    assert "open=0 ordinal=0 uuid=ascend-7" in out
+    # An ordinal naming no card of the list is unknown, never card 0.
+    out, _err = run({"WP_FAKE_DEVICE": "5", "ASCEND_VISIBLE_DEVICES": "4,7",
+                     "ASCEND_RT_VISIBLE_DEVICES": "0"})
+    assert "open=0 ordinal=5 uuid=ascend-unknown-5" in out
+

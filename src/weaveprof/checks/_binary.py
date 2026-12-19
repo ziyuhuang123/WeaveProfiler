@@ -424,13 +424,23 @@ def _fold_engines(instances: Sequence[Instance], platform: Platform) -> list[Ins
                 instructions[name] = instructions.get(name, 0) + n
         kept.append(Instance(
             file=file, name=base, arch=arch,
-            registers=max(p.registers for p in parts),
-            shared=max(p.shared for p in parts),
+            registers=_max_known(p.registers for p in parts),
+            shared=_max_known(p.shared for p in parts),
             instructions=instructions,
             probes=frozenset().union(*(p.probes for p in parts)),
             code=tuple(op for p in parts for op in p.code),
         ))
     return kept
+
+
+def _max_known(values) -> int | None:
+    """The strictest limit the engines really reported; None when none reported one.
+
+    An unmeasured resource is not a zero: folding it into a max would let an engine
+    that reported nothing pass as an engine that uses nothing.
+    """
+    known = [v for v in values if v is not None]
+    return max(known) if known else None
 
 
 def _tag(site) -> int:
@@ -723,9 +733,18 @@ def structure(evidence: Evidence) -> _Found:
         if row["orig"] != row["inst"]
     }
     warnings: list[str] = []
+    # What the binary reader really decoded, said plainly: a parity number computed
+    # from two empty readings is not a measurement, and a reader must not read it as one.
+    decoded = (bool(original.instructions), bool(instrumented.instructions))
+    instruction_evidence = (
+        "disassembled" if all(decoded)
+        else "unavailable" if not any(decoded)
+        else "one_build_only"
+    )
     if coverage == "none":
         warnings.append(
-            "no platform main instructions found in either build (coverage=none); "
+            "no platform main instructions were decoded from either build "
+            f"(coverage=none, instruction_evidence={instruction_evidence}); "
             "structural parity did not constrain scalar computation"
         )
     if sync_changes:
@@ -735,6 +754,7 @@ def structure(evidence: Evidence) -> _Found:
         warnings.append(f"synchronization instruction counts changed between builds: {changed}")
     summary: dict[str, Any] = {
         "coverage": coverage,
+        "instruction_evidence": instruction_evidence,
         "main_instructions": {
             "orig": orig_main,
             "inst": inst_main,
@@ -761,6 +781,20 @@ def structure(evidence: Evidence) -> _Found:
         for name, (o, i) in counts.items()
         if o != i
     ]
+    if instruction_evidence == "one_build_only":
+        # Comparing a decoded build against an undecoded one would read every instruction
+        # of the decoded side as an addition the probes made. That is not a measurement.
+        problems.append(_problem(
+            Check.STRUCTURE,
+            "only one of the two builds could be disassembled, so the instruction counts "
+            "are not comparable: structural parity is unverified",
+            Action.NONE,
+            "user",
+            measured={
+                "original_decoded": decoded[0],
+                "instrumented_decoded": decoded[1],
+            },
+        ))
     then = (
         "Tell the user which main instructions the probes changed: the instrumented "
         "kernel is not the same computation, and moving probes is the user's call."
@@ -789,18 +823,45 @@ def occupancy(evidence: Evidence) -> _Found:
     block, dynamic = launch.block, launch.dynamic_shared
     threads = block[0] * block[1] * block[2]
     fits = [
-        _fits(evidence.platform, threads, k.registers, k.shared + dynamic)
+        _fits(
+            evidence.platform, threads, k.registers,
+            k.shared + dynamic if k.shared is not None else None,
+        )
         for k in (original, instrumented)
     ]
     before, after = (min(f.values()) for f in fits)
     used = {w: (getattr(original, w), getattr(instrumented, w)) for w in ("registers", "shared")}
+    # A resource the toolchain never reported is not a measured zero. Occupancy then
+    # rests on the architecture's own residency limits (threads and CTAs per unit), and
+    # the summary says which limits were measured and which were not.
+    evidence_kind = {
+        w: (
+            "measured" if o is not None and i is not None
+            else "not_reported_by_toolchain"
+        )
+        for w, (o, i) in used.items()
+    }
     summary = {
         "ctas_per_sm": {"orig": before, "inst": after},
         **{w: {"orig": o, "inst": i} for w, (o, i) in used.items()},
         "dynamic_shared": dynamic,
+        "resource_evidence": evidence_kind,
+        "limits_applied": {
+            "orig": sorted(fits[0]), "inst": sorted(fits[1]),
+        },
     }
-    # The counts are exact: fewer is fewer, and it is what grew.
-    grew = [(w, o, i) for w, (o, i) in used.items() if i > o] if after < before else []
+    if any(kind != "measured" for kind in evidence_kind.values()):
+        summary["resource_note"] = (
+            "the compiled image reports no per-thread register allocation or on-chip "
+            "memory reservation for this architecture; residency is bounded by the "
+            "device description's thread and CTA limits, not by a measured resource"
+        )
+    # The counts are exact: fewer is fewer, and it is what grew. An unmeasured resource
+    # is never compared as if it were zero.
+    grew = [
+        (w, o, i) for w, (o, i) in used.items()
+        if o is not None and i is not None and i > o
+    ] if after < before else []
     problems = [
         _problem(
             Check.OCCUPANCY,
@@ -826,16 +887,26 @@ _OCCUPANCY_NEXT = (
 )
 
 
-def _fits(platform: Platform, threads: int, registers: int, shared: int) -> dict[str, int]:
-    """How many CTAs fit on one compute unit, by each limit."""
+def _fits(
+    platform: Platform, threads: int, registers: int | None, shared: int | None
+) -> dict[str, int]:
+    """How many CTAs fit on one compute unit, by each limit that was really measured.
+
+    A resource the toolchain did not report contributes no limit: inventing a zero for
+    it would claim the unit is unbounded by it, which is a different statement from
+    "this image does not say". The thread and CTA limits always apply.
+    """
     unit, warp = platform.unit, platform.warp_size
     warps = ceil(threads / warp)
-    per_warp = ceil(registers * warp / unit.register_unit) * unit.register_unit
-    per_cta = ceil((shared + unit.shared_reserved) / unit.shared_unit) * unit.shared_unit
-    return {
+    limits = {
         "threads": unit.threads // (warps * warp),
         "ctas": unit.ctas,
-        "registers": (unit.registers // per_warp) // warps if per_warp else unit.ctas,
-        # A CTA that reserves no shared memory is not bounded by it: the cap is the unit's.
-        "shared": unit.shared // per_cta if per_cta else unit.ctas,
     }
+    if registers is not None:
+        per_warp = ceil(registers * warp / unit.register_unit) * unit.register_unit
+        limits["registers"] = (unit.registers // per_warp) // warps if per_warp else unit.ctas
+    if shared is not None:
+        per_cta = ceil((shared + unit.shared_reserved) / unit.shared_unit) * unit.shared_unit
+        # A CTA that reserves no shared memory is not bounded by it: the cap is the unit's.
+        limits["shared"] = unit.shared // per_cta if per_cta else unit.ctas
+    return limits

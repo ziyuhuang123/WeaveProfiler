@@ -203,7 +203,6 @@ def _prepare_hardware_curves(
     use_mask = in_win if in_win.any() else np.ones(len(times_us), dtype=bool)
     plot_times = times_us[use_mask]
     win_cols = {n: np.asarray(samples[n], dtype=np.float64)[use_mask] for n in names}
-    window_sample_count = int(len(plot_times))
 
     prepared: list[tuple[int, PlottedCurve]] = []
     for idx, name in enumerate(names):
@@ -227,7 +226,7 @@ def _prepare_hardware_curves(
             PlottedCurve(
                 name=name, label=label, short=short, times_us=disp_t, values=disp_v,
                 color=color, linestyle=ls, linewidth=lw,
-                peak=peak, mean=mean, sample_count=window_sample_count,
+                peak=peak, mean=mean, sample_count=int(finite_mask.sum()),
                 markers_only=markers_only,
                 sample_rate_hz=_measured_rate_hz(curve_times),
             ),

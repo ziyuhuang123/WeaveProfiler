@@ -26,8 +26,6 @@
     {"name": "aic_mac_ratio", "metrics": ["aic_mac"], "scale": 100.0, "label": "24 AIC Cube %", "short": "AIC Cube"},
     {"name": "aiv_vec_ratio", "metrics": ["aiv_vec"], "scale": 100.0, "label": "48 AIV Vector %", "short": "AIV Vector"},
     {"name": "memory_bw_pct", "metrics": ["memory_bw_gbps"], "scale": 0.0625, "label": "HBM Bandwidth (R+W) % of 1600 GB/s", "short": "HBM R+W"},
-    {"name": "aic_mte2_ratio", "metrics": ["aic_mte2"], "scale": 100.0, "label": "AIC MTE2 (GM->L1) %", "short": "AIC MTE2"},
-    {"name": "aiv_mte2_ratio", "metrics": ["aiv_mte2"], "scale": 100.0, "label": "AIV MTE2 (GM->UB) %", "short": "AIV MTE2"},
     {"name": "sm_clock_mhz", "metrics": ["aicore_mhz"], "scale": 1.0, "unit": "mhz", "label": "AI Core Clock (MHz)", "short": "AI Core Clock"},
     {"name": "sm_clock_max_mhz", "metrics": ["aicore_max_mhz"], "scale": 1.0, "unit": "mhz", "reference": true, "label": "AI Core Boost (MHz)", "short": "Boost"}
   ],

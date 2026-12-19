@@ -91,6 +91,40 @@ static void note(int rc, const char *format, ...) {
         if (rc_ != 0) { note(rc_, #fn " returned %d", rc_); return g_rc; }   \
     } while (0)
 
+/* The n-th comma/space separated number of a list, or -1 when it has no n-th entry. */
+static int nth_number(const char *text, int n) {
+    if (!text || n < 0) return -1;
+    int index = 0;
+    const char *p = text;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n') p++;
+        if (!*p) break;
+        char *end = NULL;
+        long value = strtol(p, &end, 10);
+        if (end == p) return -1;
+        if (index == n) return (int)value;
+        index++;
+        p = end;
+    }
+    return -1;
+}
+
+/* The physical card a runtime ordinal names. ASCEND_VISIBLE_DEVICES is the container's
+ * card list and ASCEND_RT_VISIBLE_DEVICES selects from it BY POSITION, so ordinal n is
+ * card visible[selected[n]]. Reading the two the other way round swaps the cards under
+ * an unsorted selection (1,0 over 4,7). With no card list the runtime numbers the
+ * physical cards themselves. -1 means the ordinal names no card: never card 0.
+ * This is the same mapping the engine's device identity and power sampler use, so the
+ * uuid written here matches the card the power samples are keyed on. */
+static int physical_card(int ordinal) {
+    const char *visible = getenv("ASCEND_VISIBLE_DEVICES");
+    const char *selected = getenv("ASCEND_RT_VISIBLE_DEVICES");
+    if (!visible || !*visible) return ordinal;
+    int logical = (selected && *selected) ? nth_number(selected, ordinal) : ordinal;
+    if (logical < 0) return -1;
+    return nth_number(visible, logical);
+}
+
 const char *wp_error(void) { return g_err; }
 
 int wp_open(int *ordinal, char *uuid, char *bus) {
@@ -111,16 +145,25 @@ int wp_open(int *ordinal, char *uuid, char *bus) {
         note(init_rc, "aclInit returned %d", init_rc);
         return g_rc;
     }
-    /* aclrtSetDevice establishes the device's default context, which the host
-     * launcher shares; no separate context is created here. */
-    int rc = p_aclrtSetDevice(0);
-    if (rc != 0) { note(rc, "aclrtSetDevice returned %d", rc); return g_rc; }
+    /* Keep the device the target already chose. Setting device 0 unconditionally
+     * would move a run that selected another card onto card 0, and two processes
+     * sharing the runtime would fight over the same context. Only when no device is
+     * set yet does this core take the first one the runtime can see; aclrtSetDevice
+     * then establishes the default context the host launcher shares. */
     int32_t dev = 0;
-    rc = p_aclrtGetDevice(&dev);
-    if (rc != 0) { note(rc, "aclrtGetDevice returned %d", rc); return g_rc; }
+    int rc = p_aclrtGetDevice(&dev);
+    if (rc != 0 || dev < 0) {
+        rc = p_aclrtSetDevice(0);
+        if (rc != 0) { note(rc, "aclrtSetDevice returned %d", rc); return g_rc; }
+        rc = p_aclrtGetDevice(&dev);
+        if (rc != 0) { note(rc, "aclrtGetDevice returned %d", rc); return g_rc; }
+    }
     *ordinal = (int)dev;
-    /* Stable per-runtime-device id; the platform's power sampler keys on it. */
-    snprintf(uuid, 33, "ascend-rt-%d", (int)dev);
+    /* The card's physical identity, never the per-process ordinal: two runs on
+     * different cards both call their first card 0. */
+    int card = physical_card((int)dev);
+    if (card >= 0) snprintf(uuid, 33, "ascend-%d", card);
+    else snprintf(uuid, 33, "ascend-unknown-%d", (int)dev);
     bus[0] = 0;
     g_owner = getpid();
     g_opened = 1;

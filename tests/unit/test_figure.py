@@ -3159,8 +3159,8 @@ def test_multi_wait_palette_separates_adjacent_waiting_stages_with_neutral_tones
 
 def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth_draw(tmp_path):
     """Verifies three precision invariants:
-    (1) Alternating-NaN rows inside span report exact finite-row count (`3 samples`), while each
-        curve's peak/mean uses only its own finite values;
+    (1) Alternating-NaN rows inside span: each curve reports its OWN finite-point count
+        (`2 samples`), never the grid's row count, while peak/mean use its finite values;
     (2) A column that is all-NaN inside `span=(0, 100)` but has a finite value `99` at `100.001 us`
         is skipped rather than leaking out-of-window values back into Panel A or the summary card;
     (3) Explicit `(0, 20, 0)` zero-depth segments skip depth bar fill and `"0"` labels while still
@@ -3172,7 +3172,7 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
     import matplotlib.figure as mpl_fig
     from matplotlib.collections import PathCollection
 
-    # 1. Three rows at 0, 50, 100 us: tensor & dram each miss 1 distinct row -> 3 finite rows!
+    # 1. Three rows at 0, 50, 100 us: tensor & dram each miss 1 distinct row -> 2 points each.
     hw_alt = np.zeros(
         3, dtype=[("time", "<i8"), ("tensor_active_pct", "<f8"), ("memory_bw_pct", "<f8")]
     )
@@ -3186,8 +3186,8 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
     prep_alt = {
         c.name: c for c in figure._prepare_hardware_curves(hw_alt, curves, span=(0.0, 100.0))
     }
-    assert prep_alt["tensor_active_pct"].sample_count == 3
-    assert prep_alt["memory_bw_pct"].sample_count == 3
+    assert prep_alt["tensor_active_pct"].sample_count == 2
+    assert prep_alt["memory_bw_pct"].sample_count == 2
     assert prep_alt["tensor_active_pct"].peak == pytest.approx(70.0)
     assert prep_alt["tensor_active_pct"].mean == pytest.approx(60.0)
     assert prep_alt["memory_bw_pct"].peak == pytest.approx(50.0)
@@ -3217,12 +3217,12 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
         hardware=hw_alt, curves=curves, hw_freq_hz=20_000,
     )
     card_alt = " | ".join(info_alt["hw_card_texts"])
-    assert "3 samples" in card_alt
+    assert "2 samples" in card_alt
     assert "Tensor Active: peak 70.0%, mean 60.0%" in card_alt
     assert "DRAM BW: peak 50.0%, mean 40.0%" in card_alt
 
-    # 1b. Three rows in span with middle row completely NaN across all columns -> still 3 samples
-    #     (matching decode.py samples_in_window), while peak/mean compute over finite values only.
+    # 1b. Three rows in span with the middle row NaN across all columns: each curve still
+    #     counts only its own 2 measured points, while peak/mean use those finite values.
     hw_mid_nan = np.zeros(
         3, dtype=[("time", "<i8"), ("tensor_active_pct", "<f8"), ("memory_bw_pct", "<f8")]
     )
@@ -3232,8 +3232,8 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
     prep_mid = {
         c.name: c for c in figure._prepare_hardware_curves(hw_mid_nan, curves, span=(0.0, 100.0))
     }
-    assert prep_mid["tensor_active_pct"].sample_count == 3
-    assert prep_mid["memory_bw_pct"].sample_count == 3
+    assert prep_mid["tensor_active_pct"].sample_count == 2
+    assert prep_mid["memory_bw_pct"].sample_count == 2
     assert prep_mid["tensor_active_pct"].peak == pytest.approx(80.0)
     assert prep_mid["tensor_active_pct"].mean == pytest.approx(60.0)
     assert prep_mid["memory_bw_pct"].peak == pytest.approx(60.0)
@@ -3243,7 +3243,7 @@ def test_hardware_window_mask_alternating_nans_out_of_window_skip_and_zero_depth
         hardware=hw_mid_nan, curves=curves, hw_freq_hz=20_000,
     )
     card_mid = " | ".join(info_mid["hw_card_texts"])
-    assert "3 samples" in card_mid
+    assert "2 samples" in card_mid
     assert "Tensor Active: peak 80.0%, mean 60.0%" in card_mid
     assert "DRAM BW: peak 60.0%, mean 40.0%" in card_mid
 

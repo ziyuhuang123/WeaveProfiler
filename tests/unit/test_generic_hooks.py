@@ -125,15 +125,16 @@ def test_folding_never_merges_two_kernels_that_are_not_one_computation():
 
 def test_per_dispatch_metrics_are_placed_without_inventing_a_time_series():
     samples = np.zeros(2, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
-    samples["time"] = [1_000_000, 3_000_000]
+    samples["time"] = [1_000_000, 1_500_000]
     samples["sm_active_pct"] = [40.0, 60.0]
     aligned, block = decode.align_hardware(
         None, (1_000_000, 2_000_000), samples, "collector", resolution="per_dispatch",
     )
     assert block["available"] and block["resolution"] == "per_dispatch"
-    assert aligned["time"].tolist() == [0, 2_000_000]
+    assert aligned["time"].tolist() == [0, 500_000]
     assert block["curves"]["sm_active_pct"]["peak"] == 60.0
     assert block["samples_in_window"] == 2
+    assert block["samples_out_of_window"] == 0
 
 
 def test_per_dispatch_without_a_trace_window_says_so_instead_of_guessing():

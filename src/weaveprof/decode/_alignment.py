@@ -47,16 +47,22 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
     return float(np.median(positive)) if len(positive) else None
 
 
+_PER_DISPATCH_IDENTITY = ("device", "dispatch_id")
+
+
 def _align_per_dispatch(
     window_ns: tuple[int, int] | None,
     samples: np.ndarray | None,
     block: dict[str, Any],
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
-    """Place one aggregate metric row per kernel dispatch on the records' axis.
+    """Place the per-dispatch rows that really belong to the profiled launch.
 
     A per-dispatch collector reports each launch's utilization as a single summary row,
-    not a high-frequency time series. The rows are moved onto the records' clock (ns from
-    the kernel start) and kept discrete; nothing is interpolated into a fake curve.
+    not a high-frequency time series. Only rows inside the target window are this
+    launch's: a row outside it measures another launch and is refused, never moved onto
+    this kernel's axis. Rows that disagree about which device or dispatch they name are
+    ambiguous and refused as a whole. What is kept stays discrete; nothing is
+    interpolated into a fake curve.
     """
     block["resolution"] = "per_dispatch"
     if samples is None or not len(samples):
@@ -65,10 +71,36 @@ def _align_per_dispatch(
     if window_ns is None:
         block["why"] = "the profiled launch is not in the collector's trace"
         return None, block
-    start, _end = window_ns
-    aligned = samples.copy()
-    aligned["time"] = np.asarray(samples["time"], dtype=np.int64) - int(start)
-    curve_names = [n for n in (samples.dtype.names or ()) if n != "time"]
+    start, end = int(window_ns[0]), int(window_ns[1])
+    times = np.asarray(samples["time"], dtype=np.int64)
+    inside = (times >= start) & (times <= end)
+    block["samples_total"] = int(len(times))
+    block["samples_out_of_window"] = int((~inside).sum())
+    if not inside.any():
+        block["why"] = (
+            f"not collected: none of the {len(times)} per-dispatch rows falls in the "
+            f"kernel's window ({start} to {end} ns on the collector's clock)"
+        )
+        block["samples_in_window"] = 0
+        block["not_collected"] = True
+        return None, block
+    kept = samples[inside]
+    names = samples.dtype.names or ()
+    for column in _PER_DISPATCH_IDENTITY:
+        if column not in names:
+            continue
+        values = sorted({int(v) for v in kept[column].tolist()})
+        if len(values) != 1:
+            block["why"] = (
+                f"ambiguous per-dispatch identity: the {len(values)} rows in the window "
+                f"name different {column} values {values}: the launch is not identified"
+            )
+            block["alignment_confidence"] = "rejected"
+            return None, block
+        block[column] = values[0]
+    aligned = kept.copy()
+    aligned["time"] = times[inside] - start
+    curve_names = [n for n in names if n != "time" and n not in _PER_DISPATCH_IDENTITY]
     if not curve_names or not any(np.isfinite(aligned[n]).any() for n in curve_names):
         block["why"] = "not collected: per-dispatch metric values are all NaN"
         block["not_collected"] = True

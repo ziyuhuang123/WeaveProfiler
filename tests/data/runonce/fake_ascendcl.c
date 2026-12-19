@@ -12,8 +12,20 @@ static int rc_of(const char *name) {
 }
 
 int aclInit(const char *config) { (void)config; return rc_of("WP_FAKE_INIT"); }
-int aclrtSetDevice(int32_t device) { (void)device; return rc_of("WP_FAKE_SETDEVICE"); }
-int aclrtGetDevice(int32_t *device) { *device = 0; return rc_of("WP_FAKE_GETDEVICE"); }
+int aclrtSetDevice(int32_t device) {
+    fprintf(stderr, "[fake runtime] set_device=%d\n", (int)device);
+    return rc_of("WP_FAKE_SETDEVICE");
+}
+int aclrtGetDevice(int32_t *device) {
+    static int calls;
+    calls++;
+    /* WP_FAKE_DEVICE is the device the target already chose (0 by default). */
+    *device = (int32_t)rc_of("WP_FAKE_DEVICE");
+    /* WP_FAKE_GETDEVICE_ONCE fails only the first call, so a test can watch the core
+     * fall back to setting a device when none is chosen yet. */
+    if (getenv("WP_FAKE_GETDEVICE_ONCE") && calls > 1) return 0;
+    return rc_of("WP_FAKE_GETDEVICE");
+}
 int aclrtSynchronizeDevice(void) { return rc_of("WP_FAKE_SYNC"); }
 
 int aclrtMalloc(void **pointer, size_t bytes, int policy) {

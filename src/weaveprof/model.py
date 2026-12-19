@@ -209,8 +209,10 @@ class Instance:
     file: Path
     name: str  # the full name the compiled file and the collector's trace use
     arch: str | None  # the architecture this code is for; None if the file does not say
-    registers: int  # per thread
-    shared: int  # static shared memory per CTA, in bytes; what the launch adds is not in it
+    registers: int | None  # per thread; None when the toolchain reports no allocation
+    # Static shared memory per CTA, in bytes; what the launch adds is not in it. None
+    # when the toolchain reports no reservation - never a 0 standing in for "unmeasured".
+    shared: int | None
     instructions: dict[str, int]  # how many of each instruction, by mnemonic without modifiers
     probes: frozenset[int]  # the tags its probes store (empty in a build without probes)
     # Every instruction, in order, as far as the spill flags need it. Empty when the
