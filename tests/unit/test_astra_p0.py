@@ -553,17 +553,21 @@ def test_panel_c_unfolds_all_32_warps_of_a_single_cta():
     assert "concurrent CTAs" not in panel.title and "Lane " not in panel.title
 
 
-def test_panel_c_thirty_serial_one_warp_ctas_unfold_one_steady_cta_not_one_packed_row():
-    """Multi-wave is decided before the row budget: never merge 30 serial CTAs into one row."""
+def test_panel_c_thirty_serial_one_warp_ctas_draw_all_on_one_warp_row():
+    """Serial waves share the real warp row in time: all 30 CTAs are drawn across the
+    full window, never hidden behind one representative and never packed/aliased."""
     tl = _cta_timeline([(i * 1_000, 1_000, 0, 1) for i in range(30)])
     panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
-    assert panel.folded is False and panel.panel_cta is not None
-    assert 0 < panel.panel_cta < 29  # warm-up and tail waves are excluded
-    assert panel.cta_count == 1
+    assert panel.folded is False and panel.panel_cta is None
+    assert panel.cta_count == 30
     assert len(panel.rows) == 1 and panel.rows[0].startswith("W00")
-    assert "CTA 1+" not in panel.rows[0] and "CTA 1+" not in panel.title
-    assert f"CTA {panel.panel_cta}" in panel.title
-    assert f"steady-state CTA {panel.panel_cta} of 30 on this SM" in panel.x_label
+    assert "CTA 1+" not in panel.rows[0] and "Lane " not in panel.title
+    assert "(C) SM 0 — 30 CTAs, 1 warp" in panel.title
+    assert "not drawn" not in panel.x_label
+    bars = panel.bars[panel.bars["kind"] >= 0]
+    assert len(bars) == 30
+    assert float(bars["start"].min()) == 0.0
+    assert float(bars["end"].max()) == 30.0
 
 
 def test_panel_c_two_true_concurrent_ctas_still_fold_one_summary_row_each():
@@ -769,8 +773,10 @@ def test_two_asymmetric_waves_pick_the_true_median_duration_cta():
     on_sm["cta"] = [0, 1, 2]
     assert figure._cta_waves(on_sm, [0, 1, 2]) == [[0], [1, 2]]
     assert figure._representative_cta(on_sm, None) == (2, "median-duration CTA")
-    # Multi-wave is decided before the warp-row budget: 3 CTAs over 2 places unfold one.
-    assert figure._panel_c_single_cta(on_sm, 2, 1, None) == (2, "median-duration CTA")
+    # 2 places x 1 warp fit the row budget: every CTA is drawn, no anchor needed.
+    assert figure._panel_c_single_cta(on_sm, 2, 1, None) == (None, None)
+    # Extreme concurrency (2 places x 32 warps > 24) anchors the chain on the median CTA.
+    assert figure._panel_c_single_cta(on_sm, 2, 32, None) == (2, "median-duration CTA")
 
 
 # --- Astra #3 closeout B1/B2/B3: read guards, global inode identity, concrete devices ---

@@ -2,9 +2,9 @@
 
 Responsible for: one static publication-grade multi-panel picture combining aligned
 hardware utilization curves (Panel A), an exact per-SM concurrency strip plus
-role-balanced dominant-stage waterfall (Panel B), a representative SM warp or single-CTA
-timeline (Panel C), and a deterministic micro-zoom view (Panel D), plus a compact bottom
-hardware summary card.
+role-balanced dominant-stage waterfall (Panel B), a representative physical core's
+full-life warp timeline (Panel C), and a deterministic single-CTA micro-zoom view
+(Panel D), plus a compact bottom hardware summary card.
 Not responsible for: choosing which SM and CTA to enlarge (the package) or defining
 hardware vendor details (passed in via duck-typed metadata).
 
@@ -225,16 +225,22 @@ from weaveprof.model import (
 
 
 def _cache_chosen() -> None:
-    """Point the drawing library's font cache into the engine's own directory."""
+    """Point the drawing stack's font caches into the engine's own directory.
+
+    Both levers are set before the drawing library is imported: `MPLCONFIGDIR` for its
+    own font cache, and `XDG_CACHE_HOME` for the system font cache (fontconfig) loaded
+    underneath it, which otherwise lands in `$HOME/.cache` on the first render.
+    """
     os.environ.setdefault("MPLCONFIGDIR", str(paths.drawing_cache()))
+    os.environ.setdefault("XDG_CACHE_HOME", str(paths.drawing_cache()))
 
 
 def _concurrent_cta_summary(on_sm: np.ndarray, places: int) -> bool:
     """Whether Panel C may summarise one row per CTA: only CTAs that all run at once.
 
     One CTA is not a concurrency summary - its real warps are the whole picture. Several
-    waves on one SM, or more CTAs than there are rows for, are drawn as one representative
-    CTA's real warps instead: a packed row hides which warp did what.
+    waves on one SM are drawn as real warp rows across time instead: a packed row hides
+    which warp did what.
     """
     return places == len(on_sm) and 2 <= len(on_sm) <= PANEL_C_PER_CTA_MAX
 
@@ -294,19 +300,65 @@ def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, s
 def _panel_c_single_cta(
     on_sm: np.ndarray, places: int, n: int, zoom_cta: int | None
 ) -> tuple[int | None, str | None]:
-    """The one CTA Panel C draws warp by warp and why, or `(None, None)` for the whole SM.
+    """The anchor CTA of the serial chain Panel C draws in extreme concurrency, or
+    `(None, None)` to draw every CTA of the SM.
 
-    More CTAs than concurrent places means several waves, and several waves share rows:
-    that is decided before the row budget, so thirty serial one-warp CTAs are never
-    packed into one row just because thirty rows would have fit.
+    Panel C is the physical core's whole-life view, so every CTA is drawn whenever the
+    rows fit: one serial place (successive waves share the warp rows in time) or up to
+    PANEL_C_FOLD_THRESHOLD concurrent warp rows. Only beyond that row budget does the
+    view fall back to the full-duration serial chain through one representative CTA;
+    genuinely concurrent CTAs within PANEL_C_PER_CTA_MAX keep their folded per-CTA rows.
     """
     if len(on_sm) <= 1:
         return None, None
-    if len(on_sm) > places:
-        return _representative_cta(on_sm, zoom_cta)
-    if places * n <= PANEL_C_FOLD_THRESHOLD or _concurrent_cta_summary(on_sm, places):
+    if places <= 1 or places * n <= PANEL_C_FOLD_THRESHOLD:
+        return None, None
+    if _concurrent_cta_summary(on_sm, places):
         return None, None
     return _representative_cta(on_sm, zoom_cta)
+
+
+def _panel_c_serial_chain(
+    on_sm: np.ndarray, place: np.ndarray, representative: int, window: tuple[float, float]
+) -> list[int]:
+    """Indices of the full-duration serial CTA chain drawn in extreme concurrency.
+
+    The backbone is the representative CTA's whole place chain (mutually non-overlapping
+    by construction); any stretch of the window it leaves uncovered is filled with CTAs
+    of other places that fit inside it, earliest first, so a concurrency tail never
+    leaves the core's life blank. The result stays one non-overlapping chain.
+    """
+    starts = [float(s) / 1e3 for s in on_sm["start"]]
+    ends = [float(e) / 1e3 for e in on_sm["end"]]
+    ctas = [int(c) for c in on_sm["cta"]]
+    rep_place = int(place[ctas.index(representative)])
+    chosen = sorted(
+        (i for i in range(len(on_sm)) if int(place[i]) == rep_place),
+        key=lambda i: (starts[i], ends[i], ctas[i]),
+    )
+    taken = set(chosen)
+    gaps: list[tuple[float, float]] = []
+    cursor = float(window[0])
+    for i in chosen:
+        if starts[i] > cursor:
+            gaps.append((cursor, starts[i]))
+        cursor = max(cursor, ends[i])
+    if cursor < float(window[1]):
+        gaps.append((cursor, float(window[1])))
+    for g_s, g_e in gaps:
+        if g_e <= g_s:
+            continue
+        cursor = g_s
+        for i in sorted(
+            (j for j in range(len(on_sm)) if j not in taken),
+            key=lambda j: (starts[j], ends[j], ctas[j]),
+        ):
+            if starts[i] >= cursor and ends[i] <= g_e:
+                chosen.append(i)
+                taken.add(i)
+                cursor = ends[i]
+    chosen.sort(key=lambda i: (starts[i], ends[i], ctas[i]))
+    return chosen
 
 
 def _measure_plot_width_px(
@@ -324,7 +376,11 @@ def _measure_plot_width_px(
     n = timeline.warps_per_cta
     single, _ = _panel_c_single_cta(on_sm, places, n, None)
     if single is not None:
-        on_sm = on_sm[on_sm["cta"] == single]
+        window = (
+            float(timeline.warps["start"].min()) / 1e3,
+            float(timeline.warps["end"].max()) / 1e3,
+        )
+        on_sm = on_sm[_panel_c_serial_chain(on_sm, place, single, window)]
         place = _places(on_sm["start"], on_sm["end"])
         places = int(place.max()) + 1 if len(place) else 0
     if (
@@ -498,6 +554,9 @@ def _build_figure_metadata(
         elif panel_c.cta_count == 1:
             c_scope = "single_cta"
             c_cta = _panel_c_cta(panel_c, shown)
+        elif panel_c.panel_cta is not None:
+            c_scope = "serial_chain_on_sm"
+            c_cta = int(panel_c.panel_cta)
         else:
             c_scope = "all_ctas_on_sm"
             c_cta = int(shown.ctas[0]) if shown.ctas else None
@@ -731,7 +790,8 @@ def _one_sm(
     async_analysis: "_AsyncAnalysis | None" = None,
     zoom_reason: str | None = None,
 ) -> Panel:
-    """Panel C: every warp on a representative SM, one real CTA, or concurrent CTA rows."""
+    """Panel C: the representative SM's whole life - every CTA on real warp rows, folded
+    per-CTA rows when truly concurrent, or one full-duration serial CTA chain."""
     on_sm = ctas[ctas["sm"] == sm]
     place = _places(on_sm["start"], on_sm["end"])
     n = timeline.warps_per_cta
@@ -739,7 +799,7 @@ def _one_sm(
     n_ctas_on_sm = int(len(on_sm))
     representative, rep_reason = _panel_c_single_cta(on_sm, places, n, zoom_cta)
     if representative is not None:
-        on_sm = on_sm[on_sm["cta"] == representative]
+        on_sm = on_sm[_panel_c_serial_chain(on_sm, place, representative, window)]
         place = _places(on_sm["start"], on_sm["end"])
         places = int(place.max()) + 1 if len(place) else 0
     folded = (
@@ -867,17 +927,25 @@ def _one_sm(
                 async_rail_spans_all.append((p * n + w_ok, cs, ce))
 
     role_summary = _format_role_summary(unique_roles)
+    warp_word = "warp" if n == 1 else "warps"
     if len(on_sm) == 0:
         title = f"(C) SM {sm} — idle (0 CTAs)"
     elif len(on_sm) == 1:
         title = f"(C) SM {sm} · CTA {int(on_sm['cta'][0])} — {n} warps{role_summary}"
-    elif places >= 2:
-        desc = f"{len(on_sm)} concurrent CTAs" if len(on_sm) == places else (
-            f"{len(on_sm)} CTAs (peak {places} concurrent)"
+    elif representative is not None:
+        title = (
+            f"(C) SM {sm} — serial chain through CTA {representative} "
+            f"({len(on_sm)} CTAs, {n} {warp_word}){role_summary}"
         )
-        title = f"(C) SM {sm} — {desc} ({places} × {n} warps){role_summary}"
+    elif places >= 2:
+        desc = (
+            f"{len(on_sm)} concurrent CTAs ({places} × {n} {warp_word})"
+            if len(on_sm) == places
+            else f"{len(on_sm)} CTAs (up to {places} concurrent × {n} {warp_word})"
+        )
+        title = f"(C) SM {sm} — {desc}{role_summary}"
     else:
-        title = f"(C) SM {sm} — {len(on_sm)} CTAs, {n} warps{role_summary}"
+        title = f"(C) SM {sm} — {len(on_sm)} CTAs, {n} {warp_word}{role_summary}"
     if any(d > 0 for s in strips for _, _, d in s.segments):
         title += " · async depth & issue pins"
     elif strips:
@@ -897,8 +965,8 @@ def _one_sm(
             else (rep_reason or "selected CTA")
         )
         x_label += (
-            f"; {why} {representative} of {n_ctas_on_sm} on this SM, "
-            "the other CTAs are not drawn"
+            f"; full-duration serial CTA chain through {why} {representative} "
+            f"of {n_ctas_on_sm} on this SM (other concurrent chains: all-SM waterfall above)"
         )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=window, kind="warps",

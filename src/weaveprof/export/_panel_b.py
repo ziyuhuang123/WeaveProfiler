@@ -126,7 +126,7 @@ class Panel:
     n_slots: int = 1
     slot_size: int = 0
     panel_sm: int | None = None
-    panel_cta: int | None = None  # the CTA actually drawn, when it is not the requested one
+    panel_cta: int | None = None  # the single CTA drawn, or the serial chain's anchor CTA
     cta_count: int = 0
     row_roles: tuple[str, ...] = ()
     async_rail_spans: tuple[tuple[int, float, float], ...] = ()
