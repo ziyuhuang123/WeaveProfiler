@@ -1361,6 +1361,9 @@ class _Call:
                 gpu_labels=gpu_labels,
                 gpu_windows_ns=gpu_windows_ns,
                 same_execution=same_execution,
+                unit_name=platform.unit_name,
+                lane_group_name=platform.lane_group_name,
+                hardware_resolution=platform.hardware_resolution,
             )
             os.replace(partial, target)
             if isinstance(meta, Mapping):
@@ -1668,9 +1671,9 @@ class _Call:
             s_names = set(getattr(getattr(s_arr, "dtype", None), "names", None) or ())
             s_refs = ref_cols & s_names
             kw = {"reference_columns": s_refs} if s_refs else {}
-            aligned, block = decode.align_hardware(
-                timeline, window, s_arr, hw.source, **kw
-            )
+            if getattr(hw, "resolution", "time_series") == "per_dispatch":
+                kw["resolution"] = "per_dispatch"
+            aligned, block = decode.align_hardware(timeline, window, s_arr, hw.source, **kw)
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
             elif _all_curves_empty(block):
