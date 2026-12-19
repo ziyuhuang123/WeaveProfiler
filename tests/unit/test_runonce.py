@@ -96,7 +96,7 @@ def planned(tmp_path, monkeypatch):
         (tmp_path / "plan.json").write_text(json.dumps(plan))
         monkeypatch.setenv(runonce.PLAN, str(tmp_path / "plan.json"))
         core = core or FakeCore()
-        monkeypatch.setattr(runonce, "_core", lambda lib_dir: core)
+        monkeypatch.setattr(runonce, "_core", lambda lib_dir, backend="default": core)
         return core
 
     return make
@@ -513,7 +513,7 @@ def test_run_writes_status_json_stages_through_lifecycle(tmp_path, monkeypatch):
     )
     monkeypatch.setenv(runonce.PLAN, str(plan_file))
     monkeypatch.setattr(runonce, "_ran", False)
-    monkeypatch.setattr(runonce, "_core", lambda _dir: FakeCore())
+    monkeypatch.setattr(runonce, "_core", lambda _dir, backend="default": FakeCore())
     monkeypatch.setattr(runonce, "_MARK_SETTLE_S", 0.0)
 
     stages: list[str] = []

@@ -47,6 +47,41 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
     return float(np.median(positive)) if len(positive) else None
 
 
+def _align_per_dispatch(
+    window_ns: tuple[int, int] | None,
+    samples: np.ndarray | None,
+    block: dict[str, Any],
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Place one aggregate metric row per kernel dispatch on the records' axis.
+
+    A per-dispatch collector reports each launch's utilization as a single summary row,
+    not a high-frequency time series. The rows are moved onto the records' clock (ns from
+    the kernel start) and kept discrete; nothing is interpolated into a fake curve.
+    """
+    block["resolution"] = "per_dispatch"
+    if samples is None or not len(samples):
+        block["why"] = "no per-dispatch hardware metrics for this GPU"
+        return None, block
+    if window_ns is None:
+        block["why"] = "the profiled launch is not in the collector's trace"
+        return None, block
+    start, _end = window_ns
+    aligned = samples.copy()
+    aligned["time"] = np.asarray(samples["time"], dtype=np.int64) - int(start)
+    curve_names = [n for n in (samples.dtype.names or ()) if n != "time"]
+    if not curve_names or not any(np.isfinite(aligned[n]).any() for n in curve_names):
+        block["why"] = "not collected: per-dispatch metric values are all NaN"
+        block["not_collected"] = True
+        return None, block
+    block.update(
+        available=True,
+        samples_in_window=int(len(aligned)),
+        alignment_confidence="ok",
+        curves={n: _curve_stats(aligned[n]) for n in curve_names},
+    )
+    return aligned, block
+
+
 def align_hardware(
     timeline: Timeline,
     window_ns: tuple[int, int] | None,
@@ -54,6 +89,7 @@ def align_hardware(
     source: str,
     *,
     reference_columns: Collection[str] = (),
+    resolution: str = "time_series",
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -72,6 +108,8 @@ def align_hardware(
     `confidence="low"`). Nothing is stretched, only moved.
     """
     block: dict[str, Any] = {"available": False, "source": source}
+    if resolution == "per_dispatch":
+        return _align_per_dispatch(window_ns, samples, block)
     if samples is None:
         block["why"] = "no hardware samples for this GPU"
         return None, block

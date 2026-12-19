@@ -72,6 +72,62 @@ def test_every_sm_has_a_row_with_its_ctas():
     assert panel.span == (0.0, 0.6)  # µs
 
 
+def test_vendor_neutral_labels_replace_sm_warp_and_cta_wording():
+    labels = figure.Labels("AI Core", "Subcore", "Block")
+    panels = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), labels=labels)
+    every_sm, one_sm = panels[0], panels[1]
+    assert every_sm.rows == ("AI Core 0", "AI Core 1", "AI Core 2")
+    assert every_sm.y_label == "Physical AI Core (3)"
+    assert one_sm.y_label == "AI Core 1 Subcore"
+    assert one_sm.rows == ("Subcore 00 · unobserved",)
+    assert one_sm.title == "(C) AI Core 1 · Block 3 — 1 Subcores"
+    assert "median-duration Block 3 of 3 on this AI Core" in one_sm.x_label
+    joined = " ".join([every_sm.title, one_sm.title, one_sm.x_label, *one_sm.rows])
+    assert "AI Core" in joined and "Subcore" in joined
+    assert "SM" not in joined and "warp" not in joined and "CTA" not in joined
+
+
+def test_heterogeneous_units_get_one_row_per_family_and_a_count_breakdown():
+    labels = figure.Labels(
+        "AI Core", "Subcore", "Block",
+        unit_groups=(("AIC", 2, 0), ("AIV", 4, 2)), lane_names=("AIC", "AIV 0", "AIV 1"),
+    )
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), 3, labels=labels)[0]
+    assert panel.rows == ("AIC 00", "AIC 01", "AIV 00")
+    assert "(B) 3 of 3 AI Cores (2 AIC + 4 AIV) ran a Block" in panel.title
+    assert panel.y_label == "Physical AI Core (3)"
+
+
+def test_named_lanes_replace_the_warp_numbers_in_every_warp_panel():
+    labels = figure.Labels("AI Core", "Subcore", "Block", lane_names=("AIC", "AIV 0", "AIV 1"))
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    panels = figure.layout(t, PROBE, export.select([t], Selection(None, None)), labels=labels)
+    assert panels[1].rows[0].startswith("AIC · ")
+    assert panels[1].rows[1].startswith("AIV 0 · ")
+
+
+def test_clock_strip_speaks_the_devices_unit_name():
+    hw = np.zeros(3, dtype=[
+        ("time", "<i8"), ("sm_clock_mhz", "<f8"), ("sm_clock_max_mhz", "<f8"),
+    ])
+    hw["time"] = [0, 10_000_000, 20_000_000]
+    hw["sm_clock_mhz"] = [800.0, 1850.0, 1850.0]
+    hw["sm_clock_max_mhz"] = 1850.0
+    curve = figure._prepare_clock_strip(hw, span=(0.0, 20.0), unit_name="AI Core")
+    assert curve is not None and curve.short == "AI Core Clock"
+    assert curve.peak == 1850.0
+    assert figure._prepare_clock_strip(hw, span=(0.0, 20.0)).short == "SM Clock"
+
+
+def test_per_dispatch_metrics_are_drawn_as_points_not_a_fabricated_series():
+    hw = np.zeros(2, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
+    hw["time"] = [0, 5_000_000]
+    hw["sm_active_pct"] = [40.0, 60.0]
+    curves = figure._prepare_hardware_curves(hw, span=(0.0, 5.0), markers_only=True)
+    assert curves and all(c.markers_only for c in curves)
+    assert not any(c.markers_only for c in figure._prepare_hardware_curves(hw, span=(0.0, 5.0)))
+
+
 def test_the_sm_panel_shows_every_level_and_omits_redundant_zoom_when_sparse():
     t = decode.timeline_of(two_warps(), 2, PLAN)
     shown = export.select([t], Selection(None, None))

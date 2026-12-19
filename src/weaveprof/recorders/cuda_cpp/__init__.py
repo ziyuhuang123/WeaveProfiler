@@ -13,12 +13,15 @@ HEADER = "wp_recorder.cuh"
 
 
 def text(
-    *, counting: bool, n_segments: int, launch: int, segment_log2: int, warps_per_cta: int
+    *, counting: bool, n_segments: int, launch: int, segment_log2: int, warps_per_cta: int,
+    lanes_per_block: int = 0,
 ) -> str:
     """The recorder for one build: its constants as `#define`s, then the header.
 
     The arguments are the fields of `frontends.base.RecorderConstants`, taken
     one by one: this layer imports nothing from the layers above it.
+    `lanes_per_block` describes a heterogeneous device; every lane of a CTA here
+    is one warp of the same kind, so the launch alone already says it.
 
     The header's assembly cannot evaluate expressions, so the mask and the
     byte size of a segment are written out as literals next to the exponent

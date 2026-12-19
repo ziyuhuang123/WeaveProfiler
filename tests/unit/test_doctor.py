@@ -208,7 +208,9 @@ def test_the_devices_are_reported_as_the_vendor_lists_them(machine):
     assert set(facts["device"]) == {"platform", "compute_units", "why", "known", "gpus"}
     assert [gpu["index"] for gpu in facts["device"]["gpus"]] == [0, 1]
     assert [gpu["processes_seen"] for gpu in facts["device"]["gpus"]] == [0, 3]
-    assert set(facts["device"]["gpus"][0]) == {"index", "name", "uuid", "pci", "processes_seen"}
+    assert set(facts["device"]["gpus"][0]) == {
+        "index", "name", "uuid", "pci", "processes_seen", "processes_why",
+    }
     assert facts["device"]["platform"] == "H20"
     assert facts["device"]["compute_units"] == platforms.load("h20").compute_units
 

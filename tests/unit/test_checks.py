@@ -975,6 +975,23 @@ def test_occupancy_with_the_launchs_shared_memory_is_exact(tmp_path):
     assert loose.passed and loose.summary["ctas_per_sm"] == {"orig": 5, "inst": 5}
 
 
+def test_occupancy_on_a_unit_that_reserves_no_shared_memory(tmp_path):
+    """A compute unit that reserves no shared memory per CTA, and a kernel that uses
+    none: shared memory bounds nothing, so the unit's own CTA cap stands in for it.
+    Shared memory the kernel does use still binds, so the gate is not relaxed."""
+    no_reserve = H20.model_copy(
+        update={"unit": H20.unit.model_copy(update={"shared_reserved": 0})}
+    )
+    plain = checks.occupancy(dataclasses_replace(evidence(tmp_path), platform=no_reserve))
+    assert plain.passed and plain.summary["ctas_per_sm"] == {"orig": 8, "inst": 8}
+    big = 100 << 10
+    pair = (dataclasses_replace(ORIG_KERNEL, shared=big), kernel(shared=big))
+    used = checks.occupancy(
+        dataclasses_replace(evidence(tmp_path / "u", kernel=pair), platform=no_reserve)
+    )
+    assert used.passed and used.summary["ctas_per_sm"] == {"orig": 2, "inst": 2}
+
+
 def test_occupancy_counts_with_the_recorded_launchs_shared_memory(tmp_path):
     """The records carry the launch's shared memory: 126 -> 128 registers
     is the same allocation; 16 more bytes of static shared memory with no dynamic

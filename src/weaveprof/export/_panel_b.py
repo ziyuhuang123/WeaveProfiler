@@ -30,7 +30,9 @@ from weaveprof.export._colors import (
     _region_family,
 )
 from weaveprof.export._typography import (
+    DEFAULT_LABELS,
     LEGEND_FILTER_MIN_REGIONS,
+    Labels,
     _format_duration_us,
     _nice_sm_tick_step,
 )
@@ -613,6 +615,25 @@ def _aggregate_dominant_stages(
 # --- Panel B: all physical SMs concurrency strip + exact heatmap -------------
 
 
+def _per_unit_ctas(timeline: Timeline, dtype: Any) -> np.ndarray:
+    """One row per (block, physical unit) the block ran on, over that unit's own warps.
+
+    A block whose lanes sit on different engines occupies several units at once, so
+    each unit's row carries the work its own lane did, not the whole block's span.
+    """
+    w = timeline.warps
+    spans: dict[tuple[int, int], list[float]] = {}
+    for c, s, a, b in zip(
+        w["cta"].tolist(), w["sm"].tolist(), w["start"].tolist(), w["end"].tolist(), strict=True
+    ):
+        row = spans.setdefault((int(c), int(s)), [a, b])
+        row[0], row[1] = min(row[0], a), max(row[1], b)
+    out = np.zeros(len(spans), dtype)
+    for i, ((c, s), (a, b)) in enumerate(sorted(spans.items())):
+        out[i] = (c, s, a, b)
+    return out
+
+
 def _every_sm(
     timeline: Timeline,
     probe: ProbeSpec,
@@ -621,29 +642,34 @@ def _every_sm(
     window: tuple[float, float],
     region_hex: Sequence[str],
     zoom_span: tuple[float, float] | None = None,
+    labels: Labels = DEFAULT_LABELS,
 ) -> Panel:
+    if labels.unit_groups:
+        ctas = _per_unit_ctas(timeline, ctas.dtype)
     ran = np.unique(ctas["sm"])
     top = int(ran.max()) + 1 if len(ran) else 0
     bars = np.zeros(len(ctas), BAR)
     bars["start"], bars["end"] = ctas["start"] / 1e3, ctas["end"] / 1e3
     bars["kind"] = WAIT - 1
     if sm_count and top > sm_count:
-        rows = tuple(f"SM {sm}" for sm in ran)
+        rows = tuple(labels.unit_row(int(sm)) for sm in ran)
         sm_to_row = {int(s): i for i, s in enumerate(ran.tolist())}
         bars["row"] = np.searchsorted(ran, ctas["sm"])
         of = (
-            f"{len(ran)} SMs ran a CTA; their numbers go past the GPU's {sm_count}, so the "
-            f"{max(sm_count - len(ran), 0)} idle ones cannot be placed"
+            f"{len(ran)} {labels.unit}s ran a {labels.block}; their numbers go past the "
+            f"GPU's {sm_count}, so the {max(sm_count - len(ran), 0)} idle ones cannot be placed"
         )
     else:
         n_rows = max(sm_count or 0, top)
-        rows = tuple(f"SM {sm}" for sm in range(n_rows))
+        rows = tuple(labels.unit_row(sm) for sm in range(n_rows))
         sm_to_row = {s: s for s in range(n_rows)}
         bars["row"] = ctas["sm"]
+        families = f" ({labels.families()})" if labels.unit_groups else ""
         of = (
-            f"{len(ran)} of {sm_count} SMs ran a CTA"
+            f"{len(ran)} of {sm_count} {labels.unit}s{families} ran a {labels.block}"
             if sm_count
-            else f"{len(ran)} SMs ran a CTA (the SM count of the GPU not given)"
+            else f"{len(ran)} {labels.unit}s ran a {labels.block} "
+            f"(the {labels.unit} count of the GPU not given)"
         )
     panel_b_shares: dict[int, float] | None = (
         {} if len(probe.regions) > LEGEND_FILTER_MIN_REGIONS else None
@@ -653,7 +679,8 @@ def _every_sm(
         out_stage_shares=panel_b_shares,
     )
     return Panel(
-        title=f"(B) {of} — per-SM role-balanced dominant stage & CTA concurrency",
+        title=f"(B) {of} — per-{labels.unit} role-balanced dominant stage "
+        f"& {labels.block} concurrency",
         rows=rows,
         bars=bars,
         ticks=_no_ticks(),
@@ -663,7 +690,7 @@ def _every_sm(
         raster_extent=(window[0], window[1], max(len(rows), 1) - 0.5, -0.5),
         concurrency=mean_conc,
         max_concurrency=max_conc,
-        y_label=f"Physical SM ({len(rows)})" if rows else "Physical SM",
+        y_label=f"Physical {labels.unit} ({len(rows)})" if rows else f"Physical {labels.unit}",
         x_label="",
         zoom_span=zoom_span,
         stage_shares=tuple(sorted(panel_b_shares.items())) if panel_b_shares else (),
@@ -863,11 +890,11 @@ def _build_panel_b_raster(
     n_sub = n_sms * n_lanes
     img = np.full((n_sub, PANEL_B_IMG_W, 3), 255, dtype=np.uint8)
 
-    cta_to_sub: dict[int, int] = {}
+    cta_to_sub: dict[tuple[int, int], int] = {}
     if n_lanes == 1:
         for cta_id, row_i in zip(ctas["cta"].tolist(), cta_rows.tolist(), strict=True):
             if row_i >= 0:
-                cta_to_sub[int(cta_id)] = row_i
+                cta_to_sub[(int(cta_id), row_i)] = row_i
     else:
         by_sm: dict[int, list[tuple[int, int, int]]] = {}
         for cta_id, row_i, s_ns, e_ns in zip(
@@ -884,13 +911,13 @@ def _build_panel_b_raster(
                 np.array([it[1] for it in items], dtype=np.float64),
             )
             for (_, _, cta_id), lane in zip(items, lanes.tolist(), strict=True):
-                cta_to_sub[cta_id] = row_i * n_lanes + min(int(lane), n_lanes - 1)
+                cta_to_sub[(cta_id, row_i)] = row_i * n_lanes + min(int(lane), n_lanes - 1)
 
     max_seg = int(warps["segment"].max())
     seg_to_sub = np.full(max_seg + 1, -1, dtype=np.int64)
     warp_sub = np.array(
         [
-            cta_to_sub.get(int(c), sm_to_row[int(s)] * n_lanes)
+            cta_to_sub.get((int(c), sm_to_row[int(s)]), sm_to_row[int(s)] * n_lanes)
             if int(s) in sm_to_row
             else -1
             for c, s in zip(warps["cta"].tolist(), warps["sm"].tolist(), strict=True)
@@ -904,7 +931,11 @@ def _build_panel_b_raster(
         active_warp_dur, warp_sub, warps["start"] / 1e3, warps["end"] / 1e3, window[0], x_span
     )
     cta_sub_rows = np.array(
-        [cta_to_sub.get(int(c), -1) for c in ctas["cta"].tolist()], dtype=np.int64
+        [
+            cta_to_sub.get((int(c), int(r)), -1)
+            for c, r in zip(ctas["cta"].tolist(), cta_rows.tolist(), strict=True)
+        ],
+        dtype=np.int64,
     )
     cta_sub_active = np.zeros((n_sub, PANEL_B_IMG_W), dtype=np.float64)
     _accumulate_intervals(
@@ -1244,7 +1275,7 @@ def _draw_multi_gpu_panel(
 
 def _draw_panel_b(
     ax: Any, panel: Panel, conc_ax: Any | None = None,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, blocks: str = "CTAs",
 ) -> None:
     """Panel B: top aligned CTAs/SM concurrency waveform strip + 1-row-per-SM waterfall."""
     from matplotlib.collections import LineCollection
@@ -1350,7 +1381,7 @@ def _draw_panel_b(
         conc_ax.set_yticks([0, top_tick])
         conc_ax.tick_params(axis="y", labelsize=6.8, colors="#475569")
         conc_ax.tick_params(axis="x", bottom=False, labelbottom=False)
-        conc_ax.set_ylabel("CTAs", fontsize=7.0, fontweight="bold", color="#475569", labelpad=5)
+        conc_ax.set_ylabel(blocks, fontsize=7.0, fontweight="bold", color="#475569", labelpad=5)
         for s in ("top", "right"):
             conc_ax.spines[s].set_color("#E2E8F0")
         for s in ("left", "bottom"):

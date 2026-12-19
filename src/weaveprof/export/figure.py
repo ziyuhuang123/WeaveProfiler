@@ -155,6 +155,7 @@ from weaveprof.export._typography import _LAYOUT_FIG_W as _LAYOUT_FIG_W
 from weaveprof.export._typography import _LEGEND_SHARE_EPS as _LEGEND_SHARE_EPS
 from weaveprof.export._typography import _SCALE_MULT_RE as _SCALE_MULT_RE
 from weaveprof.export._typography import _WARP_TOKEN_RE as _WARP_TOKEN_RE
+from weaveprof.export._typography import DEFAULT_LABELS as DEFAULT_LABELS
 from weaveprof.export._typography import DPI as DPI
 from weaveprof.export._typography import FIG_W as FIG_W
 from weaveprof.export._typography import FLAGGED as FLAGGED
@@ -167,6 +168,7 @@ from weaveprof.export._typography import LEGEND_MIN_VISIBLE_SHARE as LEGEND_MIN_
 from weaveprof.export._typography import MIN_YTICK_GAP_PX as MIN_YTICK_GAP_PX
 from weaveprof.export._typography import RIGHT_M as RIGHT_M
 from weaveprof.export._typography import WHY_CHARS as WHY_CHARS
+from weaveprof.export._typography import Labels as Labels
 from weaveprof.export._typography import _apply_left_margin_rescue as _apply_left_margin_rescue
 from weaveprof.export._typography import _build_warp_rows as _build_warp_rows
 from weaveprof.export._typography import _choose_ytick_fontsize as _choose_ytick_fontsize
@@ -215,6 +217,8 @@ from weaveprof.model import (
 def _cache_chosen() -> None:
     """Point the drawing library's font cache into the engine's own directory."""
     os.environ.setdefault("MPLCONFIGDIR", str(paths.drawing_cache()))
+    # fontconfig otherwise writes its cache under $HOME/.cache, polluting the user's home.
+    os.environ.setdefault("XDG_CACHE_HOME", str(paths.drawing_cache()))
 
 
 def _concurrent_cta_summary(on_sm: np.ndarray, places: int) -> bool:
@@ -245,7 +249,9 @@ def _cta_waves(on_sm: np.ndarray, order: Sequence[int]) -> list[list[int]]:
     return waves
 
 
-def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, str]:
+def _representative_cta(
+    on_sm: np.ndarray, zoom_cta: int | None, block: str = "CTA"
+) -> tuple[int, str]:
     """The CTA Panel C unfolds when the SM ran too many warps to draw them all, and why.
 
     Panel D's CTA when it ran on this SM, so the two panels agree; otherwise the
@@ -260,14 +266,14 @@ def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, s
         key=lambda i: (float(on_sm["start"][i]), float(on_sm["end"][i]), int(on_sm["cta"][i])),
     )
     if zoom_cta is not None and int(zoom_cta) in {int(on_sm["cta"][i]) for i in order}:
-        return int(zoom_cta), "selected CTA"
+        return int(zoom_cta), f"selected {block}"
     waves = _cta_waves(on_sm, order)
     if len(waves) >= 3:
         steady = [i for wave in waves[1:-1] for i in wave]
-        reason = "steady-state CTA"
+        reason = f"steady-state {block}"
     else:
         steady = order
-        reason = "median-duration CTA"
+        reason = f"median-duration {block}"
     by_duration = sorted(
         steady,
         key=lambda i: (
@@ -280,7 +286,7 @@ def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, s
 
 
 def _panel_c_single_cta(
-    on_sm: np.ndarray, places: int, n: int, zoom_cta: int | None
+    on_sm: np.ndarray, places: int, n: int, zoom_cta: int | None, block: str = "CTA"
 ) -> tuple[int | None, str | None]:
     """The one CTA Panel C draws warp by warp and why, or `(None, None)` for the whole SM.
 
@@ -291,10 +297,10 @@ def _panel_c_single_cta(
     if len(on_sm) <= 1:
         return None, None
     if len(on_sm) > places:
-        return _representative_cta(on_sm, zoom_cta)
+        return _representative_cta(on_sm, zoom_cta, block)
     if places * n <= PANEL_C_FOLD_THRESHOLD or _concurrent_cta_summary(on_sm, places):
         return None, None
-    return _representative_cta(on_sm, zoom_cta)
+    return _representative_cta(on_sm, zoom_cta, block)
 
 
 def _measure_plot_width_px(
@@ -418,17 +424,22 @@ def write(
     hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
     power_block: Mapping[str, Any] | None = None, gpu_labels: Sequence[str] | None = None,
     gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
+    unit_name: str = "SM", lane_group_name: str = "warp", block_name: str = "CTA",
+    unit_groups: Sequence[tuple[str, int, int]] = (), lane_names: Sequence[str] = (),
+    hardware_resolution: str = "time_series",
 ) -> dict[str, Any]:
     """Write overview.png at 200 DPI and return structured panel metadata."""
     if not timelines:
         raise ValueError("figure.write requires at least one Timeline")
     timeline = timelines[0]
+    labels = Labels(unit_name, lane_group_name, block_name, tuple(unit_groups), tuple(lane_names))
     ctas = cta_spans(timeline)
     rep_sm = shown.sms[0] if shown.sms else None
     right_m = min(RIGHT_M, 0.855) if len(timelines) > 1 else RIGHT_M
     real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm, right_m=right_m)
     panels = layout(
-        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w
+        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w,
+        labels=labels,
     )
     shown_lbl = str(gpu_labels[0]) if gpu_labels and len(gpu_labels) == len(timelines) else str(
         gpu_index
@@ -448,12 +459,21 @@ def write(
         n_gpus=max(int(n_gpus), len(timelines)), gpu_index=int(gpu_index),
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
         power=power, power_block=power_block, multi_gpu=multi_gpu,
+        unit_name=unit_name, lane_group_name=lane_group_name, block_name=block_name,
+        unit_groups=labels.unit_groups, lane_names=labels.lane_names,
+        hardware_resolution=hardware_resolution,
     )
     meta = _build_figure_metadata(panels, shown, requested=requested, multi_gpu=multi_gpu)
     meta.update(
         clock_drawn=bool(info.get("clock_drawn")),
         power_drawn=bool(info.get("power_drawn")),
         power_samples=int(info.get("power_samples", 0)),
+        unit_name=unit_name,
+        lane_group_name=lane_group_name,
+        block_name=block_name,
+        unit_groups=[list(g) for g in labels.unit_groups],
+        lane_names=list(labels.lane_names),
+        hardware_resolution=hardware_resolution,
     )
     return meta
 
@@ -642,6 +662,7 @@ def layout(
     *,
     zoom_window: tuple[float, float] | None = None,
     plot_width_px: float | None = None,
+    labels: Labels = DEFAULT_LABELS,
     _async_analysis: "_AsyncAnalysis | None" = None,
 ) -> list[Panel]:
     """Turn the timeline into Panel B (all SMs), Panel C (one SM, unfolded or folded),
@@ -670,7 +691,7 @@ def layout(
     if rep_sm is not None:
         zoom_info, zoom_omitted_reason = _pick_micro_zoom_window(
             timeline, probe, ctas, rep_sm, rep_cta, window,
-            zoom_window=zoom_window, plot_width_px=eff_plot_w,
+            zoom_window=zoom_window, plot_width_px=eff_plot_w, labels=labels,
         )
     elif rep_cta is not None and zoom_window is not None and zoom_window[1] > zoom_window[0]:
         zoom_info = (
@@ -680,7 +701,8 @@ def layout(
     zoom_span = zoom_info[1] if zoom_info is not None else None
     zoom_cta = zoom_info[0] if zoom_info is not None else None
     panels: list[Panel] = [
-        _every_sm(timeline, probe, ctas, sm_count, window, region_hex, zoom_span=zoom_span)
+        _every_sm(timeline, probe, ctas, sm_count, window, region_hex, zoom_span=zoom_span,
+                  labels=labels)
     ]
     if rep_sm is not None:
         panels.append(
@@ -689,6 +711,7 @@ def layout(
                 zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
                 async_analysis=sm_analysis,
                 zoom_reason=zoom_info[2] if zoom_info is not None else None,
+                labels=labels,
             )
         )
     if zoom_info is not None:
@@ -701,7 +724,8 @@ def layout(
         z_an = sm_analysis if (sm_analysis is not None and z_cta in sm_ctas) else None
         panels.append(
             _one_cta_zoom(
-                timeline, probe, ctas, z_sm, z_cta, z_span, z_reason, z_sel, async_analysis=z_an
+                timeline, probe, ctas, z_sm, z_cta, z_span, z_reason, z_sel, async_analysis=z_an,
+                labels=labels,
             )
         )
     return panels
@@ -718,6 +742,7 @@ def _one_sm(
     zoom_omitted_reason: str | None = None,
     async_analysis: "_AsyncAnalysis | None" = None,
     zoom_reason: str | None = None,
+    labels: Labels = DEFAULT_LABELS,
 ) -> Panel:
     """Panel C: every warp on a representative SM, one real CTA, or concurrent CTA rows."""
     on_sm = ctas[ctas["sm"] == sm]
@@ -725,7 +750,7 @@ def _one_sm(
     n = timeline.warps_per_cta
     places = int(place.max()) + 1 if len(place) else 0
     n_ctas_on_sm = int(len(on_sm))
-    representative, rep_reason = _panel_c_single_cta(on_sm, places, n, zoom_cta)
+    representative, rep_reason = _panel_c_single_cta(on_sm, places, n, zoom_cta, labels.block)
     if representative is not None:
         on_sm = on_sm[on_sm["cta"] == representative]
         place = _places(on_sm["start"], on_sm["end"])
@@ -760,16 +785,17 @@ def _one_sm(
                 )
             )
         ]
-        rows = tuple(f"CTA {int(cid)}" for cid in on_sm_use["cta"].tolist())
-        y_label = f"SM {sm} CTA"
+        rows = tuple(f"{labels.block} {int(cid)}" for cid in on_sm_use["cta"].tolist())
+        y_label = f"{labels.unit} {sm} {labels.block}"
         title = (
-            f"(C) SM {sm} — {len(on_sm_use)} concurrent CTAs "
-            f"({places}×{n} warps folded{detail_note})"
+            f"(C) {labels.unit} {sm} — {len(on_sm_use)} concurrent {labels.block}s "
+            f"({places}×{n} {labels.lane}s folded{detail_note})"
         )
         x_label = (
-            "Full-kernel time (µs) — 1 row per CTA; highlighted CTA unfolded in Panel (D)"
+            f"Full-kernel time (µs) — 1 row per {labels.block}; "
+            f"highlighted {labels.block} unfolded in Panel (D)"
             if zoom_span is not None
-            else "Full-kernel time (µs) — 1 row per CTA from first warp start"
+            else f"Full-kernel time (µs) — 1 row per {labels.block} from first {labels.lane} start"
         )
 
         sm_ctas_f = {int(c) for c in on_sm_use["cta"].tolist()}
@@ -831,10 +857,11 @@ def _one_sm(
     ] if places >= 2 else []
     for p in range(places):
         slot_ctas_p = _ordered_slot_ctas(on_sm, place, p)
-        cta_prefix = _format_cta_prefix(slot_ctas_p, places)
+        cta_prefix = _format_cta_prefix(slot_ctas_p, places, labels.block)
         r_p, rr_p, u_p, ur_p = _build_warp_rows(
             timeline, probe, slot_ctas_p, explicit, bars, strips,
-            row_offset=p * n, cta_prefix=cta_prefix,
+            row_offset=p * n, cta_prefix=cta_prefix, lane=labels.lane_token,
+            lane_names=labels.lane_names,
         )
         rows_list.extend(r_p)
         row_roles_list.extend(rr_p)
@@ -856,16 +883,25 @@ def _one_sm(
 
     role_summary = _format_role_summary(unique_roles)
     if len(on_sm) == 0:
-        title = f"(C) SM {sm} — idle (0 CTAs)"
+        title = f"(C) {labels.unit} {sm} — idle (0 {labels.block}s)"
     elif len(on_sm) == 1:
-        title = f"(C) SM {sm} · CTA {int(on_sm['cta'][0])} — {n} warps{role_summary}"
-    elif places >= 2:
-        desc = f"{len(on_sm)} concurrent CTAs" if len(on_sm) == places else (
-            f"{len(on_sm)} CTAs (peak {places} concurrent)"
+        cta0 = int(on_sm["cta"][0])
+        title = (
+            f"(C) {labels.unit} {sm} · {labels.block} {cta0} — "
+            f"{n} {labels.lane}s{role_summary}"
         )
-        title = f"(C) SM {sm} — {desc} ({places} × {n} warps){role_summary}"
+    elif places >= 2:
+        desc = f"{len(on_sm)} concurrent {labels.block}s" if len(on_sm) == places else (
+            f"{len(on_sm)} {labels.block}s (peak {places} concurrent)"
+        )
+        title = (
+            f"(C) {labels.unit} {sm} — {desc} ({places} × {n} {labels.lane}s){role_summary}"
+        )
     else:
-        title = f"(C) SM {sm} — {len(on_sm)} CTAs, {n} warps{role_summary}"
+        title = (
+            f"(C) {labels.unit} {sm} — {len(on_sm)} {labels.block}s, "
+            f"{n} {labels.lane}s{role_summary}"
+        )
     if any(d > 0 for s in strips for _, _, d in s.segments):
         title += " · async depth & issue pins"
     elif strips:
@@ -874,7 +910,7 @@ def _one_sm(
     x_label = (
         "Full-kernel time (µs) — dashed box zoomed in Panel (D)"
         if zoom_span is not None
-        else "Full-kernel time (µs) from first warp start"
+        else f"Full-kernel time (µs) from first {labels.lane} start"
     )
     if representative is not None and n_ctas_on_sm > 1:
         # Panel D's own reason when it picked this CTA: a peak-wait or warm-up CTA is not
@@ -882,15 +918,15 @@ def _one_sm(
         why = (
             zoom_reason
             if zoom_reason and zoom_cta is not None and representative == zoom_cta
-            else (rep_reason or "selected CTA")
+            else (rep_reason or f"selected {labels.block}")
         )
         x_label += (
-            f"; {why} {representative} of {n_ctas_on_sm} on this SM, "
-            "the other CTAs are not drawn"
+            f"; {why} {representative} of {n_ctas_on_sm} on this {labels.unit}, "
+            f"the other {labels.block}s are not drawn"
         )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=window, kind="warps",
-        async_strips=strips, y_label=f"SM {sm} warp", x_label=x_label,
+        async_strips=strips, y_label=f"{labels.unit} {sm} {labels.lane}", x_label=x_label,
         zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
         unobserved_rows=frozenset(unobs_all), n_slots=max(1, places),
         cta_envelopes=tuple(unfolded_envelopes) if places >= 2 else (),
@@ -1026,9 +1062,13 @@ def _draw(
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
     power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
     multi_gpu: MultiGpuOverview | None = None,
+    unit_name: str = "SM", lane_group_name: str = "warp", block_name: str = "CTA",
+    unit_groups: Sequence[tuple[str, int, int]] = (), lane_names: Sequence[str] = (),
+    hardware_resolution: str = "time_series",
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 260 DPI."""
     _cache_chosen()
+    labels = Labels(unit_name, lane_group_name, block_name, tuple(unit_groups), tuple(lane_names))
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.gridspec import GridSpec
@@ -1036,9 +1076,11 @@ def _draw(
     from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
 
     panel_b = panels[0]
-    plotted_hw = _prepare_hardware_curves(hardware, curves, span=panel_b.span)
+    plotted_hw = _prepare_hardware_curves(
+        hardware, curves, span=panel_b.span, markers_only=hardware_resolution == "per_dispatch",
+    )
     has_hw = bool(plotted_hw)
-    clock_curve = _prepare_clock_strip(hardware, span=panel_b.span)
+    clock_curve = _prepare_clock_strip(hardware, span=panel_b.span, unit_name=unit_name)
     has_clock = clock_curve is not None
     ref_arr = (
         np.asarray(hardware[CLOCK_MAX_CURVE], dtype=np.float64)
@@ -1121,7 +1163,9 @@ def _draw(
             )
         )
     if not handles:
-        handles.append(Patch(facecolor="#CBD5E1", edgecolor="#475569", label="CTA active"))
+        handles.append(
+            Patch(facecolor="#CBD5E1", edgecolor="#475569", label=f"{labels.block} active")
+        )
 
     fig_w = FIG_W
     leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.8)
@@ -1233,23 +1277,26 @@ def _draw(
     n_sms_disp, wpc = len(panel_b.rows), timeline.warps_per_cta
     dev_part = f" ({device_name})" if device_name else ""
     gpu_part = f" · {n_gpus} GPUs" if n_gpus > 1 else ""
-    main_suffix = f" — {_format_duration_us(dur_us)} · {n_sms_disp} Physical SMs{gpu_part}"
+    main_suffix = (
+        f" — {_format_duration_us(dur_us)} · {n_sms_disp} Physical {labels.unit}s{gpu_part}"
+    )
     main_title = f"{probe.kernel}{dev_part}{main_suffix}"
 
     sub_parts = (
         ([arch] if arch else [])
         + ([_format_gpu_scope(gpu_index, n_gpus)] if n_gpus > 1 else [])
         + [
-            f"{n_sms_disp} SMs × {wpc} warps/CTA",
+            f"{n_sms_disp} {labels.unit}s × {wpc} {labels.lane}s/{labels.block}",
             f"{_total_software_events(timeline):,} software events",
         ]
     )
     panel_c = next((p for p in panels if p.kind == "warps"), None)
     if panel_c is not None and not panel_c.folded and panel_c.unobserved_rows and panel_c.rows:
         probed_w = len(panel_c.rows) - len(panel_c.unobserved_rows)
-        sub_parts.append(f"{probed_w}/{len(panel_c.rows)} warps probed")
+        sub_parts.append(f"{probed_w}/{len(panel_c.rows)} {labels.lane}s probed")
     if hw_freq_hz and hw_freq_hz > 0:
-        sub_parts.append(f"{hw_freq_hz / 1000:.0f} kHz HW metrics")
+        rate = f"{hw_freq_hz / 1000:.0f} kHz" if hw_freq_hz >= 1000 else f"{hw_freq_hz:.0f} Hz"
+        sub_parts.append(f"{rate} HW metrics")
     if diagnostic_grade is not None and str(diagnostic_grade).strip().upper() == "F":
         sub_parts.append("low probe granularity (F)")
     subtitle = " · ".join(sub_parts)
@@ -1315,7 +1362,7 @@ def _draw(
             ax_a.tick_params(labelbottom=False)
         _draw_clock_strip(
             ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref,
-            xlim_span=shared_span,
+            xlim_span=shared_span, unit_name=unit_name,
         )
     if ax_power is not None and plotted_power is not None:
         if ax_clock is not None:
@@ -1338,7 +1385,9 @@ def _draw(
     for ax, conc_ax, p in panel_axes:
         p_d = _shift_panel_for_multi_gpu(p, multi_gpu.shown_gpu) if multi_gpu is not None else p
         if p_d.kind == "sm_waterfall":
-            _draw_panel_b(ax, p_d, conc_ax=conc_ax, xlim_span=shared_span)
+            _draw_panel_b(
+                ax, p_d, conc_ax=conc_ax, xlim_span=shared_span, blocks=f"{labels.block}s",
+            )
         else:
             yt_fs = _choose_ytick_fontsize(len(p_d.rows))
             _draw_warp_panel(

@@ -42,6 +42,8 @@ def compiled_kernel(
     Not exactly one: rejected with the candidates, never guessed.
     """
     tags = {_tag(site) for site in plan.sites}
+    original = _fold_engines(original, platform)
+    instrumented = _fold_engines(instrumented, platform)
     entry = [s for s in plan.scopes if s.is_kernel_entry]
     in_entry = {
         _tag(site)
@@ -391,6 +393,44 @@ _NONE_NEXT = (
     "or confirm that JIT compiler cache directories are not redirected via environment variables "
     "outside the isolated `HOME`."
 )
+
+
+def _fold_engines(instances: Sequence[Instance], platform: Platform) -> list[Instance]:
+    """One instance per logical kernel, where the compiler emits one binary per engine.
+
+    A heterogeneous block runs its lanes on different engines, and the compiler may
+    name each engine's binary after the kernel plus a suffix the description declares.
+    Those binaries are one computation: their instruction counts add up, their probe
+    tags unite, and the limits a launch must fit are the strictest of the group.
+    """
+    suffixes = platform.kernel_engine_suffixes
+    if not suffixes:
+        return list(instances)
+    kept: list[Instance] = []
+    groups: dict[tuple, list[Instance]] = {}
+    for i in instances:
+        base = next((i.name[: -len(s)] for s in suffixes if i.name.endswith(s)), None)
+        if base is None:
+            kept.append(i)
+        else:
+            groups.setdefault((base, i.arch, i.file), []).append(i)
+    for (base, arch, file), parts in groups.items():
+        if len(parts) == 1:
+            kept.append(parts[0])
+            continue
+        instructions: dict[str, int] = {}
+        for p in parts:
+            for name, n in p.instructions.items():
+                instructions[name] = instructions.get(name, 0) + n
+        kept.append(Instance(
+            file=file, name=base, arch=arch,
+            registers=max(p.registers for p in parts),
+            shared=max(p.shared for p in parts),
+            instructions=instructions,
+            probes=frozenset().union(*(p.probes for p in parts)),
+            code=tuple(op for p in parts for op in p.code),
+        ))
+    return kept
 
 
 def _tag(site) -> int:
@@ -796,5 +836,6 @@ def _fits(platform: Platform, threads: int, registers: int, shared: int) -> dict
         "threads": unit.threads // (warps * warp),
         "ctas": unit.ctas,
         "registers": (unit.registers // per_warp) // warps if per_warp else unit.ctas,
-        "shared": unit.shared // per_cta,
+        # A CTA that reserves no shared memory is not bounded by it: the cap is the unit's.
+        "shared": unit.shared // per_cta if per_cta else unit.ctas,
     }

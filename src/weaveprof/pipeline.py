@@ -942,7 +942,10 @@ class _Call:
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
         inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
         self._build(orig, spec, "orig", original=True)
-        counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
+        counting = RecorderConstants(
+            True, COUNT_SEGMENTS, probe.launch or 0, 0, 1,
+            lanes_per_block=len(platform.lane_names),
+        )
         inject.write(plan, inst, counting)
         self._build(inst, spec, "inst-counting", original=False)
 
@@ -950,12 +953,14 @@ class _Call:
             calls=WARMUP + TIMED,
             save_outputs=SAVED,
             mark_calls=(WARMUP + 1, WARMUP + TIMED) if traced else None,
+            backend=platform.runonce_backend,
         )
         run1 = self._run(orig, spec, timed, "run1-orig", platform, traced, original=True)
         count_plan = RunPlan(
             calls=COUNT_CALLS,
             record_call=COUNT_CALLS,
             buffer_bytes=records.buffer_bytes(0, COUNT_SEGMENTS),
+            backend=platform.runonce_backend,
         )
         run2 = self._run(inst, spec, count_plan, "run2-count", platform, False, original=False)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
@@ -969,9 +974,13 @@ class _Call:
             save_outputs=SAVED,
             mark_calls=timed.mark_calls,
             buffer_bytes=size,
+            backend=platform.runonce_backend,
         )
         run3 = self._run(inst, spec, inst_timed, "run3-inst", platform, traced, original=False)
-        inst_timed = RunPlan(calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size)
+        inst_timed = RunPlan(
+            calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size,
+            backend=platform.runonce_backend,
+        )
         run4 = self._run(inst, spec, inst_timed, "run4-inst", platform, traced, original=False)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
@@ -980,6 +989,7 @@ class _Call:
             record_call=RECORD_CALL,
             mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
             buffer_bytes=size,
+            backend=platform.runonce_backend,
         )
         if record.mark_calls is not None:
             marked_calls = record.mark_calls[1] - record.mark_calls[0] + 1
@@ -1352,6 +1362,12 @@ class _Call:
                 gpu_labels=gpu_labels,
                 gpu_windows_ns=gpu_windows_ns,
                 same_execution=same_execution,
+                unit_name=platform.unit_name,
+                lane_group_name=platform.lane_group_name,
+                block_name=platform.block_name,
+                unit_groups=tuple((g.name, g.count, g.start) for g in platform.unit_groups),
+                lane_names=platform.lane_names,
+                hardware_resolution=platform.hardware_resolution,
             )
             os.replace(partial, target)
             if isinstance(meta, Mapping):
@@ -1660,7 +1676,8 @@ class _Call:
             s_refs = ref_cols & s_names
             kw = {"reference_columns": s_refs} if s_refs else {}
             aligned, block = decode.align_hardware(
-                timeline, window, s_arr, hw.source, **kw
+                timeline, window, s_arr, hw.source,
+                resolution=getattr(hw, "resolution", "time_series"), **kw
             )
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
@@ -2226,7 +2243,10 @@ def _final_constants(
         raise Rejected(inputs, "Write probe.json's launch, then call again.")
     need = math.ceil(most * HEADROOM) + 1
     log2 = max(3, math.ceil(math.log2(need)))
-    return RecorderConstants(False, segments, probe.launch or 0, log2, warps_per_cta), most
+    return RecorderConstants(
+        False, segments, probe.launch or 0, log2, warps_per_cta,
+        lanes_per_block=len(platform.lane_names),
+    ), most
 
 
 def _binary_matches(file: Path, declared: str, copy: Path) -> bool:

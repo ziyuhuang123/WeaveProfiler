@@ -28,6 +28,18 @@ class UnitLimits(Strict):
     shared_reserved: int  # system-reserved shared memory bytes per CTA
 
 
+class UnitGroup(Strict):
+    """One homogeneous family of compute units inside a heterogeneous device.
+
+    `start` is the first physical unit number of the family and `count` how many
+    consecutive units it owns, so the families tile `[0, compute_units)` in order.
+    """
+
+    name: str
+    count: int
+    start: int
+
+
 class HardwareCurve(Strict):
     """One curve of the hardware panel and summary: collector metric names summed
     and multiplied by `scale` to express percent of peak throughput."""
@@ -67,6 +79,25 @@ class Platform(Strict):
     # Empirically verified minimum board-power sensor refresh period (ns); None when unverified.
     power_min_refresh_ns: int | None = None
     curves: tuple[HardwareCurve, ...]
+    # Vendor-neutral display labels for the compute unit, its lane group and the thread
+    # block it runs, so the figure and summary speak this device's language (defaults
+    # keep the wording every homogeneous device already uses).
+    unit_name: str = "SM"
+    lane_group_name: str = "warp"
+    block_name: str = "CTA"
+    # Heterogeneous unit families in physical unit order; empty on a homogeneous device,
+    # which keeps every panel and label exactly as it was.
+    unit_groups: tuple[UnitGroup, ...] = ()
+    # Display name of each lane inside one block, in lane order; empty keeps lane numbers.
+    lane_names: tuple[str, ...] = ()
+    # Suffixes the compiler appends to one kernel's name when it emits a separate binary
+    # per engine of a heterogeneous block; empty when one name is one compiled kernel.
+    kernel_engine_suffixes: tuple[str, ...] = ()
+    # How the collector reports hardware metrics: a sampled time series, or one
+    # aggregate row per kernel dispatch.
+    hardware_resolution: str = "time_series"
+    # Which target-process helper backend this platform's runs use (see RunPlan.backend).
+    runonce_backend: str = "default"
 
 
 # External tools the engine needs on a machine with this vendor's devices.
@@ -77,14 +108,17 @@ class Gpu(Strict):
     """One device reported by the vendor's listing.
 
     `processes_seen` only reflects processes visible in the current namespace
-    and does not guarantee the device is idle.
+    and does not guarantee the device is idle. None means the listing could not
+    be read for this device, and `processes_why` says why: an unknown count is
+    never reported as an idle device.
     """
 
     index: int
     name: str
     uuid: str
     pci: str
-    processes_seen: int
+    processes_seen: int | None = None
+    processes_why: str | None = None
 
 
 class Tool(Strict):
@@ -126,6 +160,15 @@ class Vendor(Protocol):
         output_dir: Path | None = None,
     ) -> list[str]:
         """Collector command prefix placed ahead of the tested program."""
+
+    def collector_environment(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Optional: extra variables the collector needs, derived from the run's env.
+
+        The default adds nothing, so a vendor that needs no extra variables keeps
+        the environment it already has. The caller merges the answer over the run's
+        environment and never lets it replace the collector's own scratch TMPDIR.
+        """
+        return {}
 
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
         """Visible devices for this run as `(collector_index, uuid)` pairs."""

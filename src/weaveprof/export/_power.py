@@ -60,6 +60,7 @@ class PlottedCurve:
     peak: float
     mean: float
     sample_count: int = 0
+    markers_only: bool = False  # per-dispatch metrics: discrete points, never a fake series
 
 
 # --- Panel A: hardware curve preparation -------------------------------------
@@ -155,6 +156,7 @@ def _prepare_hardware_curves(
     samples: np.ndarray | None,
     curves: Sequence[Any] = (),
     span: tuple[float, float] | None = None,
+    markers_only: bool = False,
 ) -> list[PlottedCurve]:
     """Select, style and summarize hardware curves, auto-hiding near-zero link curves."""
     if samples is None or not len(samples):
@@ -198,6 +200,7 @@ def _prepare_hardware_curves(
                 name=name, label=label, short=short, times_us=disp_t, values=disp_v,
                 color=color, linestyle=ls, linewidth=lw,
                 peak=peak, mean=mean, sample_count=window_sample_count,
+                markers_only=markers_only,
             ),
         ))
     prepared.sort(key=lambda item: item[0])
@@ -205,9 +208,9 @@ def _prepare_hardware_curves(
 
 
 def _prepare_clock_strip(
-    samples: np.ndarray | None, span: tuple[float, float] | None = None
+    samples: np.ndarray | None, span: tuple[float, float] | None = None, unit_name: str = "SM"
 ) -> PlottedCurve | None:
-    """The SM clock (MHz) curve for the strip under Panel A, or None when not collected.
+    """The compute-unit clock (MHz) curve for the strip under Panel A, or None when not collected.
 
     `peak` holds the boost reference clock when known (else the observed peak) and `label`
     the summary-card statistics; the reference itself is never invented."""
@@ -239,7 +242,7 @@ def _prepare_clock_strip(
     if ref is not None:
         stats += f" ({100.0 * mean / ref:.0f}% of boost)"
     return PlottedCurve(
-        name=CLOCK_CURVE, label=stats, short="SM Clock", times_us=disp_t, values=disp_mhz,
+        name=CLOCK_CURVE, label=stats, short=f"{unit_name} Clock", times_us=disp_t, values=disp_mhz,
         color=CLOCK_COLOR, linestyle="-", linewidth=1.35,
         peak=ref if ref is not None else peak_raw, mean=mean,
         sample_count=raw_count,
@@ -249,13 +252,13 @@ def _prepare_clock_strip(
 def _draw_clock_strip(
     ax: Any, clock: PlottedCurve, span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, has_ref: bool = False,
-    xlim_span: tuple[float, float] | None = None,
+    xlim_span: tuple[float, float] | None = None, unit_name: str = "SM",
 ) -> None:
-    """Compact SM clock strip sharing Panel A's time axis, with the boost reference dashed."""
+    """Compact clock strip sharing Panel A's time axis, with the boost reference dashed."""
     mk = "o" if len(clock.times_us) < 2 else None
     ax.plot(
         clock.times_us, clock.values, color=clock.color, linewidth=clock.linewidth,
-        marker=mk, markersize=2.8, label="SM Clock (MHz)", zorder=3,
+        marker=mk, markersize=2.8, label=f"{unit_name} Clock (MHz)", zorder=3,
     )
     finite = clock.values[np.isfinite(clock.values)]
     lo, hi = float(np.min(finite)), float(np.max(finite))
@@ -548,7 +551,9 @@ def _draw_curves(
     peak_max = 100.0
     for c in plotted:
         ax.plot(
-            c.times_us, c.values, color=c.color, linestyle=c.linestyle,
+            c.times_us, c.values, color=c.color,
+            linestyle="none" if c.markers_only else c.linestyle,
+            marker="o" if c.markers_only else None, markersize=5.0,
             linewidth=c.linewidth, label=c.label, zorder=3,
         )
         peak_max = max(peak_max, c.peak)
@@ -652,7 +657,9 @@ def _draw_hw_summary_card(
     if max_samples > 0:
         meta_parts.append(f"{max_samples:,} samples")
     if hw_freq_hz and hw_freq_hz > 0:
-        meta_parts.append(f"{hw_freq_hz / 1000:.0f} kHz")
+        meta_parts.append(
+            f"{hw_freq_hz / 1000:.0f} kHz" if hw_freq_hz >= 1000 else f"{hw_freq_hz:.0f} Hz"
+        )
     align_note = str(hardware_alignment_note).strip() if hardware_alignment_note else ""
     if align_note:
         meta_parts.append(align_note)

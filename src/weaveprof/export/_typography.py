@@ -9,6 +9,7 @@ import math
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -81,6 +82,45 @@ _COMPUTE_PREFIX_RE = re.compile(r"^compute\s*(?:—|-|:)\s*", re.IGNORECASE)
 _SCALE_MULT_RE = re.compile(
     r"(?<![A-Za-z0-9_])[x×]\d+(?:\.\d+)?(?![A-Za-z0-9_])", re.IGNORECASE
 )
+
+
+@dataclass(frozen=True)
+class Labels:
+    """What this device calls its compute unit, its lane group and its thread block.
+
+    The defaults are the wording every homogeneous device already uses, so a caller
+    that passes nothing draws exactly the panels it drew before.
+    """
+
+    unit: str = "SM"
+    lane: str = "warp"
+    block: str = "CTA"
+    # Heterogeneous unit families in physical unit order: (name, count, first unit).
+    unit_groups: tuple[tuple[str, int, int], ...] = ()
+    # Display name of each lane inside one block, in lane order.
+    lane_names: tuple[str, ...] = ()
+
+    @property
+    def lane_token(self) -> str:
+        return "W" if self.lane == "warp" else self.lane + " "
+
+    def unit_row(self, index: int) -> str:
+        """A physical unit's row label: its family and its number inside that family."""
+        for name, count, start in self.unit_groups:
+            if start <= index < start + count:
+                return f"{name} {index - start:02d}"
+        return f"{self.unit} {index}"
+
+    def lane_row(self, w: int) -> str:
+        return self.lane_names[w] if w < len(self.lane_names) else f"{self.lane_token}{w:02d}"
+
+    def families(self) -> str:
+        """The unit families as a count breakdown, or empty on a homogeneous device."""
+        return " + ".join(f"{count} {name}" for name, count, _start in self.unit_groups)
+
+
+# Frozen and shared: the wording of a homogeneous device, which every panel defaults to.
+DEFAULT_LABELS = Labels()
 
 
 def _format_duration_us(dur_us: float) -> str:
@@ -162,15 +202,19 @@ def _ordered_slot_ctas(on_sm: np.ndarray, place: np.ndarray, p: int) -> list[int
     return [c for _, _, c in sorted(rows_p)]
 
 
-def _format_cta_prefix(slot_ctas: Sequence[int], places: int) -> str | None:
+def _format_cta_prefix(slot_ctas: Sequence[int], places: int, block: str = "CTA") -> str | None:
     if places <= 1:
         return None
     seen = list(dict.fromkeys(int(c) for c in slot_ctas))
-    return f"CTA {seen[0]}" if len(seen) == 1 else (f"CTA {seen[0]}+" if seen else None)
+    return f"{block} {seen[0]}" if len(seen) == 1 else (f"{block} {seen[0]}+" if seen else None)
 
 
-def _format_warp_row(w: int, role: str, cta_prefix: str | None = None) -> str:
-    base = f"W{w:02d} · {role}" if role else f"W{w:02d}"
+def _format_warp_row(
+    w: int, role: str, cta_prefix: str | None = None, lane: str = "W", lane_label: str | None = None
+) -> str:
+    base = lane_label if lane_label is not None else f"{lane}{w:02d}"
+    if role:
+        base = f"{base} · {role}"
     return f"{cta_prefix} · {base}" if cta_prefix else base
 
 
@@ -185,6 +229,8 @@ def _build_warp_rows(
     row_offset: int = 0,
     cta_prefix: str | None = None,
     active_rows: set[int] | None = None,
+    lane: str = "W",
+    lane_names: Sequence[str] = (),
 ) -> tuple[list[str], list[str], set[int], list[str]]:
     """Shared warp-row / unobserved / role-summary builder for Panels C & D."""
     n = timeline.warps_per_cta
@@ -200,7 +246,10 @@ def _build_warp_rows(
     for w in range(n):
         r_idx = row_offset + w
         role = roles.get(w, "")
-        rows_out.append(_format_warp_row(w, role, cta_prefix=cta_prefix))
+        rows_out.append(_format_warp_row(
+            w, role, cta_prefix=cta_prefix, lane=lane,
+            lane_label=lane_names[w] if w < len(lane_names) else None,
+        ))
         row_roles_out.append(role)
         exp_idle = w in explicit and _is_explicit_idle(explicit[w])
         if not exp_idle and (

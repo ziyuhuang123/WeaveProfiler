@@ -110,6 +110,9 @@ class RecorderConstants:
     launch: int  # which launch of the kernel records, counted from 0
     segment_log2: int  # a segment holds 2 ** segment_log2 records; not used by the counting build
     warps_per_cta: int  # not used by the counting build, which reads it off the block size
+    # Lanes one block runs on a device whose lanes are heterogeneous, as its description
+    # declares them; 0 when the launch alone decides (a homogeneous device).
+    lanes_per_block: int = 0
 
 
 class Frontend(Protocol):

@@ -30,6 +30,10 @@ class RunPlan:
     # The collector's markers: before call `first` and after call `last` (counted from 1).
     mark_calls: tuple[int, int] | None = None
     buffer_bytes: int | None = None  # size of the record buffer; None for the original build
+    # Which target-process helper backend maps the record buffer and drives the device
+    # runtime. "default" is the fixed-address driver core; a platform may name another
+    # (e.g. a dynamically loaded device-runtime core). The runner writes it into plan.json.
+    backend: str = "default"
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,9 @@ class HardwareData:
     samples: dict[int, Any]
     uuids: dict[int, str]  # physical index -> the device's UUID, to match a process's device
     missing: tuple[str, ...]  # curves of the description that the collection did not have
+    # "time_series": high-frequency sampled curves on a shared clock; "per_dispatch":
+    # one aggregate metric row per kernel dispatch (never a fabricated high-frequency series).
+    resolution: str = "time_series"
 
 
 @dataclass(frozen=True)
