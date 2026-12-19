@@ -123,7 +123,7 @@ def profile(
     `paths.runs()`. Never raises: unexpected engine errors return `ExitCode.INTERNAL`.
     """
     host = socket.gethostname()
-    artifacts = work = None
+    artifacts = work = call = None
     try:
         # Take the per-machine lock before creating artifacts so `clean` cannot race with it.
         with OneCall() as lock:
@@ -162,6 +162,15 @@ def profile(
             )
             _keep_secrets_out(artifacts, ExitCode.INTERNAL)
         return _internal_result(error, artifacts, host)
+    except decode.Uncalibrated as error:
+        if artifacts is None:
+            return refused([error.problem()], error.next, input_dir, out_dir)
+        code = _write_feedback(artifacts, [error.problem()], error.next)
+        _keep_secrets_out(artifacts, code)
+        notices = tuple(
+            runner.mask_text(note, os.environ) for note in getattr(call, "notices", ())
+        )
+        return _result(code, host, artifacts, (), notices=notices)
     except Exception as error:
         if artifacts is not None:
             feedback = _unexpected(error, artifacts)
@@ -392,11 +401,39 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
     plan = _vocabulary(summary, out_dir)
     probe = read_input(ProbeSpec, out_dir / INPUT / probe_format.FILE_NAME)
     env = summary.get("env") if isinstance(summary, dict) else {}
-    timer_hz = int(env.get("timer_hz") or 1_000_000_000)
-    timeline = decode.read_timeline(
-        records_file, constants, plan,
-        timer_hz=timer_hz, timer_domains=env.get("timer_domains") or (),
-    )
+    env = env if isinstance(env, dict) else {}
+    # Only a legacy artifact that truly lacks the key defaults to 1 GHz; an explicit
+    # non-positive or non-integer rate is refused, never silently recovered.
+    if "timer_hz" in env:
+        timer_hz = env["timer_hz"]
+        if not isinstance(timer_hz, int) or isinstance(timer_hz, bool) or timer_hz <= 0:
+            raise _no_trace(
+                f"{SUMMARY}'s env.timer_hz is not a positive integer: {timer_hz!r}",
+                "Re-export from a call whose device description declares a valid tick rate.",
+            )
+    else:
+        timer_hz = 1_000_000_000
+    offsets_raw = env.get("timer_domain_offsets_ticks")
+    try:
+        offsets = (
+            {int(d): int(o) for d, o in offsets_raw.items()}
+            if isinstance(offsets_raw, dict) else None
+        )
+    except (TypeError, ValueError):
+        raise _no_trace(
+            f"{SUMMARY}'s env.timer_domain_offsets_ticks is not a domain-to-integer map: "
+            f"{offsets_raw!r}",
+            "Re-export from a call whose cross-domain calibration was recorded.",
+        ) from None
+    try:
+        timeline = decode.read_timeline(
+            records_file, constants, plan,
+            timer_hz=timer_hz, timer_domains=env.get("timer_domains") or (),
+            timer_domain_offsets_ticks=offsets,
+            timer_domain_uncertainty_ns=env.get("timer_domain_uncertainty_ns"),
+        )
+    except decode.Uncalibrated as error:
+        raise _no_trace(str(error), error.next) from error
     asked, whole = trace.cost(timeline, shown)
     if asked > trace.BUDGET:
         raise _no_trace(
@@ -929,9 +966,13 @@ class _Call:
         self.figure_meta: dict[str, Any] = {}
         self.figure_next = FIGURE_NEXT
         self._power_box: dict[str, Any] = {"data": None, "why": "not available: run 6 did not run"}
+        self.run_env: Mapping[str, str] = {}
+        self._timer_calibration: Any = None
+        self._timer_calibration_looked = False
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
+        self.run_env = spec.env
         probe = probe_format.load(self.inputs, self.source)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
@@ -1560,6 +1601,33 @@ class _Call:
         }
         return processes, data
 
+    def _timer_offsets(self, platform: Platform | None) -> tuple[dict[int, int] | None, int | None]:
+        """Calibrated cross-domain wall-timer offsets for this call, measured once.
+
+        Only a platform declaring more than one timer domain needs them. The vendor's
+        calibration probe runs on this machine; when it cannot complete, the answer is
+        None (uncalibrated) and the decoder refuses a unified cross-domain timeline --
+        the offsets are never guessed from the records.
+        """
+        if platform is None or len(platform.timer_domains) < 2:
+            return None, None
+        if not self._timer_calibration_looked:
+            self._timer_calibration_looked = True
+            calibrate = getattr(vendor_of(platform), "calibrate_timer_domains", None)
+            if callable(calibrate):
+                try:
+                    self._timer_calibration = calibrate(platform, self.run_env)
+                except Exception as error:  # noqa: BLE001 - uncalibrated, never guessed
+                    self.notices.append(
+                        f"cross-domain timer calibration did not complete "
+                        f"({type(error).__name__}): a unified cross-domain timeline "
+                        "will be refused if the records span domains"
+                    )
+        calibration = self._timer_calibration
+        if calibration is None:
+            return None, None
+        return dict(calibration.offsets_ticks), calibration.uncertainty_ns
+
     def _decode_recording_run(
         self,
         run6,
@@ -1581,9 +1649,11 @@ class _Call:
         """
         timer_hz = platform.timer_hz if platform is not None else 1_000_000_000
         domains = tuple(d.units for d in platform.timer_domains) if platform is not None else ()
+        offsets, uncertainty = self._timer_offsets(platform)
         timelines = {
             gpu: decode.read_timeline(
-                p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains
+                p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains,
+                timer_domain_offsets_ticks=offsets, timer_domain_uncertainty_ns=uncertainty,
             )
             for gpu, p in run6[0].items()
         }
@@ -2045,6 +2115,11 @@ class _Call:
                 "sm_count": platform.compute_units,
                 "timer_hz": platform.timer_hz,
                 "timer_domains": [list(d.units) for d in platform.timer_domains],
+                "timer_domain_offsets_ticks": (
+                    {str(d): int(o) for d, o in self._timer_offsets(platform)[0].items()}
+                    if self._timer_offsets(platform)[0] is not None else None
+                ),
+                "timer_domain_uncertainty_ns": self._timer_offsets(platform)[1],
                 "gpus_used": cards,
                 "gpus_by_run": by_run,
                 "weaveprof": _engine_version(),
