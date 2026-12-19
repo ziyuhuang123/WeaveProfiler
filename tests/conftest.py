@@ -42,7 +42,7 @@ def private_home(tmp_path_factory, monkeypatch) -> Path:
     """
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
-    for moved in ("QWEN_HOME", "CODEX_HOME"):
+    for moved in ("QWEN_HOME", "CODEX_HOME", "WEAVEPROF_HOME"):
         monkeypatch.delenv(moved, raising=False)
     return home
 

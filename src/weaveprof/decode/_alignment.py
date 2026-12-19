@@ -203,6 +203,9 @@ def align_hardware(
             f"(<= {abs_tol_ns:.0f} ns and <= {ALIGN_RELAXED_LIMIT_PCT:g}%)"
         )
     block["curves"] = {name: _curve_stats(aligned[name]) for name in curve_names}
+    block["curve_sampling"] = {
+        name: _curve_sampling(aligned["time"], aligned[name]) for name in curve_names
+    }
     return aligned, block
 
 
@@ -470,3 +473,19 @@ def _curve_stats(values: np.ndarray) -> dict[str, float] | None:
     # description's business, not this module's.
     _at_most(mean, peak, "a curve's mean is above its own peak")
     return {"mean": mean, "peak": peak}
+
+
+def _curve_sampling(times: np.ndarray, values: np.ndarray) -> dict[str, Any]:
+    """How many points of this curve are real measurements, and the period they came at.
+
+    Sensors of different rates share one timestamp grid, so a curve's own rate is the
+    spacing of its own finite points - never the grid's, which is the fastest sensor's.
+    """
+    ok = np.isfinite(values)
+    found: dict[str, Any] = {"samples": int(ok.sum())}
+    if int(ok.sum()) >= 2:
+        period = float(np.median(np.diff(np.sort(times[ok].astype(np.int64)))))
+        if period > 0:
+            found["period_ns"] = round(period, 1)
+            found["rate_hz"] = int(round(1e9 / period))
+    return found

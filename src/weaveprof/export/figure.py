@@ -136,6 +136,7 @@ from weaveprof.export._power import POWER_STRIP_H_IN as POWER_STRIP_H_IN
 from weaveprof.export._power import PlottedCurve as PlottedCurve
 from weaveprof.export._power import _bin_curve_for_display as _bin_curve_for_display
 from weaveprof.export._power import _curve_style as _curve_style
+from weaveprof.export._power import _distinct_rates as _distinct_rates
 from weaveprof.export._power import _draw_clock_strip as _draw_clock_strip
 from weaveprof.export._power import _draw_curves as _draw_curves
 from weaveprof.export._power import _draw_hw_summary_card as _draw_hw_summary_card
@@ -1088,6 +1089,11 @@ def _draw(
         else np.zeros(0)
     )
     clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
+    # Sensors of different rates share one timestamp grid; when they do, every curve
+    # names its own measured rate so none is read at another one's rate.
+    mixed_rates = len(_distinct_rates(
+        [*plotted_hw, *([clock_curve] if clock_curve is not None else [])]
+    )) > 1
     plotted_power = _prepare_power_strip(power, span=panel_b.span)
     run_power_strip = None if plotted_power is not None else _prepare_run_power_strip(power_block)
     has_in_win_power = plotted_power is not None
@@ -1346,7 +1352,7 @@ def _draw(
     if has_hw:
         _draw_curves(
             ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
-            xlim_span=shared_span,
+            xlim_span=shared_span, mixed_rates=mixed_rates,
         )
     else:
         ax_a.axis("off")
@@ -1362,7 +1368,7 @@ def _draw(
             ax_a.tick_params(labelbottom=False)
         _draw_clock_strip(
             ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref,
-            xlim_span=shared_span, unit_name=unit_name,
+            xlim_span=shared_span, unit_name=unit_name, mixed_rates=mixed_rates,
         )
     if ax_power is not None and plotted_power is not None:
         if ax_clock is not None:
