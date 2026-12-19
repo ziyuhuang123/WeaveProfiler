@@ -1,9 +1,10 @@
 """Capability: decide whether the measurement can be trusted (Spec 4.4).
 
 Responsible for: the five blocking checks (output, records, overhead,
-structure, occupancy) and the register-spill flags, which mark but do not
-block. A failed check is reported as problems that say what was measured
-and whose move it is.
+structure, occupancy), the register-spill flags, which mark but do not
+block, and the request-scoped hardware/power gates, which block a call that
+asked for curves it did not get. A failed check is reported as problems that
+say what was measured and whose move it is.
 Not responsible for: producing the evidence (pipeline gathers it), running
 anything again, or changing any input.
 
@@ -27,6 +28,7 @@ from collections.abc import Callable
 
 from weaveprof.checks._binary import compiled_kernel, occupancy, structure
 from weaveprof.checks._common import CheckResult, Evidence, Process, Run, _registered
+from weaveprof.checks._hardware import hardware_gate, power_gate
 from weaveprof.checks._launches import launches_per_call
 from weaveprof.checks._output import output
 from weaveprof.checks._overhead import DRIFT_LIMIT_PCT, LIMIT_PCT, overhead
@@ -43,10 +45,12 @@ __all__ = [
     "Process",
     "Run",
     "compiled_kernel",
+    "hardware_gate",
     "launches_per_call",
     "occupancy",
     "output",
     "overhead",
+    "power_gate",
     "records",
     "stack_flags",
     "structure",

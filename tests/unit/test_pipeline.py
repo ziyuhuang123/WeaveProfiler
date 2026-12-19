@@ -4,7 +4,11 @@ It does what the helper and the recorder would: it reads the run's plan, writes
 result.json with call times and the saved outputs, and, in the instrumented
 copy, the record buffer (the counting build's headers, or the final build's
 records, from the constants the injector wrote into the copy). The compiled
-kernel is given (no disassembler here); there is no collector trace.
+kernel is given (no disassembler here); there is no collector trace. Board power
+is given too for hardware-on calls (no sensor here): the power gate blocks a
+hardware-on call without a power curve, and these tests stand in the collector,
+not the sensor. The gates' own tests live in test_hw_power_gate.py, which runs
+without the power stand-in.
 """
 
 import gzip
@@ -125,6 +129,57 @@ def call(tmp_path, monkeypatch):
     return source, inputs, tmp_path / "out", write_program
 
 
+@pytest.fixture(autouse=True)
+def given_board_power(monkeypatch):
+    """Board power is given for hardware-on calls (no sensor here).
+
+    The power gate blocks a hardware-on call whose platform samples board power but
+    has no power curve. These tests stand in the collector with made-up curves, not
+    the sensor: the real alignment still runs, and only the curves it cannot produce
+    from the made-up collection are filled, on the records' own axis. Hardware-off
+    calls are untouched. test_hw_power_gate.py drives the gate without this stand-in.
+    """
+    import numpy as np
+
+    real_power = pipeline._Call._power
+
+    def power(self, run6, power_box, timelines, mangled, probe, **kwargs):
+        rows, summary, payload = real_power(
+            self, run6, power_box, timelines, mangled, probe, **kwargs
+        )
+        if self.hardware == HardwareMode.OFF:
+            return rows, summary, payload
+        for gpu, (aligned, _block) in rows.items():
+            if aligned is not None:
+                continue
+            timeline = timelines.get(gpu)
+            span = (
+                int(timeline.warps["end"].max())
+                if timeline is not None and len(timeline.warps)
+                else 2010
+            )
+            curve = np.zeros(
+                3, dtype=[("time", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8")]
+            )
+            curve["time"] = [span // 6, span // 2, (5 * span) // 6]
+            curve["power_w"] = [680.0, 1140.0, 1085.0]
+            curve["power_limit_w"] = [1100.0, 1100.0, 1100.0]
+            block = {
+                "available": True,
+                "source": "given (no sensor here)",
+                "alignment_confidence": "ok",
+                "limit_kind": "enforced",
+            }
+            rows[gpu] = (curve, block)
+            summary.setdefault("gpus", {})[gpu] = dict(block)
+            summary["available"] = True
+            summary.setdefault("source", "given (no sensor here)")
+            summary.setdefault("sample_interval_s", 0.02)
+        return rows, summary, payload
+
+    monkeypatch.setattr(pipeline._Call, "_power", power)
+
+
 def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
     source, inputs, out, _ = call
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
@@ -132,7 +187,8 @@ def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
     assert result.code == ExitCode.PASS and result.read == "summary.json"
     assert result.flagged == 0
     summary = json.loads((out / "summary.json").read_text())
-    assert set(summary["checks"]) == {c.value for c in list(Check)[3:]}
+    # The five blocking checks; hardware/power are request-scoped gates, not checks entries.
+    assert set(summary["checks"]) == {"output", "records", "overhead", "structure", "occupancy"}
     assert all(c["pass"] for c in summary["checks"].values()), summary["checks"]
     assert summary["time"]["overhead_pct"] == {"kernel": None, "call": 2.0, "basis": "call"}
     assert summary["kernel"]["grid"] == [1, 1, 1] and summary["kernel"]["warps_per_cta"] == 2

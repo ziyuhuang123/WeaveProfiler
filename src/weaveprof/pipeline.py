@@ -98,6 +98,12 @@ FIGURE_NO_HARDWARE_NEXT = (
     "read per_gpu[].hardware.why there, fix the collector or its alignment, or call again "
     "with --hardware off to draw the software-only figure."
 )
+FIGURE_NO_POWER_NEXT = (
+    "Tell the person overview.png was not drawn: hardware collection was requested on a "
+    "platform with board-power sampling, but no valid power curve can be rendered. Read "
+    "power.why and per_gpu[].hardware.why in summary.json, fix the power sampler or its "
+    "alignment, or call again with --hardware off to draw the software-only figure."
+)
 # Per-machine lock file name; machine name is included when home is shared across hosts.
 LOCK_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 ANY_MACHINE = "any-machine"
@@ -1120,6 +1126,30 @@ class _Call:
         power_rows, power_summary = _commit_power_artifact(
             self.artifacts, timelines, power_rows, power_summary, power_payload
         )
+        # Requested curves are blocking evidence. The renderer owns renderability, but
+        # checks owns the gate: pass its predicates in rather than importing export there.
+        requested_problems = [
+            *checks.hardware_gate(
+                self.hardware,
+                hardware_rows,
+                renderable=lambda aligned, _block: figure.has_panel_a_curves(aligned, platform),
+            ),
+            *checks.power_gate(
+                self.hardware,
+                power_rows,
+                supported=callable(getattr(vendor, "power_sampler", None)),
+                renderable=lambda aligned, block: (
+                    figure._prepare_power_strip(aligned) is not None
+                    or figure._prepare_run_power_strip(block) is not None
+                ),
+                skipped={
+                    gpu for gpu, (_, block) in hardware_rows.items() if _is_skipped_first(block)
+                },
+            ),
+        ]
+        extra.extend(requested_problems)
+        if requested_problems:
+            self._refuse_requested_figure(requested_problems[0])
         evidence = checks.Evidence(
             probe=probe,
             plan=plan,
@@ -1213,22 +1243,26 @@ class _Call:
         trace_timelines = [timelines[g] for g in gpu_order]
         shown = select(draw_timelines, Selection(None, None))
         arch = (kernel[1].arch or None) or (platform.archs[0] if platform.archs else None)
-        no_picture = self._draw(
-            draw_timelines,
-            probe,
-            run6[1],
-            shown,
-            platform,
-            hardware_rows,
-            flags,
-            arch=arch,
-            chosen_gpu=primary_gpu,
-            diagnostic_grade=diagnostic_grade,
-            power_rows=power_rows,
-            gpu_labels=draw_order,
-            gpu_windows_ns=recorded_windows,
-        )
-        if no_picture is not None:
+        if requested_problems:
+            # Already present in `extra`; no GPU's missing requested curve may leave a figure.
+            no_picture = requested_problems[0]
+        else:
+            no_picture = self._draw(
+                draw_timelines,
+                probe,
+                run6[1],
+                shown,
+                platform,
+                hardware_rows,
+                flags,
+                arch=arch,
+                chosen_gpu=primary_gpu,
+                diagnostic_grade=diagnostic_grade,
+                power_rows=power_rows,
+                gpu_labels=draw_order,
+                gpu_windows_ns=recorded_windows,
+            )
+        if no_picture is not None and not requested_problems:
             problems = [*problems, no_picture]
         code = _code(problems) if problems else ExitCode.PASS
         if not self.failed:
@@ -1266,10 +1300,12 @@ class _Call:
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
             nexts = [r.next for r in results if not r.passed and r.next]
-            if any(p.check != Check.ENVIRONMENT for p in extra):
+            if any(p.check not in _NON_LAUNCH_CHECKS for p in extra):
                 nexts.append(_LAUNCHES_NEXT)
             if any(p.check == Check.ENVIRONMENT for p in extra):
                 nexts.append(_HARDWARE_NEXT)
+            if any(p.check in (Check.HARDWARE, Check.POWER) for p in extra):
+                nexts.append(_CURVES_NEXT)
             if no_picture is not None:
                 nexts.append(self.figure_next)
             _write_feedback(self.artifacts, problems, " ".join(dict.fromkeys(nexts)))
@@ -1378,6 +1414,29 @@ class _Call:
             )
         return None
 
+    def _refuse_requested_figure(self, problem: Problem) -> None:
+        """Remove stale output and explain why a requested-curve gate forbids a new figure."""
+        stale = self.artifacts / FIGURE
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+        gpu = problem.measured["gpu"]
+        why = problem.measured["why"]
+        if problem.check == Check.POWER:
+            self.figure_next = FIGURE_NO_POWER_NEXT
+            self.notices.append(
+                f"overview.png was not drawn: hardware was requested ({self.hardware.value}) "
+                f"and this platform supports board power, but GPU {gpu} has no renderable "
+                f"power curve ({why}); --hardware off draws the software-only figure"
+            )
+            return
+        self.figure_next = FIGURE_NO_HARDWARE_NEXT
+        self.notices.append(
+            f"overview.png was not drawn: hardware was requested ({self.hardware.value}) but "
+            f"GPU {gpu} has no renderable hardware curve ({why}); a figure without Panel A "
+            "would misreport the measurement. summary.json holds the whole software timeline; "
+            "--hardware off draws it without hardware curves"
+        )
+
     def _refuse_figure_without_hardware(self, gpu: str, block: Mapping[str, Any]) -> Problem:
         """No overview.png without the hardware curve the caller asked for.
 
@@ -1399,7 +1458,7 @@ class _Call:
             "--hardware off draws it without hardware curves"
         )
         return Problem(
-            check=Check.ENVIRONMENT,
+            check=Check.HARDWARE,
             what=(
                 f"overview.png was not drawn: GPU {gpu} has no aligned hardware curve ({why})"
             ),
@@ -1938,7 +1997,7 @@ class _Call:
             }
             per_gpu.append(row)
         check_part = {r.check.value: r.summary for r in results}
-        for p in (p for p in extra if p.check != Check.ENVIRONMENT):
+        for p in (p for p in extra if p.check not in _NON_LAUNCH_CHECKS):
             check_part.setdefault("launches", {"pass": False, "problems": []})
             check_part["launches"]["problems"].append(p.what)
         cards, by_run, timing_moved, other_moved = _gpus_used({n: r[0] for n, r in runs.items()})
@@ -2181,6 +2240,14 @@ _FIRST_ONLY_WHY = (
 _HARDWARE_NEXT = (
     "Hardware data was asked for and not collected: everything else is in the artifacts. "
     "Tell the user what is missing (see the problem); do not change the input for it."
+)
+# Extra problems that are not about the trace's launches fitting the traced calls.
+_NON_LAUNCH_CHECKS = (Check.ENVIRONMENT, Check.HARDWARE, Check.POWER)
+_CURVES_NEXT = (
+    "Curves were asked for and are missing or unplaceable: the software timeline is in the "
+    "artifacts, but the call did not pass. Tell the user what is missing (see the problems); "
+    "fix the collector, its alignment or the power sensor, or call again with --hardware off "
+    "for a software-only measurement."
 )
 # Recoverable collector export/read failures during hardware capture (not engine bugs).
 _CAPTURE_READ_ERRORS = (subprocess.SubprocessError, OSError, sqlite3.Error, ValueError)
