@@ -77,9 +77,18 @@ def test_header_uses_wave64_amdgpu_clocks_physical_cu_and_masked_streaming_store
     assert "__builtin_amdgcn_s_memrealtime() * 10ULL" in text
     assert "__builtin_readcyclecounter()" in text
     assert "(xcc << 6) | (se << 4) | cu" in text
-    # The sparse hardware bitfield is compressed to a contiguous dense CU rank so the
-    # figure's CU axis is 0..N-1 (80 physical CUs -> 0..79), not the gapped 0..255.
-    assert "xcc * 20u + se * 5u + (cu < 4u ? cu : 4u)" in text
+    # The anchor keeps the real sparse (xcc, se, cu) identity, marked with WP_AUX_SPARSE,
+    # and the decoder ranks the observed ids one-to-one. A guessed in-kernel compression
+    # such as min(cu, 4) would alias two distinct physical CUs onto one axis slot (P1).
+    assert "return WP_AUX_SPARSE | ((xcc << 6) | (se << 4) | cu);" in text
+    assert "#define WP_AUX_SPARSE 0x80000000u" in text
+    assert "min(cu" not in text and "(cu < 4u ? cu : 4u)" not in text
+    assert records.AUX_SPARSE_PHYSICAL == 0x8000_0000
+    # A full segment accumulates every dropped probe, and the launch ticket is atomic so
+    # two overlapping launches cannot both claim the recorded one (P1).
+    assert "if (cur != WP_INERT && (next & WP_SEGMENT_MASK) == 0u)" in text
+    assert "header(WP_SEGMENT_OF_(cur))[3] += 1u;" in text
+    assert "const unsigned launch = __atomic_fetch_add(h + 2, 1u, __ATOMIC_RELAXED);" in text
     assert "v_cmp_ne_u32_e64" in text and "s_and_saveexec_b64" in text
     assert "global_store_dwordx4" in text and "off nt" in text
     assert "s_mov_b64 exec" in text

@@ -281,6 +281,13 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     c0 = flat["clock"][base + 2].astype(np.int64)
     c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
     sm = flat["aux"][base + 1].astype(np.int64)
+    sparse = (sm & records.AUX_SPARSE_PHYSICAL) != 0
+    if sparse.any():
+        if not sparse.all():
+            raise Impossible("mixed sparse and dense physical compute-unit anchor encodings")
+        physical = sm & ~records.AUX_SPARSE_PHYSICAL
+        observed = np.unique(physical)
+        sm = np.searchsorted(observed, physical).astype(np.int64)
     rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
     # The probes' records, all warps after one another, in each warp's order.
     stop = np.where(closed, count - 2, count)

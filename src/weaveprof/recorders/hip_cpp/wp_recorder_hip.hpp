@@ -88,10 +88,9 @@
 //
 //   Clocks: __builtin_amdgcn_s_memrealtime() is the card-wide 100 MHz monotonic
 //   counter (1 tick = 10 ns), so wall_ns = s_memrealtime * 10. Cycles are the
-//   per-CU __builtin_readcyclecounter(). Each anchor records a dense physical CU
-//   index 0..N-1: physical_cu() reads the hardware SCU/SE/CU id registers, whose
-//   raw bitfield (xcc << 6) | (se << 4) | cu spans 0..255 with harvested gaps, and
-//   compresses the populated CUs to a contiguous rank (see physical_cu below).
+//   per-CU __builtin_readcyclecounter(). Each anchor records WP_AUX_SPARSE alongside
+//   the sparse physical CU encoding (xcc << 6) | (se << 4) | cu, which preserves the
+//   real hardware identity across harvested CU gaps. Readers densely rank observed ids.
 //
 //   Probes write one 16-byte record with a single masked global_store_dwordx4
 //   (off nt streaming) after v_cmp_ne_u32_e64 / s_and_saveexec_b64, restoring
@@ -118,6 +117,8 @@
 #define WP_TAG_OPEN 0x40000000u
 #define WP_TAG_CLOSE 0x08000000u
 #define WP_TAG_CLOCK 0x10000000u
+// Anchor aux: the low bits are a sparse physical CU id, densely ranked by the decoder.
+#define WP_AUX_SPARSE 0x80000000u
 
 #define WP_STR2_(x) #x
 #define WP_STR_(x) WP_STR2_(x)
@@ -151,6 +152,7 @@ typedef unsigned __attribute__((ext_vector_type(4))) u4;
 static_assert(WP_BASE == 0x600000000000ULL, "WP_BASE must match the host's fixed VMM base");
 static_assert(WP_LOST_WORD == WP_BASE + 12ULL, "WP_LOST_WORD must be WP_BASE + 12");
 static_assert(WP_TAG_CLOSE <= WP_TAG_OPEN && WP_TAG_CLOCK != 0u, "recorder tag layout");
+static_assert(WP_AUX_SPARSE == 0x80000000u, "sparse anchor aux marker must match records.py");
 
 __attribute__((device, always_inline)) inline unsigned workgroup_size_x() {
     return __builtin_amdgcn_workgroup_size_x();
@@ -193,13 +195,9 @@ __attribute__((device, always_inline)) inline unsigned physical_cu() {
     unsigned cu = __builtin_amdgcn_s_getreg((3u << 11) | (8u << 6) | 4u);
     unsigned se = __builtin_amdgcn_s_getreg((1u << 11) | (13u << 6) | 4u);
     unsigned xcc = __builtin_amdgcn_s_getreg((3u << 11) | (0u << 6) | 20u);
-    // The raw bitfield (xcc << 6) | (se << 4) | cu spans 0..255: each XCC populates
-    // only 20 of its 64 CU slots, so the sparse ids leave gaps the figure cannot place.
-    // Compress the 80 physical CUs (4 XCC x 4 SE x 5 CU) to a contiguous 0..79. Every
-    // SE enables 5 of the 6 CU slots {0..5} with the disabled slot at 4 or 5, so
-    // min(cu, 4) is the CU's dense rank within its SE (verified against the hardware
-    // id distribution: SE0/SE2 enable {0,1,2,3,4}, SE1/SE3 enable {0,1,2,3,5}).
-    return xcc * 20u + se * 5u + (cu < 4u ? cu : 4u);
+    // Preserve and mark the sparse hardware identity. In particular, CU 4 and CU 5 are
+    // distinct; compressing either one to a guessed dense rank aliases anchors.
+    return WP_AUX_SPARSE | ((xcc << 6) | (se << 4) | cu);
 }
 __attribute__((device, always_inline)) inline unsigned dynamic_shared() {
     unsigned total = ((const unsigned __attribute__((address_space(4)))*)
@@ -304,6 +302,13 @@ __attribute__((device, always_inline)) inline void record(unsigned& cur, unsigne
         : [addr] "v"(addr), [data] "v"(data)
         : "vcc", "scc"
     );
+    // The write is dropped exactly when the wrapped index is zero, which leaves the cursor
+    // parked on the segment's last usable index: every later probe of this wave is lost as
+    // well and each one is counted here. A successful write into that last slot advances the
+    // cursor to it without counting. Only lane 0 carries a real cursor (the rest are
+    // WP_INERT), so this counts once per dropped probe.
+    if (cur != WP_INERT && (next & WP_SEGMENT_MASK) == 0u)
+        header(WP_SEGMENT_OF_(cur))[3] += 1u;
 #else
     (void)aux;
 #endif
@@ -324,8 +329,9 @@ struct Scope {
     __attribute__((device, always_inline)) void in() { check_held(held, cur); cur = take(); }
 };
 
-// In the entry function of the profiled kernel: open the segment on entry, if
-// this is the launch to record, and close it on every way out.
+// In the entry function of the profiled kernel: atomically take this segment's launch
+// ticket, open it only for the selected launch, and close it on every way out. The atomic
+// ticket is required because overlapping launches execute constructors concurrently.
 struct KernelScope {
     unsigned cur;
     unsigned held = WP_INERT;
@@ -333,8 +339,9 @@ struct KernelScope {
         const unsigned segment = lane0_segment();
         if (segment == WP_INERT) return;
         unsigned* h = header(segment);
-        const unsigned launch = h[2];
-        h[2] = launch + 1u;
+        // A compiler builtin, not the runtime's atomicAdd: this header carries no external
+        // dependency and is injected ahead of the target's own includes.
+        const unsigned launch = __atomic_fetch_add(h + 2, 1u, __ATOMIC_RELAXED);
         if (launch != WP_LAUNCH) return;
         if (segment == 0u) {
             unsigned* info = header(WP_NSEGMENTS);

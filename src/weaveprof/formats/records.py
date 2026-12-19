@@ -52,6 +52,11 @@ TAG_OPEN = 0x4000_0000  # entry anchor: clock is the global timer in ns, aux the
 TAG_CLOSE = 0x0800_0000  # exit anchor: the same
 TAG_CLOCK = 0x1000_0000  # follows each anchor: the cycle counter at that moment
 
+# In an entry anchor's aux word: the remaining bits are a sparse physical unit ID.
+# Decode ranks the actually observed IDs one-to-one instead of assuming a hardware-
+# specific fixed-width coordinate map. Backends with already-dense IDs leave it clear.
+AUX_SPARSE_PHYSICAL = 0x8000_0000
+
 _INFO_WORDS = 7
 
 

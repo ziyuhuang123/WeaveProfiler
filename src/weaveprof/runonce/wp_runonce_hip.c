@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Must equal WP_BASE in recorders/hip_cpp/wp_recorder_hip.hpp; a test compares the two. */
 #define WP_BASE 0x600000000000ULL
@@ -25,10 +26,14 @@ static char g_error[512];
 static void* g_driver;
 static int (*g_roctx_resume)(int);
 static int (*g_roctx_pause)(int);
-static void* g_buffer;
-static size_t g_size;    /* backed by memory and mapped */
+static void* g_buffer;   /* reserved fixed address, valid while g_reserved is set */
+static size_t g_size;    /* created and, when g_mapped is set, mapped bytes */
 static size_t g_span;    /* reserved: g_size rounded up to whole GiB */
 static hipMemGenericAllocationHandle_t g_handle;
+static int g_reserved;
+static int g_created;
+static int g_mapped;
+static pid_t g_owner_pid;
 
 #define WP_FUNCTIONS(X)                                                                      \
     X(hipInit) X(hipGetErrorName) X(hipGetDevice) X(hipDeviceSynchronize)                    \
@@ -120,6 +125,38 @@ int wp_open(int* ordinal, char uuid[33], char bus[32]) {
 #define WP_OPENED() \
     if (!g_driver) return fail(hipSuccess, "the runtime is not open: wp_open has not succeeded")
 
+static int foreign_mapping_owner(void) {
+    return g_owner_pid != 0 && getpid() != g_owner_pid;
+}
+
+/* Release every resource that was actually acquired, even when an earlier release
+ * fails. `result` is an optional earlier mapping error and is never overwritten. */
+static int cleanup_mapping(int result) {
+    hipError_t r;
+    if (g_mapped) {
+        r = p_hipMemUnmap(g_buffer, g_size);
+        if (r != hipSuccess && result == 0) result = fail(r, "cannot unmap the record buffer");
+    }
+    if (g_created) {
+        r = p_hipMemRelease(g_handle);
+        if (r != hipSuccess && result == 0) result = fail(r, "cannot release the record buffer");
+    }
+    if (g_reserved) {
+        r = p_hipMemAddressFree(g_buffer, g_span);
+        if (r != hipSuccess && result == 0)
+            result = fail(r, "cannot free the record buffer's address range");
+    }
+    g_buffer = NULL;
+    g_size = 0;
+    g_span = 0;
+    memset(&g_handle, 0, sizeof g_handle);
+    g_reserved = 0;
+    g_created = 0;
+    g_mapped = 0;
+    g_owner_pid = 0;
+    return result;
+}
+
 /* Wait for the device. An error left by an earlier launch shows up here. */
 int wp_sync(void) {
     WP_OPENED();
@@ -131,62 +168,77 @@ int wp_sync(void) {
  * anywhere else: the instrumented kernel has the address compiled in. */
 int wp_map(unsigned long long bytes) {
     WP_OPENED();
-    if (g_buffer) return fail(hipSuccess, "the record buffer is already mapped");
+    if (foreign_mapping_owner())
+        return fail(hipSuccess, "the record buffer belongs to another process");
+    if (g_reserved || g_created || g_mapped)
+        return fail(hipSuccess, "the record buffer is already mapped");
+    g_owner_pid = getpid();
     int device = 0;
-    WP_CHECK(p_hipGetDevice(&device), "no current device");
+    hipError_t r = p_hipGetDevice(&device);
+    if (r != hipSuccess) return cleanup_mapping(fail(r, "no current device"));
     hipMemAllocationProp prop;
     memset(&prop, 0, sizeof prop);
     prop.type = hipMemAllocationTypePinned;
     prop.location.type = hipMemLocationTypeDevice;
     prop.location.id = device;
     size_t granularity = 0;
-    WP_CHECK(p_hipMemGetAllocationGranularity(&granularity, &prop,
-                                              hipMemAllocationGranularityMinimum),
-             "cannot ask for the allocation granularity");
+    r = p_hipMemGetAllocationGranularity(&granularity, &prop,
+                                        hipMemAllocationGranularityMinimum);
+    if (r != hipSuccess)
+        return cleanup_mapping(fail(r, "cannot ask for the allocation granularity"));
     size_t size = (size_t)((bytes + granularity - 1) / granularity * granularity);
     size_t span = (size_t)((size + WP_ALIGN - 1) / WP_ALIGN * WP_ALIGN);
     void* got = NULL;
-    hipError_t r = p_hipMemAddressReserve(&got, span, WP_ALIGN, (void*)WP_BASE, 0);
+    r = p_hipMemAddressReserve(&got, span, WP_ALIGN, (void*)WP_BASE, 0);
     if (r != hipSuccess)
-        return fail(r, "cannot reserve %llu bytes of device addresses for the record buffer",
-                    (unsigned long long)span);
-    if (got != (void*)WP_BASE) {
-        p_hipMemAddressFree(got, span);
-        return fail(hipErrorInvalidValue,
-                    "the record buffer must be at device address 0x%llx, but %llu bytes could not be "
-                    "reserved there (the runtime offered %p): something else in this process "
-                    "already uses that address range",
-                    WP_BASE, (unsigned long long)span, got);
-    }
-    r = p_hipMemCreate(&g_handle, size, &prop, 0);
-    if (r != hipSuccess) {
-        p_hipMemAddressFree(got, span);
-        return fail(r, "cannot allocate %llu bytes of device memory for the record buffer",
-                    (unsigned long long)size);
-    }
+        return cleanup_mapping(fail(
+            r, "cannot reserve %llu bytes of device addresses for the record buffer",
+            (unsigned long long)span));
     g_buffer = got;
-    g_size = size;
     g_span = span;
-    WP_CHECK(p_hipMemMap(g_buffer, g_size, 0, g_handle, 0), "cannot map the record buffer");
+    g_reserved = 1;
+    if (got != (void*)WP_BASE)
+        return cleanup_mapping(fail(
+            hipErrorInvalidValue,
+            "the record buffer must be at device address 0x%llx, but %llu bytes could not be "
+            "reserved there (the runtime offered %p): something else in this process "
+            "already uses that address range",
+            WP_BASE, (unsigned long long)span, got));
+    r = p_hipMemCreate(&g_handle, size, &prop, 0);
+    if (r != hipSuccess)
+        return cleanup_mapping(fail(
+            r, "cannot allocate %llu bytes of device memory for the record buffer",
+            (unsigned long long)size));
+    g_created = 1;
+    g_size = size;
+    r = p_hipMemMap(g_buffer, g_size, 0, g_handle, 0);
+    if (r != hipSuccess) return cleanup_mapping(fail(r, "cannot map the record buffer"));
+    g_mapped = 1;
     hipMemAccessDesc access;
     memset(&access, 0, sizeof access);
     access.location = prop.location;
     access.flags = hipMemAccessFlagsProtReadWrite;
-    WP_CHECK(p_hipMemSetAccess(g_buffer, g_size, &access, 1),
-             "cannot give access to the record buffer");
-    WP_CHECK(p_hipMemsetD8((hipDeviceptr_t)g_buffer, 0, g_size), "cannot clear the record buffer");
+    r = p_hipMemSetAccess(g_buffer, g_size, &access, 1);
+    if (r != hipSuccess)
+        return cleanup_mapping(fail(r, "cannot give access to the record buffer"));
+    r = p_hipMemsetD8((hipDeviceptr_t)g_buffer, 0, g_size);
+    if (r != hipSuccess) return cleanup_mapping(fail(r, "cannot clear the record buffer"));
     return 0;
 }
 
 /* Clear the whole buffer: the recorder counts launches from the last clear. */
 int wp_zero(void) {
-    if (!g_buffer) return fail(hipSuccess, "no record buffer is mapped");
+    if (foreign_mapping_owner())
+        return fail(hipSuccess, "the record buffer belongs to another process");
+    if (!g_mapped) return fail(hipSuccess, "no record buffer is mapped");
     WP_CHECK(p_hipMemsetD8((hipDeviceptr_t)g_buffer, 0, g_size), "cannot clear the record buffer");
     return 0;
 }
 
 int wp_read(void* host, unsigned long long offset, unsigned long long bytes) {
-    if (!g_buffer || offset + bytes > g_size)
+    if (foreign_mapping_owner())
+        return fail(hipSuccess, "the record buffer belongs to another process");
+    if (!g_mapped || offset + bytes > g_size)
         return fail(hipSuccess, "read outside the record buffer");
     WP_CHECK(p_hipMemcpyDtoH(host, (hipDeviceptr_t)((char*)g_buffer + offset), (size_t)bytes),
              "cannot read the record buffer");
@@ -237,13 +289,8 @@ int wp_mark(int start) {
 }
 
 int wp_unmap(void) {
-    if (!g_buffer) return 0;
-    WP_CHECK(p_hipMemUnmap(g_buffer, g_size), "cannot unmap the record buffer");
-    WP_CHECK(p_hipMemRelease(g_handle), "cannot release the record buffer");
-    WP_CHECK(p_hipMemAddressFree(g_buffer, g_span),
-             "cannot free the record buffer's address range");
-    g_buffer = NULL;
-    g_size = 0;
-    g_span = 0;
-    return 0;
+    if (foreign_mapping_owner())
+        return fail(hipSuccess, "the record buffer belongs to another process");
+    if (!g_reserved && !g_created && !g_mapped) return 0;
+    return cleanup_mapping(0);
 }
