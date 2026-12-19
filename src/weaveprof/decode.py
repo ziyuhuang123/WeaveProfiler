@@ -704,6 +704,166 @@ def align_hardware(
     return aligned, block
 
 
+POWER_MIN_SAMPLES = 2
+POWER_CLOCK_SKEW_LIMIT_NS = 1_000_000
+POWER_SKEW_FLOOR_NS = 50_000
+POWER_MAX_QUERY_NS = 5_000_000
+_LIMIT_CODE_NAMES = {1: "enforced", 2: "management"}
+
+
+def _limit_kind_of(codes: np.ndarray) -> str:
+    kinds = {_LIMIT_CODE_NAMES[int(c)] for c in codes.tolist() if int(c) in _LIMIT_CODE_NAMES}
+    return next(iter(kinds)) if len(kinds) == 1 else ("mixed" if kinds else "unavailable")
+
+
+def _select_verified_power_indices(
+    q_begin: np.ndarray, q_end: np.ndarray, power_w: np.ndarray, order: np.ndarray, min_ref: int
+) -> np.ndarray | None:
+    """Return independent in-window refresh anchors spaced by `q_begin(b) - q_end(a) >= min_ref`."""
+    if min_ref <= 0:
+        return None
+    w_round = np.round(power_w[order], 3)
+    anchors: list[int] = []
+    for j in range(1, len(order)):
+        if w_round[j] != w_round[j - 1]:
+            idx = int(order[j])
+            if not anchors or int(q_begin[idx]) - int(q_end[anchors[-1]]) >= min_ref:
+                anchors.append(idx)
+    return np.array(anchors, dtype=np.int64) if len(anchors) >= POWER_MIN_SAMPLES else None
+
+
+def align_power(
+    timeline: Timeline | None, window_ns: tuple[int, int] | None, samples: np.ndarray | None, *,
+    source: str, interval_s: float, session_start_mono_ns: int | None,
+    session_start_unix_ns: int | None, min_refresh_ns: int | None = None,
+    capture_window_mono_ns: tuple[int, int] | None = None, sampling_complete: bool = True,
+    truncated: bool = False, sampling_error: str | None = None,
+    timeline_last_ns: float | None = None, max_query_ns: int = POWER_MAX_QUERY_NS,
+    align_limit_pct: float = ALIGN_LIMIT_PCT,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Align board-power samples to the kernel window with verified in-window sensor refreshes."""
+    safe_iv = (
+        float(interval_s)
+        if isinstance(interval_s, (int, float)) and math.isfinite(interval_s) and interval_s > 0
+        else None
+    )
+    max_q, lim_pct = int(max_query_ns), float(align_limit_pct)
+    min_ref = int(min_refresh_ns) if min_refresh_ns is not None else None
+    block: dict[str, Any] = {
+        "available": False, "source": source, "sample_interval_s": safe_iv,
+        "sampling_complete": bool(sampling_complete), "truncated": bool(truncated),
+        "max_query_ns": max_q, "align_limit_pct": lim_pct, "min_refresh_ns": min_ref,
+    }
+    if sampling_error:
+        block["thread_error"] = sampling_error
+    if not sampling_complete or truncated:
+        reason = sampling_error or "sample buffer reached capacity before run finished"
+        return None, block | {"why": f"no power curve: incomplete power sampling ({reason})"}
+    if window_ns is None:
+        return None, block | {"why": "no power curve: profiled launch not in collector trace"}
+    if session_start_mono_ns is None or session_start_unix_ns is None:
+        return None, block | {"why": "no power curve: collector has no session clock anchor"}
+    names = set(samples.dtype.names or ()) if samples is not None else set()
+    if samples is None or not len(samples) or not {"mono_ns", "unix_ns", "power_w"} <= names:
+        return None, block | {"why": "no power curve: no valid power samples for this GPU"}
+    start, end = int(window_ns[0]), int(window_ns[1])
+    span = float(end - start)
+    if timeline_last_ns is not None:
+        last = float(timeline_last_ns)
+    else:
+        last = float(timeline.warps["end"].max()) if (timeline and len(timeline.warps)) else 0.0
+    if not (math.isfinite(span) and span > 0.0 and math.isfinite(last) and last > 0.0):
+        return None, block | {"why": "no power curve: degenerate kernel or timeline window"}
+    error = abs(last - span) / span * 100.0
+    block.update(
+        alignment_error_pct=round(error, 3), kernel_window_ns=[start, end], timeline_last_ns=last,
+        session_start_mono_ns=int(session_start_mono_ns),
+        session_start_unix_ns=int(session_start_unix_ns),
+    )
+    if not (error <= lim_pct):
+        why = f"no power curve: window mismatch {error:.2f}% exceeds {lim_pct:g}%"
+        return None, block | {"alignment_confidence": "rejected", "why": why}
+    raw_mono = samples["mono_ns"].astype(np.int64)
+    has_query, has_scode = "query_ns" in names, "sensor_code" in names
+    if capture_window_mono_ns is not None and not has_query:
+        return None, block | {"why": "no power curve: query_ns required for capture-window bound"}
+    q_ns = samples["query_ns"].astype(np.int64) if has_query else np.zeros(len(samples), "<i8")
+    q_lo, q_hi = q_ns // 2, (q_ns + 1) // 2
+    in_cap = np.ones(len(samples), dtype=bool)
+    if capture_window_mono_ns is not None:
+        c0, c1 = int(capture_window_mono_ns[0]), int(capture_window_mono_ns[1])
+        in_cap = (raw_mono - q_lo >= c0) & (raw_mono + q_hi <= c1)
+    if not in_cap.any():
+        return None, block | {"why": "no power curve: no samples inside Run-6 capture window"}
+    t_ns = raw_mono - (int(session_start_mono_ns) + start)
+    t_utc = samples["unix_ns"].astype(np.int64) - (int(session_start_unix_ns) + start)
+    skew = int(np.max(np.abs(t_utc[in_cap] - t_ns[in_cap])))
+    skew_limit = int(min(POWER_CLOCK_SKEW_LIMIT_NS, max(POWER_SKEW_FLOOR_NS, 0.25 * span)))
+    block.update(clock_mapping_skew_ns=skew, clock_skew_limit_ns=skew_limit)
+    if skew > skew_limit:
+        return None, block | {"why": f"no power curve: clock skew {skew} > {skew_limit} ns"}
+    power_w = samples["power_w"].astype(np.float64)
+    raw_lim = (
+        samples["power_limit_w"].astype(np.float64) if "power_limit_w" in names
+        else np.full(len(samples), np.nan)
+    )
+    limit_w = np.where(np.isfinite(raw_lim) & (raw_lim > 0.0), raw_lim, np.nan)
+    codes = samples["limit_code"] if "limit_code" in names else np.zeros(len(samples), dtype="<i1")
+    scodes = samples["sensor_code"] if has_scode else np.zeros(len(samples), dtype="<i1")
+    valid_idx = np.flatnonzero(
+        in_cap & np.isfinite(power_w) & (power_w > 0.0) & (q_ns >= 0) & (q_ns <= max_q)
+    )
+    if not len(valid_idx):
+        return None, block | {"why": "no power curve: no positive in-bounds power readings"}
+    raw_scodes = {int(c) for c in scodes[valid_idx].tolist()} if has_scode else set()
+    if len(raw_scodes) > 1 or (raw_scodes - {1, 2}):
+        kind = "mixed" if raw_scodes <= {1, 2} else "unknown"
+        return None, block | {"sensor_kind": kind, "why": "no power curve: invalid sensor mode"}
+    if raw_scodes in ({1}, {2}):
+        block["sensor_kind"] = "instant" if raw_scodes == {1} else "average"
+    sorted_idx = valid_idx[np.argsort(t_ns[valid_idx], kind="stable")]
+    _, uniq_pos = np.unique(t_ns[sorted_idx], return_index=True)
+    canon = sorted_idx[uniq_pos]
+    fin_lim = limit_w[canon][np.isfinite(limit_w[canon])]
+    block["run_power_w"] = {
+        "scope": "run6_process", "peak_w": round(float(np.max(power_w[canon])), 2),
+        "mean_w": round(float(np.mean(power_w[canon])), 2),
+        "limit_w": round(float(np.median(fin_lim)), 2) if len(fin_lim) else None,
+        "limit_kind": _limit_kind_of(codes[canon]), "samples": int(len(canon)),
+        "first_sample_ns": int(t_ns[canon[0]]), "last_sample_ns": int(t_ns[canon[-1]]),
+    }
+    if raw_scodes == {2}:
+        why = "no power curve: averaged sensor spans pre-kernel activity; run_power_w only"
+        return None, block | {"why": why}
+    if not has_query or raw_scodes != {1}:
+        return None, block | {"why": "no power curve: instant sensor_code and query_ns required"}
+    if min_ref is None or min_ref <= 0:
+        return None, block | {"why": "no power curve: verified positive refresh period required"}
+    end_bound, q_begin, q_end = min(span, last), t_ns - q_lo, t_ns + q_hi
+    order = canon[(q_begin[canon] >= 0) & (q_end[canon] <= end_bound)]
+    block["polled_samples_in_window"] = int(len(order))
+    if len(order) < POWER_MIN_SAMPLES:
+        why = f"no power curve: {len(order)} sample(s) in window; need {POWER_MIN_SAMPLES}"
+        return None, block | {"samples_in_window": 0, "why": why}
+    verified = _select_verified_power_indices(q_begin, q_end, power_w, order, min_ref)
+    if verified is None:
+        why = "no power curve: <2 verified sensor refreshes inside kernel window"
+        return None, block | {"samples_in_window": 0, "why": why}
+    kept = np.zeros(
+        len(verified), dtype=[("time", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8")]
+    )
+    kept["time"], kept["power_w"], kept["power_limit_w"] = (
+        t_ns[verified], power_w[verified], limit_w[verified],
+    )
+    block.update(
+        available=True, alignment_confidence="ok", limit_kind=_limit_kind_of(codes[verified]),
+        samples_in_window=int(len(verified)),
+        accepted_sample_indices=[int(i) for i in verified.tolist()],
+        first_sample_ns=int(kept["time"][0]), last_sample_ns=int(kept["time"][-1]),
+    )
+    return kept, block
+
+
 def region_hardware(timeline: Timeline, aligned: np.ndarray) -> dict[str, dict[str, Any]]:
     """Per region: each curve's mean while the region ran (question 3 of Spec 1).
 

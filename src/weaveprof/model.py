@@ -10,7 +10,7 @@ Each record gets its fields from the change that first produces one.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +92,27 @@ class CaptureData:
     # Hardware curves when requested and collected; None otherwise (both the figure
     # and the summary report "not collected" when this field is None).
     hardware: HardwareData | None = None
+    # Collector session clock anchor (monotonic and wall epoch in ns): origin of kernel times.
+    session_start_mono_ns: int | None = None
+    session_start_unix_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class PowerData:
+    """Board-level power readouts from the platform sensor around run 6."""
+
+    source: str  # summary sensor label
+    interval_s: float  # requested polling interval (not hardware sensor refresh period)
+    samples: dict[str, Any]  # physical UUID -> structured rows of power and limit samples
+    names: dict[str, str] = field(default_factory=dict)
+    sources: dict[str, str] = field(default_factory=dict)  # uuid -> per-device sensor label
+    sensor_kinds: dict[str, str] = field(default_factory=dict)  # uuid -> instant/average/mixed
+    min_refresh_by_uuid: dict[str, int] = field(default_factory=dict)  # uuid -> min refresh ns
+    capture_window_mono_ns: tuple[int, int] | None = None  # [start_mono_ns, stop_mono_ns]
+    complete: bool = True  # False when worker thread raised an exception
+    truncated_uuids: frozenset[str] = frozenset()  # UUIDs that hit row capacity
+    error: str | None = None
+    note: str = ""
 
 
 @dataclass(frozen=True)

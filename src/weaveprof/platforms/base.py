@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol
 
 from weaveprof.formats._base import Strict
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, Instance
+from weaveprof.model import CaptureData, Instance, PowerData
 
 
 class UnitLimits(Strict):
@@ -62,6 +62,8 @@ class Platform(Strict):
     metric_frequency_hz: int
     metric_frequency_secondary_hz: int = 20000
     metric_config: str | None = None
+    # Empirically verified minimum board-power sensor refresh period (ns); None when unverified.
+    power_min_refresh_ns: int | None = None
     curves: tuple[HardwareCurve, ...]
 
 
@@ -167,3 +169,18 @@ class Vendor(Protocol):
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         """Extract compiled kernel functions, resource usage, instructions, and probe tags."""
+
+    def power_sampler(
+        self, env: Mapping[str, str] | None = None, platform: Platform | None = None
+    ) -> "PowerSampler | None":
+        """Optional run-6 board-power sampler scoped to `env`, or None if unsupported."""
+
+
+class PowerSampler(Protocol):
+    """Lifecycle contract for an optional run-6 board-level power sampler."""
+
+    why: str | None
+
+    def start(self) -> None: ...
+    def stop(self) -> PowerData | None: ...
+    def close(self) -> None: ...
