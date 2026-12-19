@@ -76,13 +76,13 @@ multi-GPU runs, hardware sampling defaults to the primary GPU at full rate
 
 - Identify the hot loop, active warp roles, and producer-consumer dependencies
   before choosing regions; declare `warp_roles` for warp-specialized kernels.
-- Target **stage-level granularity** inside hot loops (~6-12 core regions is
-  enough): split `load` / prefetch, real waits (`"waiting": true` or `async`),
-  `mma` / compute, `sched`, and `epilogue` / `store` (`references/inputs.md`).
-- Avoid **both** extremes: never settle for outer-shell probes (`pitfalls.md`
-  13), and never micro-fragment one-shot setup/init (`setup_init_*`, prefetch)
-  or trivial pointer/state updates (`tile_advance`, `state_update`). Declare
-  `async` only for repeating hot-loop pipelines, not one-shot init/dealloc.
+- Target **per-tile stage granularity** inside the tile/work-item loop (~6-12
+  core regions): split `load` / prefetch, real waits (`"waiting": true` or
+  `async`), `mma` / compute, `sched`, and `epilogue` / `store` (`references/inputs.md`).
+- Avoid **both** extremes: never wrap an outer persistent/tile loop into one
+  full-warp monolith (`records` rejects outer-loop shells with `code == 1`;
+  `pitfalls.md` 13), and never micro-fragment one-shot init or pointer updates.
+  Declare `async` only for repeating hot-loop pipelines, not one-shot setup.
 - Step back on perturbation: if `overhead` (`|overhead_pct| > 10`) fails or
   spills appear, honor exit codes (stop on `code == 2`); for `code == 1`, split
   passes first (`pitfalls.md` 12), then coarsen only hot inner probes.

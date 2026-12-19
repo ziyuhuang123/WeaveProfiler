@@ -95,9 +95,9 @@ CLI subcommands (`weaveprof --version`):
 
 ### Probe Granularity & Diagnostic Quality Guidance
 
-- **Right-sized stage granularity (`load` / `mma` / `store` / `sched` / key `wait`)**: target **~6-12 core hot-loop regions** plus **1-3 repeating hot-loop `async` ops** when authoring examples or generating `probe.json` (see `src/weaveprof/install/skill/SKILL.md` and `src/weaveprof/install/skill/references/inputs.md`).
-- **Avoid both coarse shells and micro-fragmentation**:
-  - Do NOT wrap only an entire persistent loop or top-level warp branch (hides inner stalls even when `code == 0`).
+- **Per-tile stage granularity (`load` / `mma` / `store` / `sched` / key `wait`)**: place probes **inside** the tile or persistent work-item loop so each tile records discrete stages (~6-12 core hot-loop regions plus 1-3 repeating hot-loop `async` ops; see `src/weaveprof/install/skill/SKILL.md` and `src/weaveprof/install/skill/references/inputs.md`).
+- **Avoid both outer-loop monolith shells and micro-fragmentation**:
+  - NEVER wrap an entire persistent or tile loop from outside into a single full-warp monolith span with no inner probes (`weaveprof plan` warns on outer-loop shells and `Check.RECORDS` rejects full-warp outer-loop shells with `code == 1`, `who="agent"`). When inner K-loop probing exceeds the 10% overhead gate, move probes to the per-output-tile level inside the persistent tile loop rather than outside the tile loop.
   - Do NOT micro-fragment 1-line boilerplate: skip one-shot setup/init (`setup_init_*`, descriptor prefetch, startup waits) and trivial pointer/state updates (`tile_advance`, `state_update`, `release_lock`) that flood the legend without adding bottleneck insight.
   - Declare `async` (`issue` -> `wait`) **only for repeating hot-loop producer-consumer pipelines** (e.g., async tile loads or work-queue queries) so issue pins and in-flight depth illuminate steady-state execution — never one-shot allocation/teardown calls.
 - **Adaptive fallback under the exit-code contract**: if measured instrumentation triggers `overhead` (`|overhead_pct| > 10`) or introduces register spills, inspect the reported `Problem` objects and honor `code == 2` stops; for agent-fixable (`code == 1`) cases, first split probes into focused multi-pass runs (e.g. load/wait pass vs compute/epilogue pass), or selectively coarsen only the highest-frequency inner probe to a repeating outer stage while documenting lost inner detail.
