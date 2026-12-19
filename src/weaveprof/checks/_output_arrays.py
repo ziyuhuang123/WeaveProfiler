@@ -179,10 +179,14 @@ def _load_once(saved: _Saved, seen: dict[Path, bytes]) -> _Array:
     every ask is answered with the dtype, shape and declared length of the call asking,
     so a second call describing the same file differently is still checked against its
     own declaration instead of inheriting the first one's.
+
+    The cache is keyed by the resolved path, so two spellings of one file share one read
+    instead of posing as two independent outputs.
     """
-    if saved.path not in seen:
-        seen[saved.path] = saved.path.read_bytes()
-    return _Array(seen[saved.path], saved.dtype, saved.shape, saved.nbytes)
+    key = saved.path.resolve()
+    if key not in seen:
+        seen[key] = saved.path.read_bytes()
+    return _Array(seen[key], saved.dtype, saved.shape, saved.nbytes)
 
 
 # Element types as the helper writes them (torch's names, or an array interface's

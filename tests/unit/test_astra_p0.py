@@ -21,7 +21,7 @@ from weaveprof.export import Selection, figure
 from weaveprof.formats import run as run_format
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
-from weaveprof.model import CaptureData, Instance
+from weaveprof.model import CaptureData, HardwareData, Instance
 
 # --- P0.1: identically truncated outputs must not pass the output gate ---------
 
@@ -575,3 +575,201 @@ def test_panel_c_two_true_concurrent_ctas_still_fold_one_summary_row_each():
     assert panel.folded is True and panel.folded_mode == "per_cta"
     assert panel.rows == ("CTA 0", "CTA 1")
     assert "2 concurrent CTAs" in panel.title
+
+
+# --- Astra final P0-B: one physical file is one output, whatever it is called ----
+
+
+def test_hardlinked_outputs_of_two_calls_are_one_file_not_two_evidences(tmp_path):
+    """call 4 (C.4.bin) and call 5 (C.5.bin) hardlinked to one inode: same dtype, shape,
+    bytes and content, yet the second call overwrote the first call's only evidence."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    assert output_with_recorded(evidence, recorded, recorded_call=4).passed  # two real files
+    run3 = evidence.instrumented[0]["0"]
+    fourth, fifth = run3.directory / "C.4.bin", run3.directory / "C.5.bin"
+    fifth.unlink()
+    os.link(fourth, fifth)
+    assert fifth.stat().st_ino == fourth.stat().st_ino
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    (hit,) = [p for p in result.problems if "one file cannot hold two saved outputs" in p.what]
+    assert hit.measured["call"] == 5 and hit.measured["first_call"] == 4
+    assert hit.measured["file"] == "C.5.bin" and hit.measured["first_file"] == "C.4.bin"
+    assert hit.measured["inode"] == fourth.stat().st_ino
+
+
+@pytest.mark.parametrize("kind", ["symlink", "escape"])
+def test_a_symlinked_or_escaping_output_is_refused_by_the_output_gate(tmp_path, kind):
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    run3 = evidence.instrumented[0]["0"]
+    if kind == "symlink":
+        fifth = run3.directory / "C.5.bin"
+        fifth.unlink()
+        fifth.symlink_to(run3.directory / "C.4.bin")
+        why = "symbolic link"
+    else:
+        (tmp_path / "escaped.bin").write_bytes(b"\x01" * 16)
+        outputs = {**run3.result["outputs"]}
+        outputs["5"] = {"C": {**outputs["5"]["C"], "file": "../escaped.bin"}}
+        run3 = checks.Process(run3.directory, {**run3.result, "outputs": outputs})
+        evidence = dc_replace(evidence, instrumented=({"0": run3}, evidence.instrumented[1]))
+        why = "outside the process directory"
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert any(why in p.what for p in result.problems)
+    assert all(p.check is Check.OUTPUT and p.who == "user" for p in result.problems)
+
+
+# --- Astra final P0-C: one (pid, device) belongs to one GPU ----------------------
+
+
+def _crossed_hardware() -> HardwareData:
+    """Collector indices crossed against the helper's ordinals: hw 0 is GPU "1", hw 1 GPU "0"."""
+    return HardwareData(
+        "hw", 1_000_000, {0: None, 1: None}, {0: "GPU-AAAA-0000", 1: "GPU-BBBB-1111"}, ()
+    )
+
+
+def _crossed_processes(tmp_path):
+    """One PID 42 driving two GPUs: GPU "0" candidates [0, 1], GPU "1" candidates [1, 0]."""
+    return {
+        "0": checks.Process(
+            tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0, "uuid": "BBBB-1111"}}
+        ),
+        "1": checks.Process(
+            tmp_path / "p1", {"pid": 42, "device": {"ordinal": 1, "uuid": "AAAA-0000"}}
+        ),
+    }
+
+
+def test_two_gpus_sharing_one_pid_never_both_claim_the_same_trace_device(tmp_path):
+    """Only device 1 holds the profiled symbol, and both GPUs' fallbacks reach it: the
+    conflict is refused, so neither GPU reads device 1's launches as its own."""
+    data = dc_replace(_other_device_capture(), hardware=_crossed_hardware())
+    processes = _crossed_processes(tmp_path)
+
+    def live(gpu: str, device: int | None) -> bool:
+        return len(capture.process_durations(data, "k", 42, device=device)) > 0
+
+    assert live("0", 1) and live("1", 1) and not live("0", 0)
+    attribution = pipeline._device_attribution({"0": 42, "1": 42}, {"0": [0, 1], "1": [1, 0]}, live)
+    assert attribution == {"0": [], "1": []}
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems
+    assert out[0][0]["0"].kernel_ns is None and out[0][0]["1"].kernel_ns is None
+
+
+def test_recorded_windows_refuse_a_device_two_gpus_would_share(tmp_path):
+    data = dc_replace(_other_device_capture(), hardware=_crossed_hardware())
+    processes = _crossed_processes(tmp_path)
+    timelines = {"0": None, "1": None}
+    assert pipeline._resolve_recorded_windows((processes, data), "k", timelines, PROBE) == {}
+
+
+def test_two_gpus_sharing_one_pid_keep_disjoint_devices_when_both_really_ran(tmp_path):
+    data = dc_replace(_two_device_capture(), hardware=_crossed_hardware())
+    processes = _crossed_processes(tmp_path)
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems == []
+    assert out[0][0]["0"].kernel_ns.tolist() == [300] * pipeline.TIMED
+    assert out[0][0]["1"].kernel_ns.tolist() == [900] * pipeline.TIMED
+    wins = pipeline._resolve_recorded_windows(
+        (processes, data), "k", {"0": None, "1": None}, PROBE
+    )
+    assert wins == {"0": (0, 300), "1": (500_000, 500_900)}
+
+
+def test_a_shared_pid_reports_gpu_labels_without_colliding_with_pid_zero(tmp_path):
+    rows = np.array([(42, 0, i * 1000, i * 1000 + 300, 1) for i in range(3)], dtype=_KERNEL_ROWS)
+    data = CaptureData("trace", None, rows, ("k", "other"), ("k", "other"), None)
+    processes = {
+        "0": checks.Process(tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0}}),
+        "1": checks.Process(tmp_path / "p1", {"pid": 42, "device": {"ordinal": 1}}),
+    }
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert out[0][0]["0"].kernel_ns is None and out[0][0]["1"].kernel_ns is None
+    assert len(problems) == 2
+    by_gpu = {p.measured["gpu"]: p for p in problems}
+    assert set(by_gpu) == {"0", "1"}
+    for gpu, problem in sorted(by_gpu.items()):
+        assert "pid" not in problem.measured
+        assert problem.what.startswith(f"GPU {gpu} ")
+        assert problem.measured["origin"] == "symbol_mismatch"
+        assert problem.measured["diagnostics"]["total_kernels"] == 3
+        assert problem.measured["diagnostics"]["matched_kernels"] == 0
+
+
+def test_launch_counts_keep_gpu_labels_and_pids_in_separate_key_namespaces():
+    diag = {
+        0: {"seen_in_trace": True, "total_kernels": 999, "matched_kernels": 0},
+        "0": {"seen_in_trace": True, "total_kernels": 5, "matched_kernels": 0},
+        42: {"seen_in_trace": False, "total_kernels": 0, "matched_kernels": 0},
+    }
+    n, problems = checks.launches_per_call({"0": 0, 42: 0}, 16, None, diagnostics=diag)
+    assert n is None and len(problems) == 2
+    pid_problem, gpu_problem = problems  # PIDs sort before GPU labels, deterministically
+    assert pid_problem.measured["pid"] == 42 and "gpu" not in pid_problem.measured
+    assert pid_problem.measured["origin"] == "capture_missing"
+    assert gpu_problem.measured["gpu"] == "0" and "pid" not in gpu_problem.measured
+    assert gpu_problem.measured["origin"] == "symbol_mismatch"
+    assert gpu_problem.measured["diagnostics"]["total_kernels"] == 5  # never PID 0's 999
+    assert gpu_problem.what.startswith("GPU 0 ")
+    assert checks.launches_per_call({"0": 16, 42: 16}, 16, None) == (1, [])
+
+
+# --- Astra final P1-A: `binary` names one file, not a normalised suffix ----------
+
+
+@pytest.mark.parametrize(
+    ("declared", "matches", "misses"),
+    [
+        ("./k.so", ("k.so",), ("extra/k.so",)),
+        ("build/../k.so", ("k.so",), ("extra/k.so",)),
+        ("build/k.so", ("build/k.so",), ("extra/build/k.so",)),
+        ("k.so", ("k.so", "extra/k.so", "build/k.so", "extra/build/k.so"), ()),
+    ],
+)
+def test_a_declared_binary_path_is_matched_whole_from_the_copy_root(
+    tmp_path, declared, matches, misses
+):
+    copy = tmp_path / "inst"
+    files = {rel: copy / rel for rel in ("k.so", "extra/k.so", "build/k.so", "extra/build/k.so")}
+    for rel in matches:
+        assert pipeline._binary_matches(files[rel], declared, copy), (declared, rel)
+    for rel in misses:
+        assert not pipeline._binary_matches(files[rel], declared, copy), (declared, rel)
+    kept = pipeline._declared_binary(
+        [_instance(str(files[rel])) for rel in files], declared, copy, "instrumented"
+    )
+    assert [i.file for i in kept] == [files[rel] for rel in matches]
+
+
+def test_a_declared_binary_never_climbs_out_of_the_copy_and_may_name_the_run_home(tmp_path):
+    copy = tmp_path / "inst"
+    outside = tmp_path / "k.so"
+    assert not pipeline._binary_matches(outside, "../k.so", copy)
+    assert not pipeline._binary_matches(outside, "build/../../k.so", copy)
+    home = pipeline._home(copy)
+    assert pipeline._binary_matches(home / "build" / "k.so", "build/k.so", copy)
+
+
+# --- Astra final P1-D: two busy stretches have no interior steady state -----------
+
+
+def test_two_asymmetric_waves_pick_the_true_median_duration_cta():
+    """[0,100000), [110000,111000), [110000,112000): two stretches, so the median is taken
+    over every CTA — CTA 2 (2000 ns), never the 50x longer CTA 0 of the first stretch."""
+    on_sm = np.zeros(3, dtype=[("start", "<f8"), ("end", "<f8"), ("cta", "<i8")])
+    on_sm["start"] = [0.0, 110_000.0, 110_000.0]
+    on_sm["end"] = [100_000.0, 111_000.0, 112_000.0]
+    on_sm["cta"] = [0, 1, 2]
+    assert figure._cta_waves(on_sm, [0, 1, 2]) == [[0], [1, 2]]
+    assert figure._representative_cta(on_sm, None) == (2, "median-duration CTA")
+    # Multi-wave is decided before the warp-row budget: 3 CTAs over 2 places unfold one.
+    assert figure._panel_c_single_cta(on_sm, 2, 1, None) == (2, "median-duration CTA")

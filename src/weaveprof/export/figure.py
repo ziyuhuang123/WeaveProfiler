@@ -228,8 +228,10 @@ def _concurrent_cta_summary(on_sm: np.ndarray, places: int) -> bool:
 
 
 def _cta_waves(on_sm: np.ndarray, order: Sequence[int]) -> list[list[int]]:
-    """The SM's CTAs in concurrency waves: a wave ends once the next CTA starts after
-    every CTA of that wave has finished, so a wave is what really ran at once."""
+    """The SM's CTAs grouped into busy stretches by the transitive closure of interval
+    overlap: a CTA joins the current stretch while it starts before that stretch's latest
+    end, and extends it. A stretch is one continuously busy interval, not a set of CTAs
+    that were all resident at the same instant."""
     waves: list[list[int]] = []
     wave_end = -math.inf
     for i in order:
@@ -250,7 +252,8 @@ def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, s
     median-duration CTA of the steady state, because the first and last waves of a
     persistent loop are its warm-up and its tail rather than the work it repeats.
     With fewer than three waves there is no interior steady state to claim, so the
-    reason says median-duration CTA instead.
+    median is taken over every CTA of the SM and the reason says median-duration CTA
+    instead: a long first wave is never preferred over the SM's real median duration.
     """
     order = sorted(
         range(len(on_sm)),
@@ -262,9 +265,6 @@ def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, s
     if len(waves) >= 3:
         steady = [i for wave in waves[1:-1] for i in wave]
         reason = "steady-state CTA"
-    elif len(waves) == 2:
-        steady = waves[0]
-        reason = "median-duration CTA"
     else:
         steady = order
         reason = "median-duration CTA"

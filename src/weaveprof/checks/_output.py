@@ -6,6 +6,7 @@ agreement check, and re-exports every name the two siblings own.
 """
 
 import math
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from weaveprof.checks._common import (
     CheckResult,
     Evidence,
+    Process,
     Run,
     _absent,
     _blocking,
@@ -239,9 +241,10 @@ def _evaluate_output(
         a, b = _saved(first[gpu]), _saved(second[gpu])
         inst_saved_runs = [_saved(run[gpu]) for run in evidence.instrumented]
         rec_saved = _saved(recorded[gpu]) if recorded is not None else None
-        numbered = [(1, a), (5, b), *((3 + i, s) for i, s in enumerate(inst_saved_runs))]
-        if rec_saved is not None:
-            numbered.append((6, rec_saved))
+        numbered = [(1, first[gpu]), (5, second[gpu])]
+        numbered += [(3 + i, run[gpu]) for i, run in enumerate(evidence.instrumented)]
+        if recorded is not None:
+            numbered.append((6, recorded[gpu]))
         if reused := _reused_output_paths(gpu, numbered):
             problems.extend(reused)
             recorded_ok = False
@@ -536,29 +539,89 @@ def _evaluate_output(
 _ENDED_EARLY = "A run ended early or lost a GPU: read that run's run.log before calling again."
 
 
-def _reused_output_paths(
-    gpu: str, numbered: Sequence[tuple[int, dict[int, dict[str, _Saved]]]]
-) -> list:
+def _unusable_output_problem(
+    gpu: str, run_number: int, call: int, name: str, one: _Saved, why: str, **extra: Any
+):
+    return _problem(
+        Check.OUTPUT,
+        f"run {run_number} on GPU {gpu} saves output {name!r} of call {call} to "
+        f"{one.path.name}, which {why}",
+        Action.NONE,
+        "user",
+        where="run_once.py",
+        measured={
+            "gpu": gpu,
+            "run": run_number,
+            "call": call,
+            "output": name,
+            "file": one.path.name,
+            **extra,
+        },
+    )
+
+
+def _reused_output_paths(gpu: str, numbered: Sequence[tuple[int, Process]]) -> list:
     """One saved file holds one output of one call: a path used twice overwrites evidence.
 
     The helper names a file per call, so two of its calls pointing at one file mean the
     second overwrote the first, or its description was copied: neither can be verified.
+    Identity is the physical file `(st_dev, st_ino)`, not the spelling of a path: a hard
+    link is that same file under another name. A symbolic link, a non-regular file, and a
+    path resolving outside the process directory are refused too, and a file that cannot
+    be inspected is a stated problem rather than an exception.
     """
     found = []
-    for run_number, saved in numbered:
-        owner: dict[Path, tuple[int, str]] = {}
-        for call in sorted(saved):
-            for name, one in sorted(saved[call].items()):
-                first = owner.get(one.path)
+    for run_number, process in numbered:
+        root = process.directory.resolve()
+        owner: dict[tuple[int, int], tuple[int, str, str]] = {}
+        for call, outputs in sorted(_saved(process).items()):
+            for name, one in sorted(outputs.items()):
+                try:
+                    if one.path.is_symlink():
+                        found.append(
+                            _unusable_output_problem(
+                                gpu, run_number, call, name, one,
+                                "is a symbolic link, not a saved file of its own",
+                            )
+                        )
+                        continue
+                    st = one.path.stat()
+                    resolved = one.path.resolve()
+                except (OSError, RuntimeError) as error:
+                    found.append(
+                        _unusable_output_problem(
+                            gpu, run_number, call, name, one,
+                            f"cannot be inspected ({type(error).__name__}: {error})",
+                        )
+                    )
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    found.append(
+                        _unusable_output_problem(
+                            gpu, run_number, call, name, one, "is not a regular file"
+                        )
+                    )
+                    continue
+                if not resolved.is_relative_to(root):
+                    found.append(
+                        _unusable_output_problem(
+                            gpu, run_number, call, name, one,
+                            f"resolves to {resolved}, outside the process directory {root}",
+                            resolved=str(resolved),
+                        )
+                    )
+                    continue
+                key = (st.st_dev, st.st_ino)
+                first = owner.get(key)
                 if first is None:
-                    owner[one.path] = (call, name)
+                    owner[key] = (call, name, one.path.name)
                     continue
                 found.append(
                     _problem(
                         Check.OUTPUT,
                         f"run {run_number} on GPU {gpu} saves output {name!r} of call {call} "
                         f"to {one.path.name}, which call {first[0]} output {first[1]!r} already "
-                        "saved: one file cannot hold two saved outputs",
+                        f"saved to {first[2]}: one file cannot hold two saved outputs",
                         Action.NONE,
                         "user",
                         where="run_once.py",
@@ -570,6 +633,9 @@ def _reused_output_paths(
                             "file": one.path.name,
                             "first_call": first[0],
                             "first_output": first[1],
+                            "first_file": first[2],
+                            "device": key[0],
+                            "inode": key[1],
                         },
                     )
                 )

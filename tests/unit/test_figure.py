@@ -57,10 +57,12 @@ def test_ctas_at_the_same_time_on_one_sm_get_rows_of_their_own():
     place = figure._places(np.array([0.0, 0.0, 300.0]), np.array([300.0, 100.0, 500.0]))
     assert list(place) == [0, 1, 0]
     panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[1]
-    assert panel.panel_cta == 1 and panel.cta_count == 1
+    # SM 1 ran 100 ns (CTA 2), 300 ns (CTA 1) and 200 ns (CTA 3): the median duration is
+    # CTA 3's, taken over every CTA of the SM rather than over its first busy stretch.
+    assert panel.panel_cta == 3 and panel.cta_count == 1
     assert panel.rows == ("W00 · unobserved",)
     assert panel.unobserved_rows == frozenset({0})
-    assert "median-duration CTA 1 of 3 on this SM" in panel.x_label
+    assert "median-duration CTA 3 of 3 on this SM" in panel.x_label
 
 
 def test_every_sm_has_a_row_with_its_ctas():
@@ -1383,12 +1385,13 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "sm": 0,
                     "records": [(200, 8, 0), (250, 9 | END, 0), (400, 8, 0), (450, 9 | END, 0)],
                 },
-                # CTA 1 (sequential on SM 0 -> shares rows 0, 1): unbalanced waits (invalid)
+                # CTA 1 (sequential on SM 0 -> shares rows 0, 1): unbalanced waits (invalid).
+                # Shorter than CTA 0, so the median-duration rule unfolds the valid CTA 0.
                 2: {
                     "t0": 5000,
                     "c0": 0,
                     "rate": 1.0,
-                    "end": 6000,
+                    "end": 500,
                     "sm": 0,
                     "records": [(5100, 7, 0), (5300, 7, 0)],
                 },
@@ -1396,7 +1399,7 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "t0": 5000,
                     "c0": 0,
                     "rate": 1.0,
-                    "end": 6000,
+                    "end": 500,
                     "sm": 0,
                     "records": [(5150, 8, 0), (5250, 9 | END, 0)],
                 },
@@ -2568,16 +2571,17 @@ def test_async_depth_requires_strict_per_slot_bijection_matching_decode():
     assert all(s.segments == () and s.max_depth == 0 for s in pc_unk.async_strips)
     assert any(s.row == 0 and len(s.issues) == 2 for s in pc_unk.async_strips)
 
-    # Combined SM 0: invalid CTA 0 [0..1 us] + valid CTA 1 [2..3 us] -> depth ONLY in [2..3] us
+    # Combined SM 0: invalid CTA 0 [0..1 us] + valid CTA 1 [2..2.5 us] -> depth ONLY in
+    # [2..2.5] us. CTA 1 is the shorter one, so the median-duration rule unfolds CTA 0.
     mixed = {
         0: cta_dup[0],
         1: cta_dup[1],
         2: {
-            "t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(100, iss, 0), (200, iss, 1)],
         },
         3: {
-            "t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(150, w_beg, 0), (250, w_end, 0), (300, w_beg, 1), (400, w_end, 1)],
         },
     }
@@ -4792,15 +4796,16 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
     assert all(not by_r[w].pure_async and by_r[w].max_depth == 2 for w in (0, 1))
     assert pc_ok.async_rail_spans == ((0, 0.0, 1.0), (1, 0.0, 1.0))
 
-    # Sequential CTA 0 + CTA 1 on SM 0: Panel C unfolds the representative CTA 0 only
+    # Sequential CTA 0 + CTA 1 on SM 0: Panel C unfolds the representative CTA 0 only.
+    # CTA 1 is the shorter one, so the median-duration rule picks CTA 0's paired warps.
     segs_mix = {
         0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
             "records": [(100, iss, 0), (150, w_beg, 0), (250, w_end, 0)]},
         1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
             "records": [(110, iss, 0), (160, w_beg, 0), (260, w_end, 0)]},
-        2: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+        2: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(100, iss, 0)]},
-        3: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+        3: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(150, w_beg, 0), (250, w_end, 0)]},
     }
     tl_mix = decode.timeline_of(make(segs_mix, 4), 2, PLAN)

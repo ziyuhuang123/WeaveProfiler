@@ -35,12 +35,14 @@ import subprocess
 import tempfile
 import time
 import traceback
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from weaveprof import capture, checks, decode, inject, runner, seal
 from weaveprof.checks._output import output_with_recorded
@@ -698,6 +700,78 @@ def _device_candidates(process: Any, hw_index: int | None) -> list[int | None]:
     return found or [None]
 
 
+def _one_device_each(
+    gpus: Sequence[str], live: Mapping[str, list[int | None]]
+) -> dict[str, int | None] | None:
+    """A distinct live device per GPU, each in its own preference order, or None."""
+    chosen: dict[str, int | None] = {}
+    used: set[int | None] = set()
+
+    def assign(at: int) -> bool:
+        if at == len(gpus):
+            return True
+        gpu = gpus[at]
+        for device in live[gpu]:
+            if device in used:
+                continue
+            used.add(device)
+            chosen[gpu] = device
+            if assign(at + 1):
+                return True
+            used.discard(device)
+            del chosen[gpu]
+        return False
+
+    return chosen if assign(0) else None
+
+
+def _device_attribution(
+    pids: Mapping[str, int],
+    candidates: Mapping[str, list[int | None]],
+    has_evidence: Callable[[str, int | None], bool],
+) -> dict[str, list[int | None]]:
+    """The candidate devices each GPU may walk, resolved across every GPU of one PID.
+
+    A PID two GPUs share is not a unique key, and neither is `(pid, device)` once both
+    GPUs fall back onto the same trace device: each would claim launches only one of
+    them ran. The GPUs of one PID are therefore mapped one-to-one onto distinct devices
+    that really hold their launches; when no such mapping exists every GPU of that PID
+    is refused (an empty walk) rather than letting one device's evidence be consumed
+    twice. A PID with a single GPU keeps its own best-first fallback walk.
+    """
+    groups: dict[int, list[str]] = {}
+    for gpu in sorted(pids):
+        groups.setdefault(pids[gpu], []).append(gpu)
+    walk = {gpu: list(candidates[gpu]) for gpu in pids}
+    for gpus in groups.values():
+        if len(gpus) < 2:
+            continue
+        live = {gpu: [d for d in candidates[gpu] if has_evidence(gpu, d)] for gpu in gpus}
+        chosen = _one_device_each(gpus, live)
+        for gpu in gpus:
+            walk[gpu] = [chosen[gpu]] if chosen is not None else []
+    return walk
+
+
+def _timed_device_attribution(
+    processes: Mapping[str, Any],
+    hw_indices: Mapping[str, int | None],
+    pids: Mapping[str, int],
+    data: Any,
+    name: str,
+) -> dict[str, list[int | None]]:
+    """Device attribution for one timed run, from the launches the trace really holds."""
+    candidates = {
+        gpu: _device_candidates(process, hw_indices.get(gpu))
+        for gpu, process in processes.items()
+    }
+
+    def holds_launches(gpu: str, device: int | None) -> bool:
+        return len(capture.process_durations(data, name, pids[gpu], device=device)) > 0
+
+    return _device_attribution(pids, candidates, holds_launches)
+
+
 def _resolve_recorded_windows(
     run6: tuple[Mapping[str, Any], Any],
     mangled: str,
@@ -713,19 +787,32 @@ def _resolve_recorded_windows(
     if data is None:
         return {}
     hw_indices = _match_hardware_indices(processes, timelines, getattr(data, "hardware", None))
-    resolved: dict[str, tuple[int, int]] = {}
-    for gpu, timeline in timelines.items():
+    pids: dict[str, int] = {}
+    for gpu in timelines:
         if only_gpus is not None and gpu not in only_gpus:
             continue
         proc = processes.get(gpu)
         res = proc.result if proc is not None else {}
-        if "pid" not in res:
-            continue
-        pid = int(res["pid"])
-        for device in _device_candidates(proc, hw_indices.get(gpu)):
-            win = _recorded_window(
-                data, mangled, pid, probe, timeline, marked_calls, recorded_offset, device=device
+        if "pid" in res:
+            pids[gpu] = int(res["pid"])
+    candidates = {
+        gpu: _device_candidates(processes.get(gpu), hw_indices.get(gpu)) for gpu in pids
+    }
+    windows: dict[tuple[str, int | None], tuple[int, int] | None] = {}
+
+    def window(gpu: str, device: int | None) -> tuple[int, int] | None:
+        if (gpu, device) not in windows:
+            windows[(gpu, device)] = _recorded_window(
+                data, mangled, pids[gpu], probe, timelines[gpu], marked_calls,
+                recorded_offset, device=device,
             )
+        return windows[(gpu, device)]
+
+    attribution = _device_attribution(pids, candidates, lambda gpu, d: window(gpu, d) is not None)
+    resolved: dict[str, tuple[int, int]] = {}
+    for gpu in pids:
+        for device in attribution[gpu]:
+            win = window(gpu, device)
             if win is not None:
                 resolved[gpu] = win
                 break
@@ -2114,19 +2201,27 @@ def _final_constants(
 
 
 def _binary_matches(file: Path, declared: str, copy: Path) -> bool:
-    """Whether a scanned binary is the one run.json's `binary` names: a file name, a path
-    inside the copy, or an absolute path.
+    """Whether a scanned binary is the one run.json's `binary` names: a bare file name, a
+    path inside the copy (or its run home), or an absolute path.
 
-    A declared path with separators is compared whole: `build/k.so` names that path in
-    the copy, not any other directory whose tail happens to spell the same words.
+    Bareness is decided on the declaration as written, before any normalisation: `k.so`
+    names that file anywhere in the copy, while `./k.so` names exactly the copy's own
+    `k.so` and never `extra/k.so`. A declared path with separators is compared whole as a
+    `Path`, so neither a directory whose tail spells the same words nor a `..` that climbs
+    out of the copy can match.
     """
+    bare = "/" not in declared and "\\" not in declared and os.path.basename(declared) == declared
+    if bare:
+        return file.name == declared
     want = Path(os.path.normpath(declared))
-    if len(want.parts) == 1:
-        return file.name == want.name
     if want.is_absolute():
-        return file == want or os.path.realpath(file) == os.path.realpath(want)
-    rel = file.relative_to(copy) if file.is_relative_to(copy) else None
-    return rel is not None and os.path.normpath(rel.as_posix()) == want.as_posix()
+        return file == want or file.resolve() == want.resolve()
+    if ".." in want.parts:
+        return False
+    return any(
+        file.is_relative_to(root) and file.relative_to(root) == want
+        for root in (copy, _home(copy))
+    )
 
 
 def _declared_binary(
@@ -2182,9 +2277,13 @@ def _with_kernel_times(
         # A PID two GPUs share is not a unique key: those entries are labelled by GPU.
         shared = {pid for pid in pids.values() if list(pids.values()).count(pid) > 1}
         keys = {gpu: (gpu if pid in shared else pid) for gpu, pid in pids.items()}
+        attribution = _timed_device_attribution(processes, hw_indices, pids, data, name)
         durations = {}
-        for gpu, process in processes.items():
-            cands = _device_candidates(process, hw_indices.get(gpu))
+        for gpu in processes:
+            cands = attribution[gpu]
+            if not cands:  # refused: this GPU may not read another GPU's launch evidence
+                durations[keys[gpu]] = np.zeros(0, dtype=np.int64)
+                continue
             ns = capture.process_durations(data, name, pids[gpu], device=cands[0])
             for device in cands[1:]:
                 if len(ns):
