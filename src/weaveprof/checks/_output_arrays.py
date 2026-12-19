@@ -170,16 +170,19 @@ def _load(saved: _Saved) -> _Array:
     return _Array(saved.path.read_bytes(), saved.dtype, saved.shape, saved.nbytes)
 
 
-def _load_once(saved: _Saved, seen: dict[Path, _Array]) -> _Array:
-    """Read a saved output at most once per output name.
+def _load_once(saved: _Saved, seen: dict[Path, bytes]) -> _Array:
+    """Read a saved output's bytes at most once per file.
 
     The run-to-run comparison and the stateful-call agreement check ask for the same
     files; an output can be hundreds of megabytes, so the second ask is served from what
-    the first already read rather than from the disk again.
+    the first already read rather than from the disk again. Only the bytes are cached:
+    every ask is answered with the dtype, shape and declared length of the call asking,
+    so a second call describing the same file differently is still checked against its
+    own declaration instead of inheriting the first one's.
     """
     if saved.path not in seen:
-        seen[saved.path] = _load(saved)
-    return seen[saved.path]
+        seen[saved.path] = saved.path.read_bytes()
+    return _Array(seen[saved.path], saved.dtype, saved.shape, saved.nbytes)
 
 
 # Element types as the helper writes them (torch's names, or an array interface's
@@ -208,6 +211,25 @@ def _dtype_of(dtype: str) -> np.dtype | None:
     except TypeError:
         return None
     return kind if kind.kind in "fiub" else None
+
+
+def _storage_itemsize(dtype: str) -> int | None:
+    """Bytes one element occupies on disk, whether or not numpy can read its values.
+
+    Storage width and numeric parsing are separate questions: bfloat16, fp8 and complex
+    all have a known width even where `_dtype_of` declines to interpret them, and the
+    byte-integrity gate needs the width to cross-check the helper's declared length.
+    """
+    name = dtype.removeprefix("torch.")
+    lowered = name.lower()
+    if lowered in ("bfloat16", "bf16"):
+        return 2
+    if lowered.startswith(("float8", "fp8")):
+        return 1
+    try:
+        return int(np.dtype(_TORCH.get(dtype, name)).itemsize)
+    except TypeError:
+        return None
 
 
 def _is_numeric_dtype(dtype: str) -> bool:

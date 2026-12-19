@@ -6,7 +6,7 @@ agreement check, and re-exports every name the two siblings own.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ from weaveprof.checks._output_arrays import _number as _number
 from weaveprof.checks._output_arrays import _Saved as _Saved
 from weaveprof.checks._output_arrays import _saved as _saved
 from weaveprof.checks._output_arrays import _Stats as _Stats
+from weaveprof.checks._output_arrays import _storage_itemsize as _storage_itemsize
 from weaveprof.checks._output_arrays import _values as _values
 from weaveprof.checks._output_compare import _degenerate_kind as _degenerate_kind
 from weaveprof.checks._output_compare import _difference as _difference
@@ -202,7 +203,7 @@ def _evaluate_output(
         a_arrs: dict[int, _Array],
         a1: _Array,
         check_diff: bool,
-        seen: dict[Path, _Array],
+        seen: dict[Path, bytes],
     ) -> tuple[tuple[int, dict[str, Any]] | None, set[int]]:
         first_hit: tuple[int, dict[str, Any]] | None = None
         calls_seen: set[int] = set()
@@ -238,6 +239,12 @@ def _evaluate_output(
         a, b = _saved(first[gpu]), _saved(second[gpu])
         inst_saved_runs = [_saved(run[gpu]) for run in evidence.instrumented]
         rec_saved = _saved(recorded[gpu]) if recorded is not None else None
+        numbered = [(1, a), (5, b), *((3 + i, s) for i, s in enumerate(inst_saved_runs))]
+        if rec_saved is not None:
+            numbered.append((6, rec_saved))
+        if reused := _reused_output_paths(gpu, numbered):
+            problems.extend(reused)
+            recorded_ok = False
         a_calls, b_calls = sorted(a), sorted(b)
         if a_calls != b_calls:
             problems.append(
@@ -346,7 +353,7 @@ def _evaluate_output(
             name for name in a[early] if all(name in a[c] and name in b[c] for c in a_calls)
         ]
         for name in common_names:
-            seen: dict[Path, _Array] = {}
+            seen: dict[Path, bytes] = {}
             a_arrs = {c: _load(a[c][name]) for c in a_calls}
             b_arrs = {c: _load(b[c][name]) for c in a_calls}
             a1, b1 = a_arrs[early], b_arrs[early]
@@ -529,6 +536,46 @@ def _evaluate_output(
 _ENDED_EARLY = "A run ended early or lost a GPU: read that run's run.log before calling again."
 
 
+def _reused_output_paths(
+    gpu: str, numbered: Sequence[tuple[int, dict[int, dict[str, _Saved]]]]
+) -> list:
+    """One saved file holds one output of one call: a path used twice overwrites evidence.
+
+    The helper names a file per call, so two of its calls pointing at one file mean the
+    second overwrote the first, or its description was copied: neither can be verified.
+    """
+    found = []
+    for run_number, saved in numbered:
+        owner: dict[Path, tuple[int, str]] = {}
+        for call in sorted(saved):
+            for name, one in sorted(saved[call].items()):
+                first = owner.get(one.path)
+                if first is None:
+                    owner[one.path] = (call, name)
+                    continue
+                found.append(
+                    _problem(
+                        Check.OUTPUT,
+                        f"run {run_number} on GPU {gpu} saves output {name!r} of call {call} "
+                        f"to {one.path.name}, which call {first[0]} output {first[1]!r} already "
+                        "saved: one file cannot hold two saved outputs",
+                        Action.NONE,
+                        "user",
+                        where="run_once.py",
+                        measured={
+                            "gpu": gpu,
+                            "run": run_number,
+                            "call": call,
+                            "output": name,
+                            "file": one.path.name,
+                            "first_call": first[0],
+                            "first_output": first[1],
+                        },
+                    )
+                )
+    return found
+
+
 def _extra_calls_problem(
     gpu: str,
     run_number: int,
@@ -678,7 +725,7 @@ def _instrumented_agrees(
     *calls,
     recorded: Run | None = None,
     recorded_call: int | None = None,
-    seen: dict[Path, _Array] | None = None,
+    seen: dict[Path, bytes] | None = None,
 ) -> bool:
     """Whether every instrumented run (and planned call of recorded run 6) agrees with the
     original's outputs for `name` on every call that the run saved: what a stateful call does.

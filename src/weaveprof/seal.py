@@ -220,21 +220,31 @@ def _write(out_dir: Path, source_dir: Path, key: Path) -> str | None:
             f"the sources changed while this call ran ({named}), so a seal would vouch "
             "for files that are not the ones it measured; nothing was sealed"
         )
+    # The whole read is inside one handler: parsing the declared requirements can raise
+    # the same broken-metadata errors as finding the distribution, and a raise here would
+    # turn a call that passed into "the engine itself failed" over the seal alone.
     try:
-        dist = metadata.distribution(NAME)
-    except metadata.PackageNotFoundError:
-        installed = _installed_off_pythonpath()
+        try:
+            dist = metadata.distribution(NAME)
+        except metadata.PackageNotFoundError:
+            installed = _installed_off_pythonpath()
+        else:
+            installed = tuple(
+                Dependency(name=one["name"], found=one["found"], tested=one["tested"])
+                for one in declared.dependencies(dist)
+                if one["found"] is not None
+            )
+            if not installed:
+                return (
+                    "what this engine declares could not be read at sealing time "
+                    "(its installed metadata names no dependency version), so the seal "
+                    "would not say which versions this call ran with; nothing was sealed"
+                )
     except declared.UNREADABLE as broken:
         return (
             "what this engine declares could not be read at sealing time "
             f"({type(broken).__name__}: {broken}), so the seal would not say which "
             "versions this call ran with; nothing was sealed"
-        )
-    else:
-        installed = tuple(
-            Dependency(name=one["name"], found=one["found"], tested=one["tested"])
-            for one in declared.dependencies(dist)
-            if one["found"] is not None
         )
     # How the call was made, from what the call itself wrote. Asked of the summary
     # rather than taken as an argument, so that the seal cannot say the call was made

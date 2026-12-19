@@ -8,7 +8,7 @@ caller's business and go into `env` or `wrap` (Spec 5.3).
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from weaveprof.formats._base import Strict
 from weaveprof.formats.feedback import read_input
@@ -44,6 +44,13 @@ class RunSpec(Strict):
     timeout_s: int = Field(default=600, gt=0)
     # Only needed when the engine finds several candidate binaries.
     binary: str | None = None
+
+    @field_validator("binary")
+    @classmethod
+    def _names_a_file(cls, binary: str | None) -> str | None:
+        if binary is not None and not binary.strip():
+            raise ValueError("binary must name a compiled file, not be empty or whitespace")
+        return binary
 
 
 def load(input_dir: Path) -> RunSpec:

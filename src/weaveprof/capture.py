@@ -723,20 +723,21 @@ def launch_diagnostics(
 
 
 def _named_launches(data: CaptureData, mangled: str, pid: int, device: int | None) -> Any:
-    """One process's launches of `mangled`, narrowed to `device` when the PID spans several.
+    """One process's launches of `mangled`, narrowed to `device` whenever it is known.
 
-    The one `(PID, device)` rule of launch attribution: a process that launched the
-    profiled kernel on more than one device is attributed only when its device is known
-    and among them; otherwise nothing is attributed rather than another device's work.
+    The one `(PID, device)` rule of launch attribution: a known device is always filtered
+    on, even when every launch of the symbol sits on one other device, so a process that
+    declares device 0 is never handed device 1's work. An unknown device is attributed
+    only when the PID's launches all sit on one device; otherwise nothing is attributed
+    rather than another device's work.
     """
     named = [i for i, name in enumerate(data.mangled) if name == mangled]
     mine = data.kernels[np.isin(data.kernels["name"], named) & (data.kernels["pid"] == pid)]
     if len(mine) and "device" in (mine.dtype.names or ()):
-        devs = np.unique(mine["device"])
-        if len(devs) > 1:
-            if device is None or int(device) not in devs:
-                return mine[:0]
+        if device is not None:
             mine = mine[mine["device"] == int(device)]
+        elif len(np.unique(mine["device"])) > 1:
+            return mine[:0]
     return mine
 
 

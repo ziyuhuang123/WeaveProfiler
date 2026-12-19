@@ -16,6 +16,7 @@ from weaveprof.checks._output_arrays import (
     _dtype_of,
     _index,
     _number,
+    _storage_itemsize,
     _values,
 )
 from weaveprof.formats.run import Tolerance
@@ -140,14 +141,16 @@ def _size_mismatch(array: _Array) -> dict[str, Any] | None:
 
     Two runs truncated the same way agree bit for bit, so equality alone cannot say the
     output is whole: the bytes on disk must match both the helper's declared `bytes` and
-    the length the declared shape and dtype imply.
+    the length the declared shape and storage width imply. A type whose width cannot be
+    derived and whose helper declared no length has nothing to cross-check it, so it is
+    refused rather than passed on equality alone.
     """
-    kind = _dtype_of(array.dtype)
-    expected = math.prod(array.shape) * kind.itemsize if kind is not None else None
+    itemsize = _storage_itemsize(array.dtype)
+    expected = math.prod(array.shape) * itemsize if itemsize is not None else None
     actual = len(array.raw)
-    if (array.nbytes is not None and actual != array.nbytes) or (
-        expected is not None and actual != expected
-    ):
+    if (expected is None and array.nbytes is None) or (
+        array.nbytes is not None and actual != array.nbytes
+    ) or (expected is not None and actual != expected):
         return {
             "size_mismatch": {
                 "bytes_actual": actual,

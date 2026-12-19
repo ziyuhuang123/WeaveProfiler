@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -356,6 +357,28 @@ def test_a_run_off_pythonpath_with_no_dist_info_is_still_sealed(sealed, monkeypa
     assert (answer.produced, answer.supplied) == (Status.OK, Status.OK)
     assert (answer.signature, answer.required) == (Status.OK, Status.OK)
     assert answer.why is None and answer.code == ExitCode.PASS
+
+
+@pytest.mark.parametrize(
+    ("requires", "said"),
+    [(["!!!"], "InvalidRequirement"), ([], "no dependency version")],
+    ids=["broken-requires-dist", "empty-requires-dist"],
+)
+def test_unreadable_or_empty_dependency_metadata_refuses_the_seal_without_raising(
+    sealed, monkeypatch, requires, said
+):
+    """Astra P1-F: `Requires-Dist: !!!` raises while the requirements are parsed, not while
+    the distribution is found, so the one handler has to cover the parse as well: a reason
+    back and no seal, never an exception that turns a call that passed into code 3. A
+    distribution that names no dependency version cannot say what the call ran with either.
+    """
+    out, source_dir = sealed()
+    (out / artifacts.SEAL).unlink()
+    dist = SimpleNamespace(metadata=SimpleNamespace(get_all=lambda _key: []), requires=requires)
+    monkeypatch.setattr(seal.metadata, "distribution", lambda _name: dist)
+    why = seal.seal(out, source_dir)
+    assert why is not None and said in why and "nothing was sealed" in why
+    assert not (out / artifacts.SEAL).exists()
 
 
 def test_an_edited_source_is_code_1_and_an_edited_artifact_is_code_2(sealed):

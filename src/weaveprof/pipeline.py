@@ -685,6 +685,20 @@ def _process_ordinal(process: Any) -> int | None:
     return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None
 
 
+def _device_candidates(process: Any, hw_index: int | None) -> list[int | None]:
+    """Trace device IDs one process's launches may be attributed to, best first.
+
+    The helper's own ordinal comes first; the collector's UUID-matched index is the
+    fallback for a visible-device restriction that renumbered it. Recorded windows and
+    kernel timings both walk this one list, so the two can never disagree about which
+    device a process ran on. An empty list means nothing is known: `[None]` leaves a
+    single-device trace attributable and a multi-device one refused.
+    """
+    ordinal = _process_ordinal(process)
+    found = list(dict.fromkeys(d for d in (ordinal, hw_index) if d is not None))
+    return found or [None]
+
+
 def _resolve_recorded_windows(
     run6: tuple[Mapping[str, Any], Any],
     mangled: str,
@@ -709,18 +723,13 @@ def _resolve_recorded_windows(
         if "pid" not in res:
             continue
         pid = int(res["pid"])
-        ord_id = _process_ordinal(proc)
-        hw_idx = hw_indices.get(gpu)
-        dev_cand = ord_id if ord_id is not None else hw_idx
-        win = _recorded_window(
-            data, mangled, pid, probe, timeline, marked_calls, recorded_offset, device=dev_cand
-        )
-        if win is None and ord_id is not None and hw_idx is not None and hw_idx != ord_id:
+        for device in _device_candidates(proc, hw_indices.get(gpu)):
             win = _recorded_window(
-                data, mangled, pid, probe, timeline, marked_calls, recorded_offset, device=hw_idx
+                data, mangled, pid, probe, timeline, marked_calls, recorded_offset, device=device
             )
-        if win is not None:
-            resolved[gpu] = win
+            if win is not None:
+                resolved[gpu] = win
+                break
     return resolved
 
 
@@ -888,7 +897,7 @@ class _Call:
             vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
             for copy in (orig, inst)
         ]
-        if spec.binary:
+        if spec.binary is not None:
             found = [
                 _declared_binary(rows, spec.binary, copy, build)
                 for rows, copy, build in zip(
@@ -1192,13 +1201,17 @@ class _Call:
             arch if arch is not None else (platform.archs[0] if platform.archs else None)
         )
         self.figure_meta = {}
+        target = self.artifacts / FIGURE
+        # Same directory and same suffix: the draw infers its format from the extension,
+        # and only a sibling file can be replaced onto the target atomically.
+        partial = target.with_name(f".{target.stem}.tmp{target.suffix}")
         try:
             meta = figure.write(
                 timelines,
                 probe,
                 capture_data,
                 shown,
-                self.artifacts / FIGURE,
+                partial,
                 sm_count=platform.compute_units,
                 hardware=hw_aligned,
                 hardware_why=hw_block.get("why"),
@@ -1217,9 +1230,16 @@ class _Call:
                 gpu_windows_ns=gpu_windows_ns,
                 same_execution=same_execution,
             )
+            os.replace(partial, target)
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
         except Exception as error:
+            # A half-drawn picture beside this call's summary reads as this call's result,
+            # and so does one an earlier call left here: neither survives a failed draw.
+            for stale in (partial, target):
+                with suppress(OSError):
+                    if stale.is_symlink() or stale.is_file():
+                        stale.unlink()
             (self.logs / FIGURE_LOG).write_text(traceback.format_exc(), encoding="utf-8")
             said = f"{type(error).__name__}: {error}"
             self.notices.append(
@@ -2087,14 +2107,18 @@ def _final_constants(
 
 def _binary_matches(file: Path, declared: str, copy: Path) -> bool:
     """Whether a scanned binary is the one run.json's `binary` names: a file name, a path
-    inside the copy, or an absolute path."""
-    want = Path(declared)
+    inside the copy, or an absolute path.
+
+    A declared path with separators is compared whole: `build/k.so` names that path in
+    the copy, not any other directory whose tail happens to spell the same words.
+    """
+    want = Path(os.path.normpath(declared))
     if len(want.parts) == 1:
-        return file.name == declared
+        return file.name == want.name
     if want.is_absolute():
         return file == want or os.path.realpath(file) == os.path.realpath(want)
     rel = file.relative_to(copy) if file.is_relative_to(copy) else None
-    return rel is not None and (rel == want or rel.as_posix().endswith(f"/{want.as_posix()}"))
+    return rel is not None and os.path.normpath(rel.as_posix()) == want.as_posix()
 
 
 def _declared_binary(
@@ -2145,14 +2169,24 @@ def _with_kernel_times(
         if data is None:
             out.append((processes, data))
             continue
-        pids = {int(p.result["pid"]): gpu for gpu, p in processes.items()}
-        durations = {
-            pid: capture.process_durations(data, name, pid, device=_process_ordinal(processes[gpu]))
-            for pid, gpu in pids.items()
-        }
-        diag = capture.launch_diagnostics(data, name, list(pids))
+        hw_indices = _match_hardware_indices(processes, processes, data.hardware)
+        pids = {gpu: int(p.result["pid"]) for gpu, p in processes.items()}
+        # A PID two GPUs share is not a unique key: those entries are labelled by GPU.
+        shared = {pid for pid in pids.values() if list(pids.values()).count(pid) > 1}
+        keys = {gpu: (gpu if pid in shared else pid) for gpu, pid in pids.items()}
+        durations = {}
+        for gpu, process in processes.items():
+            cands = _device_candidates(process, hw_indices.get(gpu))
+            ns = capture.process_durations(data, name, pids[gpu], device=cands[0])
+            for device in cands[1:]:
+                if len(ns):
+                    break
+                ns = capture.process_durations(data, name, pids[gpu], device=device)
+            durations[keys[gpu]] = ns
+        raw_diag = capture.launch_diagnostics(data, name, sorted(set(pids.values())))
+        diag = {keys[gpu]: raw_diag[pid] for gpu, pid in pids.items() if pid in raw_diag}
         _, found = checks.launches_per_call(
-            {pid: len(d) for pid, d in durations.items()},
+            {key: len(d) for key, d in durations.items()},
             TIMED,
             probe.launch,
             diagnostics=diag,
@@ -2163,11 +2197,10 @@ def _with_kernel_times(
             out.append((processes, data))
             continue
         launch = probe.launch or 0
-        per_call = {pid: len(d) // TIMED for pid, d in durations.items()}
         timed = {}
         for gpu, process in processes.items():
-            pid = int(process.result["pid"])
-            timed[gpu] = _replace(process, durations[pid][launch :: per_call[pid]])
+            key = keys[gpu]
+            timed[gpu] = _replace(process, durations[key][launch :: len(durations[key]) // TIMED])
         out.append((timed, data))
     unique = list({(p.what, json.dumps(p.measured, sort_keys=True)): p for p in problems}.values())
     return out, unique

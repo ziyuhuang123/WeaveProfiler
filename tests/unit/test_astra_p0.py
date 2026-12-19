@@ -15,6 +15,9 @@ from tests.unit.test_decode import PLAN, PROBE, two_warps
 from tests.unit.test_pipeline import call  # noqa: F401 - the profile fixture
 from weaveprof import capture, checks, decode, model, pipeline
 from weaveprof.checks._output import output_with_recorded
+from weaveprof.checks._output_arrays import _load_once, _Saved
+from weaveprof.checks._output_compare import _size_mismatch
+from weaveprof.formats import run as run_format
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
 from weaveprof.model import CaptureData, Instance
@@ -292,3 +295,141 @@ def test_the_skill_seal_reference_matches_the_engines_keyless_pass():
     assert "code == 0" in text and "notice" in text
     skill = (install.SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
     assert "both original runs" in skill and ">=65% of warp lifetime" in skill
+
+
+# --- Astra re-audit P0-A: storage width is not numeric parsability -------------
+
+
+@pytest.mark.parametrize(
+    ("dtype", "whole", "cut"),
+    [
+        ("torch.bfloat16", 8, 4),
+        ("bfloat16", 8, 4),
+        ("bf16", 8, 4),
+        ("torch.float8_e4m3fn", 4, 2),
+        ("float8_e5m2", 4, 2),
+        ("fp8_e4m3", 4, 2),
+        ("complex64", 32, 8),
+        ("torch.complex64", 32, 8),
+        ("complex128", 64, 16),
+    ],
+)
+def test_a_wrong_declared_length_is_still_caught_by_the_storage_width(tmp_path, dtype, whole, cut):
+    """BF16[4] is 8 bytes, FP8[4] is 4, complex64[4] is 32: a helper declaring the truncated
+    length (or nothing at all) must not turn two identically truncated runs into a pass."""
+    ok, rec_ok = _truncated_evidence(tmp_path / "ok", b"\x02" * whole, whole, dtype=dtype)
+    answer = output_with_recorded(ok, rec_ok, recorded_call=4)
+    assert answer.passed and answer.summary["recorded_call_verified"] is True
+    for declared in (cut, None):
+        bad, rec_bad = _truncated_evidence(
+            tmp_path / f"cut-{declared}", b"\x02" * cut, declared, dtype=dtype
+        )
+        result = output_with_recorded(bad, rec_bad, recorded_call=4)
+        assert not result.passed, (dtype, declared)
+        assert result.summary["recorded_call_verified"] is False
+        size = result.problems[0].measured["size_mismatch"]
+        assert size["bytes_actual"] == cut and size["bytes_expected"] == whole
+
+
+def test_a_width_nobody_can_derive_and_no_declared_length_refuses_verification(tmp_path):
+    """Nothing to cross-check means nothing verified: equality of two unknown-length files
+    is not evidence that either is whole."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x03" * 4, None, dtype="opaque_t")
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    size = result.problems[0].measured["size_mismatch"]
+    assert size["bytes_expected"] is None and size["bytes_declared"] is None
+
+
+# --- Astra re-audit P0-B: the byte cache never carries another call's metadata --
+
+
+def test_load_once_caches_only_the_bytes_and_keeps_every_calls_declaration(tmp_path, monkeypatch):
+    path = tmp_path / "C.4.bin"
+    path.write_bytes(b"\x01" * 16)
+    reads: list[Path] = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (reads.append(self), real(self))[1])
+    seen: dict[Path, bytes] = {}
+    first = _load_once(_Saved(path, "<f4", (4,), 16), seen)
+    second = _load_once(_Saved(path, "<f4", (4,), 32), seen)
+    assert len(reads) == 1  # the single-read optimisation survives
+    assert seen == {path: b"\x01" * 16}
+    assert (first.nbytes, second.nbytes) == (16, 32)
+    assert _size_mismatch(first) is None and _size_mismatch(second) is not None
+
+
+def test_two_calls_sharing_one_output_file_are_refused_not_merged(tmp_path):
+    """call 4 (C.4.bin, bytes=16) + call 5 (C.4.bin, bytes=32) over a 16-byte file: the
+    second call's declaration is checked on its own, and one file cannot hold two outputs."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    run3 = evidence.instrumented[0]["0"]
+    outputs = {
+        "4": {"C": {"file": "C.4.bin", "dtype": "<f4", "shape": [4], "bytes": 16}},
+        "5": {"C": {"file": "C.4.bin", "dtype": "<f4", "shape": [4], "bytes": 32}},
+    }
+    shared = checks.Process(run3.directory, {**run3.result, "outputs": outputs})
+    evidence = dc_replace(evidence, instrumented=({"0": shared}, evidence.instrumented[1]))
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert any("one file cannot hold two saved outputs" in p.what for p in result.problems)
+    assert any(
+        p.measured.get("size_mismatch", {}).get("bytes_declared") == 32 for p in result.problems
+    )
+
+
+# --- Astra re-audit P0-C: a declared device is never handed another device's work ---
+
+
+def _other_device_capture() -> CaptureData:
+    """PID 42 runs other_kernel on device 0 and the profiled kernel only on device 1."""
+    rows = np.array(
+        [(42, 0, i * 1000, i * 1000 + 300, 1) for i in range(pipeline.TIMED)]
+        + [(42, 1, 500_000 + i * 1000, 500_000 + i * 1000 + 900, 0) for i in range(pipeline.TIMED)],
+        dtype=_KERNEL_ROWS,
+    )
+    return CaptureData("trace", None, rows, ("k", "other"), ("k", "other"), None)
+
+
+def test_a_single_candidate_device_is_still_filtered_by_the_declared_device(tmp_path):
+    data = _other_device_capture()
+    assert capture.process_durations(data, "k", 42, device=0).tolist() == []
+    assert capture.profiled_windows(data, "k", 42, device=0) == []
+    processes = {"0": checks.Process(tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0}})}
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems and out[0][0]["0"].kernel_ns is None
+    assert "0 matched" in problems[0].what or "0 traced kernels" in problems[0].what
+
+
+def test_one_pid_on_two_devices_keeps_each_gpus_own_durations(tmp_path):
+    processes = {
+        "0": checks.Process(tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0}}),
+        "1": checks.Process(tmp_path / "p1", {"pid": 42, "device": {"ordinal": 1}}),
+    }
+    out, problems = pipeline._with_kernel_times(
+        [(processes, _two_device_capture())], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems == []
+    assert out[0][0]["0"].kernel_ns.tolist() == [300] * pipeline.TIMED
+    assert out[0][0]["1"].kernel_ns.tolist() == [900] * pipeline.TIMED
+
+
+# --- Astra re-audit P1-A: `binary` names one file, not a suffix ------------------
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t"])
+def test_a_blank_binary_declaration_is_refused_by_the_schema(tmp_path, blank):
+    (tmp_path / "run.json").write_text(json.dumps({"binary": blank}))
+    with pytest.raises(Rejected):
+        run_format.load(tmp_path)
+
+
+def test_a_declared_relative_path_is_matched_whole_not_by_suffix(tmp_path):
+    copy = tmp_path / "inst"
+    wrong = _instance(str(copy / "extra" / "build" / "k.so"))
+    right = _instance(str(copy / "build" / "k.so"))
+    assert pipeline._declared_binary([wrong, right], "build/k.so", copy, "instrumented") == [right]
+    with pytest.raises(Rejected):
+        pipeline._declared_binary([wrong], "build/k.so", copy, "instrumented")

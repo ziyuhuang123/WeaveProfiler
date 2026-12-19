@@ -4339,11 +4339,13 @@ def test_draw_forwards_hardware_alignment_note_on_low_confidence(call, monkeypat
 
     # 2. Direct _draw() branch checks: non-finite/missing error, high confidence, aligned=None.
     direct_notes: list[str | None] = []
-    monkeypatch.setattr(
-        pipeline.figure,
-        "write",
-        lambda *a, **k: (direct_notes.append(k.get("hardware_alignment_note")), {})[1],
-    )
+
+    def stub_fig_write(*a, **k):
+        direct_notes.append(k.get("hardware_alignment_note"))
+        a[4].write_bytes(b"png")  # the renderer owns the path it is handed; _draw publishes it
+        return {}
+
+    monkeypatch.setattr(pipeline.figure, "write", stub_fig_write)
     art = tmp_path / "draw-branches"
     art.mkdir()
     runner_call = pipeline._Call(source, inputs, HardwareMode.DIRECT, art, tmp_path / "work")
