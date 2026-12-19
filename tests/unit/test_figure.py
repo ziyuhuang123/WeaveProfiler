@@ -1363,7 +1363,7 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
     assert all(s.segments == () and s.max_depth == 0 for s in panel_c_ping.async_strips)
     assert (panel_c_ping.bars["kind"] == figure.WAIT).sum() == 4
 
-    # 3. Multi-CTA sharing rows on SM 0: CTA 0 valid ([0, 1000] ns), CTA 1 invalid ([5000, 6000] ns)
+    # 3. Multi-CTA sharing rows on SM 0: CTA 0 valid ([0, 1000] ns), CTA 1 invalid ([5000, 5500] ns)
     # -> depth segments exist ONLY within CTA 0's window and never leak from CTA 1!
     mixed_ctas_tl = decode.timeline_of(
         make(
@@ -1393,7 +1393,7 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "rate": 1.0,
                     "end": 500,
                     "sm": 0,
-                    "records": [(5100, 7, 0), (5300, 7, 0)],
+                    "records": [(100, 7, 0), (300, 7, 0)],
                 },
                 3: {
                     "t0": 5000,
@@ -1401,7 +1401,7 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "rate": 1.0,
                     "end": 500,
                     "sm": 0,
-                    "records": [(5150, 8, 0), (5250, 9 | END, 0)],
+                    "records": [(150, 8, 0), (250, 9 | END, 0)],
                 },
             },
             4,

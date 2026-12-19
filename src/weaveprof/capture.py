@@ -694,7 +694,11 @@ def launch_diagnostics(
         total = int(len(mine))
         seen = pid in trace_pids
         matched = int(np.isin(mine["name"], list(named)).sum()) if total and named else 0
-        devices = sorted({int(d) for d in mine["device"].tolist()}) if total else []
+        devices = (
+            sorted({int(d) for d in mine["device"].tolist()})
+            if total and "device" in (mine.dtype.names or ())
+            else []
+        )
         row: dict[str, Any] = {
             "seen_in_trace": seen,
             "total_kernels": total,

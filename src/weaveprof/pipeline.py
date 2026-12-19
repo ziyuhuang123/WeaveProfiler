@@ -725,19 +725,31 @@ def _one_device_each(
     return chosen if assign(0) else None
 
 
+def _has_kernel_device_column(data: Any) -> bool:
+    """Whether `data.kernels` carries a per-launch `device` column."""
+    kernels = getattr(data, "kernels", None)
+    dtype = getattr(kernels, "dtype", None)
+    return "device" in (getattr(dtype, "names", None) or ())
+
+
 def _device_attribution(
     pids: Mapping[str, int],
     candidates: Mapping[str, list[int | None]],
     has_evidence: Callable[[str, int | None], bool],
+    *,
+    has_device_ids: bool = True,
 ) -> dict[str, list[int | None]]:
     """The candidate devices each GPU may walk, resolved across every GPU of one PID.
 
     A PID two GPUs share is not a unique key, and neither is `(pid, device)` once both
     GPUs fall back onto the same trace device: each would claim launches only one of
-    them ran. The GPUs of one PID are therefore mapped one-to-one onto distinct devices
-    that really hold their launches; when no such mapping exists every GPU of that PID
-    is refused (an empty walk) rather than letting one device's evidence be consumed
-    twice. A PID with a single GPU keeps its own best-first fallback walk.
+    them ran. The GPUs of one PID are therefore mapped one-to-one onto distinct concrete
+    trace device IDs that really hold their launches; `None` (unknown device) is refused
+    for a shared PID because `device=None` aliases whichever single device ran, and a
+    trace without a `device` column cannot separate shared-PID GPUs at all. When no
+    concrete one-to-one mapping exists every GPU of that PID is refused (an empty walk)
+    rather than letting one device's evidence be consumed twice. A PID with a single GPU
+    keeps its own best-first fallback walk.
     """
     groups: dict[int, list[str]] = {}
     for gpu in sorted(pids):
@@ -746,7 +758,14 @@ def _device_attribution(
     for gpus in groups.values():
         if len(gpus) < 2:
             continue
-        live = {gpu: [d for d in candidates[gpu] if has_evidence(gpu, d)] for gpu in gpus}
+        if not has_device_ids:
+            for gpu in gpus:
+                walk[gpu] = []
+            continue
+        live = {
+            gpu: [d for d in candidates[gpu] if d is not None and has_evidence(gpu, d)]
+            for gpu in gpus
+        }
         chosen = _one_device_each(gpus, live)
         for gpu in gpus:
             walk[gpu] = [chosen[gpu]] if chosen is not None else []
@@ -769,7 +788,9 @@ def _timed_device_attribution(
     def holds_launches(gpu: str, device: int | None) -> bool:
         return len(capture.process_durations(data, name, pids[gpu], device=device)) > 0
 
-    return _device_attribution(pids, candidates, holds_launches)
+    return _device_attribution(
+        pids, candidates, holds_launches, has_device_ids=_has_kernel_device_column(data)
+    )
 
 
 def _resolve_recorded_windows(
@@ -786,11 +807,10 @@ def _resolve_recorded_windows(
     processes, data = run6
     if data is None:
         return {}
-    hw_indices = _match_hardware_indices(processes, timelines, getattr(data, "hardware", None))
+    all_gpus = {**processes, **timelines}
+    hw_indices = _match_hardware_indices(processes, all_gpus, getattr(data, "hardware", None))
     pids: dict[str, int] = {}
-    for gpu in timelines:
-        if only_gpus is not None and gpu not in only_gpus:
-            continue
+    for gpu in all_gpus:
         proc = processes.get(gpu)
         res = proc.result if proc is not None else {}
         if "pid" in res:
@@ -803,14 +823,23 @@ def _resolve_recorded_windows(
     def window(gpu: str, device: int | None) -> tuple[int, int] | None:
         if (gpu, device) not in windows:
             windows[(gpu, device)] = _recorded_window(
-                data, mangled, pids[gpu], probe, timelines[gpu], marked_calls,
+                data, mangled, pids[gpu], probe, timelines.get(gpu), marked_calls,
                 recorded_offset, device=device,
             )
         return windows[(gpu, device)]
 
-    attribution = _device_attribution(pids, candidates, lambda gpu, d: window(gpu, d) is not None)
+    attribution = _device_attribution(
+        pids,
+        candidates,
+        lambda gpu, d: window(gpu, d) is not None,
+        has_device_ids=_has_kernel_device_column(data),
+    )
     resolved: dict[str, tuple[int, int]] = {}
-    for gpu in pids:
+    for gpu in timelines:
+        if only_gpus is not None and gpu not in only_gpus:
+            continue
+        if gpu not in pids:
+            continue
         for device in attribution[gpu]:
             win = window(gpu, device)
             if win is not None:

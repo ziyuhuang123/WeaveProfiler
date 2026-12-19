@@ -361,8 +361,8 @@ def test_load_once_caches_only_the_bytes_and_keeps_every_calls_declaration(tmp_p
 
 
 def test_two_calls_sharing_one_output_file_are_refused_not_merged(tmp_path):
-    """call 4 (C.4.bin, bytes=16) + call 5 (C.4.bin, bytes=32) over a 16-byte file: the
-    second call's declaration is checked on its own, and one file cannot hold two outputs."""
+    """call 4 (C.4.bin, bytes=16) + call 5 (C.4.bin, bytes=32) over a 16-byte file:
+    one file cannot hold two outputs, and neither rejected entry is accepted as verified."""
     evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
     run3 = evidence.instrumented[0]["0"]
     outputs = {
@@ -374,9 +374,7 @@ def test_two_calls_sharing_one_output_file_are_refused_not_merged(tmp_path):
     result = output_with_recorded(evidence, recorded, recorded_call=4)
     assert not result.passed and result.summary["recorded_call_verified"] is False
     assert any("one file cannot hold two saved outputs" in p.what for p in result.problems)
-    assert any(
-        p.measured.get("size_mismatch", {}).get("bytes_declared") == 32 for p in result.problems
-    )
+    assert all(p.check is Check.OUTPUT and p.who == "user" for p in result.problems)
 
 
 # --- Astra re-audit P0-C: a declared device is never handed another device's work ---
@@ -773,3 +771,360 @@ def test_two_asymmetric_waves_pick_the_true_median_duration_cta():
     assert figure._representative_cta(on_sm, None) == (2, "median-duration CTA")
     # Multi-wave is decided before the warp-row budget: 3 CTAs over 2 places unfold one.
     assert figure._panel_c_single_cta(on_sm, 2, 1, None) == (2, "median-duration CTA")
+
+
+# --- Astra #3 closeout B1/B2/B3: read guards, global inode identity, concrete devices ---
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "unreadable_orig", "unreadable_inst"])
+def test_unusable_or_unreadable_outputs_become_output_problems_and_never_crash(
+    tmp_path, monkeypatch, kind
+):
+    """B1: missing files, directories, and read failures return Check.OUTPUT without raising,
+    and files rejected during inspection are never passed to `_load` or `_load_once`."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    run1_c4 = evidence.original[0]["0"].directory / "C.4.bin"
+    run3_c4 = evidence.instrumented[0]["0"].directory / "C.4.bin"
+    loaded_paths: list[Path] = []
+    real_load = checks._output._load
+    real_load_once = checks._output._load_once
+
+    def spy_load(saved):
+        loaded_paths.append(saved.path)
+        if kind == "unreadable_orig" and saved.path == run1_c4:
+            raise PermissionError("simulated chmod 000 on run 1 output")
+        return real_load(saved)
+
+    def spy_load_once(saved, seen):
+        loaded_paths.append(saved.path)
+        if kind == "unreadable_inst" and saved.path == run3_c4:
+            raise PermissionError("simulated chmod 000 on run 3 output")
+        return real_load_once(saved, seen)
+
+    monkeypatch.setattr(checks._output, "_load", spy_load)
+    monkeypatch.setattr(checks._output, "_load_once", spy_load_once)
+
+    if kind == "missing":
+        run1_c4.unlink()
+        expect_text = "cannot be inspected"
+    elif kind == "directory":
+        run1_c4.unlink()
+        run1_c4.mkdir()
+        expect_text = "not a regular file"
+    else:
+        expect_text = "cannot be read (PermissionError:"
+
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert any(expect_text in p.what for p in result.problems)
+    assert all(p.check is Check.OUTPUT and p.who == "user" for p in result.problems)
+    if kind in ("missing", "directory"):
+        assert run1_c4 not in loaded_paths
+        assert result.summary["orig_rerun_identical"] is False
+    elif kind == "unreadable_orig":
+        assert result.summary["orig_rerun_identical"] is False
+    else:
+        # Once run 3 C.4.bin fails to read, _instrumented_agrees must not retry it.
+        assert loaded_paths.count(run3_c4) == 1
+
+
+def test_rejected_symlink_and_escaped_files_are_never_read(tmp_path, monkeypatch):
+    """B1: once inspection flags a symlink or escaping path, its bytes are never read."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    outside = tmp_path / "escaped.bin"
+    outside.write_bytes(b"\x01" * 16)
+    run3 = evidence.instrumented[0]["0"]
+    outputs = {**run3.result["outputs"]}
+    outputs["5"] = {"C": {**outputs["5"]["C"], "file": "../escaped.bin"}}
+    run3 = checks.Process(run3.directory, {**run3.result, "outputs": outputs})
+    evidence = dc_replace(evidence, instrumented=({"0": run3}, evidence.instrumented[1]))
+
+    touched: list[Path] = []
+    real_load_once = checks._output._load_once
+
+    def spy_load_once(saved, seen):
+        touched.append(saved.path)
+        return real_load_once(saved, seen)
+
+    monkeypatch.setattr(checks._output, "_load_once", spy_load_once)
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert all(p.resolve() != outside.resolve() for p in touched)
+
+
+def test_uninspectable_process_directory_becomes_output_problem_without_reading(
+    tmp_path, monkeypatch
+):
+    """B1: an OSError from `process.directory.resolve()` turns into Check.OUTPUT and skips reads."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    bad_dir = evidence.original[0]["0"].directory
+    real_resolve = Path.resolve
+
+    def flaky_resolve(self, *args, **kwargs):
+        if self == bad_dir:
+            raise OSError("simulated ELOOP on process directory")
+        return real_resolve(self, *args, **kwargs)
+
+    loaded: list[Path] = []
+    real_load = checks._output._load
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+    monkeypatch.setattr(
+        checks._output, "_load", lambda s: (loaded.append(s.path), real_load(s))[1]
+    )
+
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert result.summary["orig_rerun_identical"] is False
+    assert any(
+        "output directory" in p.what and "cannot be inspected" in p.what for p in result.problems
+    )
+    assert all(p.parent != bad_dir for p in loaded)
+
+
+def test_cross_run_and_cross_gpu_hardlinks_are_rejected_globally(tmp_path):
+    """B2: physical file identity `(st_dev, st_ino)` spans every run and every GPU."""
+    # Cross-run hardlink: run 5 reuses run 1's physical files (Astra B2 counterexample).
+    ev_run, rec_run = _truncated_evidence(tmp_path / "xrun", b"\x01" * 16, 16)
+    for call_num in (4, 5):
+        r1 = ev_run.original[0]["0"].directory / f"C.{call_num}.bin"
+        r5 = ev_run.original[1]["0"].directory / f"C.{call_num}.bin"
+        r5.unlink()
+        os.link(r1, r5)
+    res_run = output_with_recorded(ev_run, rec_run, recorded_call=4)
+    assert not res_run.passed and res_run.summary["recorded_call_verified"] is False
+    assert res_run.summary["orig_rerun_identical"] is False
+    hits = [p for p in res_run.problems if "one file cannot hold two saved outputs" in p.what]
+    assert len(hits) == 2
+    assert {h.measured["run"] for h in hits} == {5}
+    assert {h.measured["first_run"] for h in hits} == {1}
+
+    # Cross-GPU hardlink: GPU "1" run 1 reuses GPU "0" run 1's physical file.
+    base = tmp_path / "xgpu"
+    runs = {
+        n: {
+            g: _saving_process(base / f"run{n}_g{g}", b"\x01" * 16, 16)
+            for g in ("0", "1")
+        }
+        for n in (1, 3, 5)
+    }
+    runs[4] = {
+        g: _saving_process(base / f"run4_g{g}", b"\x01" * 16, 16, calls=())
+        for g in ("0", "1")
+    }
+    rec_gpu = {
+        g: _saving_process(base / f"run6_g{g}", b"\x01" * 16, 16, calls=(4,))
+        for g in ("0", "1")
+    }
+    g0_f = runs[1]["0"].directory / "C.4.bin"
+    g1_f = runs[1]["1"].directory / "C.4.bin"
+    g1_f.unlink()
+    os.link(g0_f, g1_f)
+    tl = dc_replace(decode.timeline_of(two_warps(), 2, PLAN), block=(64, 1, 1))
+    ev_gpu = checks.Evidence(
+        probe=PROBE,
+        plan=PLAN,
+        tolerance=None,
+        warmup=3,
+        original=(runs[1], runs[5]),
+        instrumented=(runs[3], runs[4]),
+        records={"0": tl, "1": tl},
+        platform=H20,
+        kernel=(ORIG_KERNEL, INST_KERNEL),
+    )
+    res_gpu = output_with_recorded(ev_gpu, rec_gpu, recorded_call=4)
+    assert not res_gpu.passed and res_gpu.summary["recorded_call_verified"] is False
+    (gpu_hit,) = [p for p in res_gpu.problems if "one file cannot hold two saved outputs" in p.what]
+    assert gpu_hit.measured["first_gpu"] == "0" and gpu_hit.measured["gpu"] == "1"
+
+
+def test_shared_pid_never_aliases_unknown_none_device_with_concrete_device(tmp_path):
+    """B3: `[None]` and `[1]` on one shared PID must never both consume device 1's launches
+    or recorded window (Astra B3 counterexample), while single-GPU `[None]` keeps working."""
+    data = _other_device_capture()  # only device 1 ran `k` 16 times under PID 42
+    mixed_procs = {
+        "0": checks.Process(tmp_path / "p0", {"pid": 42}),  # missing ordinal -> [None]
+        "1": checks.Process(tmp_path / "p1", {"pid": 42, "device": {"ordinal": 1}}),  # [1]
+    }
+    out, problems = pipeline._with_kernel_times(
+        [(mixed_procs, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems
+    assert out[0][0]["0"].kernel_ns is None and out[0][0]["1"].kernel_ns is None
+    assert (
+        pipeline._resolve_recorded_windows((mixed_procs, data), "k", {"0": None, "1": None}, PROBE)
+        == {}
+    )
+
+    # A trace without a `device` column cannot disambiguate a shared PID even with [0] & [1].
+    no_dev_dt = np.dtype(
+        [("pid", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
+    )
+    no_dev_rows = np.array(
+        [(42, i * 1000, i * 1000 + 900, 0) for i in range(pipeline.TIMED)], dtype=no_dev_dt
+    )
+    no_dev_data = CaptureData("trace", None, no_dev_rows, ("k",), ("k",), None)
+    distinct_procs = {
+        "0": checks.Process(tmp_path / "d0", {"pid": 42, "device": {"ordinal": 0}}),
+        "1": checks.Process(tmp_path / "d1", {"pid": 42, "device": {"ordinal": 1}}),
+    }
+    out_nd, probs_nd = pipeline._with_kernel_times(
+        [(distinct_procs, no_dev_data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert probs_nd
+    assert out_nd[0][0]["0"].kernel_ns is None and out_nd[0][0]["1"].kernel_ns is None
+    assert (
+        pipeline._resolve_recorded_windows(
+            (distinct_procs, no_dev_data), "k", {"0": None, "1": None}, PROBE
+        )
+        == {}
+    )
+
+    # Single-GPU `[None]` fallback still attributes when only one device ran.
+    solo = {"0": checks.Process(tmp_path / "solo", {"pid": 42})}
+    out_solo, probs_solo = pipeline._with_kernel_times(
+        [(solo, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert probs_solo == []
+    assert out_solo[0][0]["0"].kernel_ns.tolist() == [900] * pipeline.TIMED
+    assert pipeline._resolve_recorded_windows((solo, data), "k", {"0": None}, PROBE) == {
+        "0": (500_000, 500_900)
+    }
+
+    # B3 edge: `only_gpus` must not drop sibling GPUs before shared-PID attribution.
+    assert (
+        pipeline._resolve_recorded_windows(
+            (mixed_procs, data), "k", {"0": None, "1": None}, PROBE, only_gpus={"0"}
+        )
+        == {}
+    )
+    assert (
+        pipeline._resolve_recorded_windows(
+            (distinct_procs, no_dev_data), "k", {"0": None, "1": None}, PROBE, only_gpus={"0"}
+        )
+        == {}
+    )
+
+
+def test_escaped_path_reusing_run1_file_blocks_both_sides_and_nul_filename_is_handled(
+    tmp_path, monkeypatch
+):
+    """B1+B2 edges: run 3 referencing run 1's valid file via an escaping path blocks BOTH
+    files from ever being read; a NUL-byte filename becomes Check.OUTPUT without raising."""
+    evidence, recorded = _truncated_evidence(tmp_path / "esc_reuse", b"\x01" * 16, 16)
+    run1_c4 = evidence.original[0]["0"].directory / "C.4.bin"
+    run3 = evidence.instrumented[0]["0"]
+    outputs = {**run3.result["outputs"]}
+    outputs["4"] = {"C": {**outputs["4"]["C"], "file": str(run1_c4)}}
+    run3 = checks.Process(run3.directory, {**run3.result, "outputs": outputs})
+    evidence = dc_replace(evidence, instrumented=({"0": run3}, evidence.instrumented[1]))
+
+    read_paths: list[Path] = []
+    real_load = checks._output._load
+    real_load_once = checks._output._load_once
+    monkeypatch.setattr(
+        checks._output, "_load", lambda s: (read_paths.append(s.path), real_load(s))[1]
+    )
+    monkeypatch.setattr(
+        checks._output,
+        "_load_once",
+        lambda s, seen: (read_paths.append(s.path), real_load_once(s, seen))[1],
+    )
+    res = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not res.passed and res.summary["recorded_call_verified"] is False
+    assert res.summary["orig_rerun_identical"] is False
+    assert all(p.resolve() != run1_c4.resolve() for p in read_paths)
+
+    # NUL byte in filename raises ValueError in lstat() -> converted to Check.OUTPUT.
+    ev_nul, rec_nul = _truncated_evidence(tmp_path / "nul", b"\x01" * 16, 16)
+    r3_nul = ev_nul.instrumented[0]["0"]
+    out_nul = {**r3_nul.result["outputs"]}
+    out_nul["5"] = {"C": {**out_nul["5"]["C"], "file": "bad\x00.bin"}}
+    r3_nul = checks.Process(r3_nul.directory, {**r3_nul.result, "outputs": out_nul})
+    ev_nul = dc_replace(ev_nul, instrumented=({"0": r3_nul}, ev_nul.instrumented[1]))
+    res_nul = output_with_recorded(ev_nul, rec_nul, recorded_call=4)
+    assert not res_nul.passed and res_nul.summary["recorded_call_verified"] is False
+    assert any("cannot be inspected" in p.what for p in res_nul.problems)
+
+
+def test_instrumented_agrees_reuses_loaded_arrays_without_second_resolve(tmp_path, monkeypatch):
+    """B1 edge: `_instrumented_agrees` reuses arrays `_compare_runs` already loaded without
+    re-resolving on disk, both on identical runs and when diagnosing a stateful call."""
+    evidence, recorded = _truncated_evidence(tmp_path / "same", b"\x01" * 16, 16)
+    # Also construct a stateful case (`call 4 != call 5` consistently across runs) so
+    # `_instrumented_agrees` actually executes and must still reuse `loaded_arrs`.
+    ev_st, rec_st = _truncated_evidence(tmp_path / "stateful", b"\x01" * 16, 16)
+    for proc in (
+        ev_st.original[0]["0"],
+        ev_st.original[1]["0"],
+        ev_st.instrumented[0]["0"],
+    ):
+        (proc.directory / "C.5.bin").write_bytes(b"\x02" * 16)
+    targets = {
+        evidence.instrumented[0]["0"].directory / "C.4.bin",
+        ev_st.instrumented[0]["0"].directory / "C.4.bin",
+    }
+    resolves = {p: 0 for p in targets}
+    real_resolve = Path.resolve
+
+    def fail_on_third_resolve(self, *args, **kwargs):
+        if self in resolves:
+            resolves[self] += 1
+            if resolves[self] >= 3:  # 1: _validate_output_files, 2: _load_once in _compare_runs
+                raise PermissionError("unexpected second resolve() in _instrumented_agrees")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_on_third_resolve)
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert result.passed and result.summary["recorded_call_verified"] is True
+    res_st = output_with_recorded(ev_st, rec_st, recorded_call=4)
+    assert not res_st.passed
+    assert any("differs between calls 4 and 5" in p.what for p in res_st.problems)
+    assert all(count == 2 for count in resolves.values())
+
+
+@pytest.mark.parametrize("bad_side", ["second_run", "first_run"])
+def test_uninspectable_dir_still_registers_absolute_file_identity_in_both_orders(
+    tmp_path, monkeypatch, bad_side
+):
+    """B2-E: failing `directory.resolve()` must not skip `(st_dev, st_ino)` registration of
+    absolute paths referencing another run's valid file — neither end may ever be read."""
+    evidence, recorded = _truncated_evidence(tmp_path / bad_side, b"\x01" * 16, 16)
+    if bad_side == "second_run":
+        # Run 1 valid (scanned first), run 3 dir fails resolve() & points at run 1 C.4.bin.
+        valid_file = evidence.original[0]["0"].directory / "C.4.bin"
+        r3 = evidence.instrumented[0]["0"]
+        bad_dir = r3.directory
+        c4 = {**r3.result["outputs"]["4"]["C"], "file": str(valid_file)}
+        outs = {**r3.result["outputs"], "4": {"C": c4}}
+        proc = checks.Process(bad_dir, {**r3.result, "outputs": outs})
+        evidence = dc_replace(evidence, instrumented=({"0": proc}, evidence.instrumented[1]))
+    else:
+        # Run 1 dir fails resolve() (scanned first) & points at run 5 C.4.bin (scanned later).
+        valid_file = evidence.original[1]["0"].directory / "C.4.bin"
+        r1 = evidence.original[0]["0"]
+        bad_dir = r1.directory
+        c4 = {**r1.result["outputs"]["4"]["C"], "file": str(valid_file)}
+        outs = {**r1.result["outputs"], "4": {"C": c4}}
+        proc = checks.Process(bad_dir, {**r1.result, "outputs": outs})
+        evidence = dc_replace(evidence, original=({"0": proc}, evidence.original[1]))
+    real_resolve, read_paths = Path.resolve, []
+    real_load, real_load_once = checks._output._load, checks._output._load_once
+
+    def flaky_dir(self, *args, **kwargs):
+        if self == bad_dir:
+            raise PermissionError("dir")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", flaky_dir)
+    monkeypatch.setattr(
+        checks._output, "_load", lambda s: (read_paths.append(s.path), real_load(s))[1]
+    )
+    monkeypatch.setattr(
+        checks._output,
+        "_load_once",
+        lambda s, seen: (read_paths.append(s.path), real_load_once(s, seen))[1],
+    )
+    res = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not res.passed and res.summary["recorded_call_verified"] is False
+    assert any("one file cannot hold two saved outputs" in p.what for p in res.problems)
+    assert valid_file not in read_paths
