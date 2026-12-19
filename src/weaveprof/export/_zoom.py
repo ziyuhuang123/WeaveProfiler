@@ -38,7 +38,7 @@ from weaveprof.export._panel_b import (
     WAIT,
     Panel,
     _accumulate_intervals,
-    _aggregate_dense_row_bars,
+    _aggregate_dense_row_ribbon,
     _draw_zoom_box,
     _eff_xlim,
     _executions,
@@ -721,15 +721,17 @@ def _draw_warp_panel(
                 )
                 if med_px >= PANEL_C_DENSE_MAX_MED_PX or wide_share > 0.5:
                     continue
-                runs = _aggregate_dense_row_bars(sub_r, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol)
-                if not runs:
+                sparse_runs, ribbons = _aggregate_dense_row_ribbon(
+                    sub_r, colours, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol
+                )
+                if not sparse_runs and not ribbons:
                     continue
                 dense_rows.add(row_id)
                 has_s = _has_sub_strip(row_id)
                 h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
                 yrange = (yc - h / 2.0, h)
                 by_kind: dict[int, list[tuple[float, float]]] = {}
-                for a_r, c_r, k_r in runs:
+                for a_r, c_r, k_r in sparse_runs:
                     by_kind.setdefault(k_r, []).append((a_r, c_r - a_r))
                 for k_r, segs_k in by_kind.items():
                     ax.broken_barh(
@@ -743,6 +745,14 @@ def _draw_warp_panel(
                                 wide_segs, (yc + h / 2.0 - 0.06, 0.06),
                                 facecolors="#A87E45", edgecolors="none", linewidth=0.0, zorder=2.05,
                             )
+                for seg_s, seg_e, rgba in ribbons:
+                    ax.imshow(
+                        rgba,
+                        aspect="auto",
+                        interpolation="nearest",
+                        extent=(seg_s, seg_e, yc + h / 2.0, yc - h / 2.0),
+                        zorder=2.0,
+                    )
 
     if len(bars):
         # Pre-index sorted level-0 bar starts per row so sliver/sparse widening never overwrites a
@@ -1137,7 +1147,7 @@ def _draw_warp_panel(
     x_label_text = panel.x_label
     if not is_zoom and not panel.folded and dense_rows:
         binned_rng = _format_binned_row_ranges(sorted(dense_rows), panel.rows)
-        binned_note = f"binned dominant stage on {binned_rng} (raw events in D)"
+        binned_note = f"stage-share ribbon on {binned_rng} (raw events in D)"
         x_label_text = f"{x_label_text} · {binned_note}" if x_label_text else binned_note
     ax.set_xlabel(x_label_text, fontsize=8.8, fontweight="bold", color="#1E293B")
     for s in ("top", "right"):

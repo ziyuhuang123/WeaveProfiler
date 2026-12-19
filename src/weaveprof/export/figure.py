@@ -102,7 +102,12 @@ from weaveprof.export._panel_b import GpuOverviewRow as GpuOverviewRow
 from weaveprof.export._panel_b import MultiGpuOverview as MultiGpuOverview
 from weaveprof.export._panel_b import Panel as Panel
 from weaveprof.export._panel_b import _accumulate_intervals as _accumulate_intervals
-from weaveprof.export._panel_b import _aggregate_dense_row_bars as _aggregate_dense_row_bars
+from weaveprof.export._panel_b import (
+    _aggregate_dense_row_bars as _aggregate_dense_row_bars,
+)
+from weaveprof.export._panel_b import (
+    _aggregate_dense_row_ribbon as _aggregate_dense_row_ribbon,
+)
 from weaveprof.export._panel_b import _aggregate_dominant_stages as _aggregate_dominant_stages
 from weaveprof.export._panel_b import _build_folded_cta_bars as _build_folded_cta_bars
 from weaveprof.export._panel_b import _build_panel_b_raster as _build_panel_b_raster

@@ -3424,6 +3424,13 @@ def test_panel_c_coalesces_ultra_dense_barcode_rows_while_panel_d_keeps_raw_bars
                 yc = 0.5 * (float(verts[:, 1].min()) + float(verts[:, 1].max()))
                 if abs(yc - row_y) < 0.25:
                     out.append((float(verts[:, 0].min()), float(verts[:, 0].max())))
+        for im in ax.images:
+            if abs(float(im.get_zorder()) - 2.0) > 0.02:
+                continue
+            x0, x1, y_bot, y_top = im.get_extent()
+            yc = 0.5 * (float(y_bot) + float(y_top))
+            if abs(yc - row_y) < 0.25:
+                out.append((float(x0), float(x1)))
         return out
 
     c_w0_rects: list[tuple[float, float]] = []
@@ -3870,8 +3877,8 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
-    assert "binned dominant stage on W01–W02 (raw events in D)" in xlabels["C"]
-    assert "binned dominant stage" not in xlabels["D"]
+    assert "stage-share ribbon on W01–W02 (raw events in D)" in xlabels["C"]
+    assert "stage-share ribbon" not in xlabels["D"]
 
     # 3. Sparse case (no dense aggregation) -> Panel C x-label has zero binned suffix
     tl_sp = decode.timeline_of(two_warps(), 2, PLAN)
@@ -3890,7 +3897,36 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
-    assert "binned dominant stage" not in sp_xlabels["C"]
+    assert "stage-share ribbon" not in sp_xlabels["C"]
+
+
+def test_dense_row_ribbon_preserves_interleaved_stage_shares_without_argmax_erasure():
+    """Interleaved 60% / 25% / 15% stages inside a dense loop must all remain visible in
+    every bin column rather than collapsing to a single-colour `argmax` bar."""
+    rows = []
+    t = 0.0
+    for _ in range(180):
+        rows.append((0, t, t + 0.60, 0, 0))
+        rows.append((0, t + 0.60, t + 0.85, 1, 0))
+        rows.append((0, t + 0.85, t + 1.00, 2, 0))
+        t += 1.00
+    arr = np.array(rows, dtype=figure.BAR)
+    hex_colours = ("#3B83B8", "#2E7D5B", "#475569")
+    sparse, ribbons = figure._aggregate_dense_row_ribbon(
+        arr, hex_colours, n_bins=90, gap_tol=0.1, height_px=24
+    )
+    assert sparse == []
+    assert len(ribbons) == 1
+    seg_s, seg_e, rgba = ribbons[0]
+    assert seg_s == pytest.approx(0.0) and seg_e == pytest.approx(180.0)
+    assert rgba.shape == (24, 90, 4)
+    assert (rgba[:, :, 3] == 255).all()
+    rgbs = [figure._hex_to_rgb_u8(h) for h in hex_colours]
+    mid_col = rgba[:, 45, :3]
+    counts = [int(np.all(mid_col == rgb, axis=1).sum()) for rgb in rgbs]
+    assert sum(counts) == 24
+    # 60% -> ~14 px, 25% -> ~6 px, 15% -> ~4 px (zero stage erased!)
+    assert counts[0] >= 12 and counts[1] >= 5 and counts[2] >= 3
 
 
 def test_panel_c_many_waves_unfold_one_cta_without_cross_cta_fusion(tmp_path):
@@ -5408,7 +5444,7 @@ def test_back_to_back_tile_separators_and_multistage_dense_p85_guard(tmp_path):
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
-    assert c_xlabel and "binned dominant stage" not in c_xlabel[0]
+    assert c_xlabel and "stage-share ribbon" not in c_xlabel[0]
     img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
     c_img = img[c_box["y0"] : c_box["y1"], c_box["x0"] + 6 : c_box["x1"] - 6]
     # Row 0 (upper half of Panel C: mma_tile #3B83B8) must show crisp white tile boundaries!

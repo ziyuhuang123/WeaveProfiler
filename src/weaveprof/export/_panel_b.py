@@ -1378,16 +1378,12 @@ def _draw_panel_b(
         )
 
 
-def _aggregate_dense_row_bars(
+def _flatten_and_segment_row_bars(
     row_bars: np.ndarray, *, n_bins: int = PANEL_C_DENSE_BINS, gap_tol: float = 0.0
-) -> list[tuple[float, float, int]]:
-    """Coalesce an ultra-dense single warp row into clean innermost-dominant macro runs.
-
-    Hard-segments the flattened self-time intervals by `gap_tol` first so short or isolated
-    bursts separated by visible gaps are never blurred or swallowed across empty space.
-    """
+) -> tuple[list[list[tuple[float, float, int]]], float]:
+    """Flatten nested bars on one warp row to innermost self-time intervals and split on gaps."""
     if not len(row_bars) or n_bins <= 0:
-        return []
+        return [], 0.0
     order = np.argsort(row_bars["start"], kind="mergesort")
     rb = row_bars[order]
     starts = rb["start"].tolist()
@@ -1422,12 +1418,12 @@ def _aggregate_dense_row_bars(
                 i += 1
             prev_t = t
     if not inner:
-        return []
+        return [], 0.0
 
     t0, t1 = inner[0][0], max(e for _, e, _ in inner)
     span = t1 - t0
     if span <= 0.0:
-        return []
+        return [], 0.0
     target_bin_w = max(span / float(n_bins), 1e-9)
     cut_tol = max(gap_tol, 1e-9)
 
@@ -1441,6 +1437,33 @@ def _aggregate_dense_row_bars(
             segments[-1].append(iv)
             if iv[1] > seg_end:
                 seg_end = iv[1]
+    return segments, target_bin_w
+
+
+def _is_sparse_segment(
+    seg: Sequence[tuple[float, float, int]], seg_bins: int, gap_tol: float, min_bins: int = 5
+) -> bool:
+    if len(seg) < 8 or seg_bins < min_bins:
+        return True
+    if gap_tol > 0.0:
+        seg_p25 = float(np.percentile([e - s for s, e, _ in seg], 25))
+        return seg_p25 >= 2.5 * gap_tol
+    return False
+
+
+def _aggregate_dense_row_bars(
+    row_bars: np.ndarray, *, n_bins: int = PANEL_C_DENSE_BINS, gap_tol: float = 0.0
+) -> list[tuple[float, float, int]]:
+    """Coalesce an ultra-dense single warp row into clean innermost-dominant macro runs.
+
+    Hard-segments the flattened self-time intervals by `gap_tol` first so short or isolated
+    bursts separated by visible gaps are never blurred or swallowed across empty space.
+    """
+    segments, target_bin_w = _flatten_and_segment_row_bars(
+        row_bars, n_bins=n_bins, gap_tol=gap_tol
+    )
+    if not segments:
+        return []
 
     kern = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64)
     runs: list[tuple[float, float, int]] = []
@@ -1452,11 +1475,7 @@ def _aggregate_dense_row_bars(
         if seg_span <= 0.0:
             continue
         seg_bins = int(round(seg_span / target_bin_w))
-        is_sparse = len(seg) < 8 or seg_bins < len(kern)
-        if not is_sparse and gap_tol > 0.0:
-            seg_p25 = float(np.percentile([e - s for s, e, _ in seg], 25))
-            is_sparse = seg_p25 >= 2.5 * gap_tol
-        if is_sparse:
+        if _is_sparse_segment(seg, seg_bins, gap_tol, min_bins=len(kern)):
             for s, e, k in seg:
                 if runs and runs[-1][2] == k and abs(s - runs[-1][1]) <= 1e-9:
                     runs[-1] = (runs[-1][0], max(runs[-1][1], e), k)
@@ -1519,3 +1538,108 @@ def _aggregate_dense_row_bars(
                 runs.append((a, c, k))
             b = be
     return runs
+
+
+def _proportional_pixel_heights(col: np.ndarray, height_px: int) -> list[int]:
+    """Allocate `height_px` vertical pixels strictly proportional to positive shares in `col`."""
+    tot = float(col.sum())
+    if tot <= 1e-12 or height_px <= 0:
+        return [0] * len(col)
+    raw = [height_px * float(v) / tot if v > 1e-12 else 0.0 for v in col.tolist()]
+    px = [int(math.floor(r)) for r in raw]
+    # Keep any stage holding >= 1 pixel's share visible even under rounding.
+    for i, r in enumerate(raw):
+        if r >= 1.0 and px[i] == 0:
+            px[i] = 1
+    rem = height_px - sum(px)
+    if rem > 0:
+        order = sorted(
+            (i for i, r in enumerate(raw) if r > 0.0),
+            key=lambda i: (-(raw[i] - px[i]), i),
+        )
+        for i in order[:rem]:
+            px[i] += 1
+    elif rem < 0:
+        for _ in range(-rem):
+            tall = max((i for i, h in enumerate(px) if h > 1), key=lambda i: (px[i], -i))
+            px[tall] -= 1
+    return px
+
+
+def _colour_to_rgb_u8(colour: Any) -> tuple[int, int, int]:
+    if isinstance(colour, str):
+        return _hex_to_rgb_u8(colour)
+    r, g, b = colour[:3]
+    return (
+        int(round(max(0.0, min(1.0, float(r))) * 255.0)),
+        int(round(max(0.0, min(1.0, float(g))) * 255.0)),
+        int(round(max(0.0, min(1.0, float(b))) * 255.0)),
+    )
+
+
+def _aggregate_dense_row_ribbon(
+    row_bars: np.ndarray,
+    region_colours: Sequence[Any],
+    *,
+    n_bins: int = PANEL_C_DENSE_BINS,
+    gap_tol: float = 0.0,
+    height_px: int = 24,
+) -> tuple[list[tuple[float, float, int]], list[tuple[float, float, np.ndarray]]]:
+    """Summarize an ultra-dense warp row without `argmax` single-color erasure.
+
+    Sparse isolated bursts remain exact vector runs `(s, e, kind)`. Dense contiguous
+    segments become `(seg_s, seg_e, rgba)` stacked stage-share ribbons where every bin
+    column stacks present stages vertically in proportion to their exact self-time share.
+    """
+    segments, target_bin_w = _flatten_and_segment_row_bars(
+        row_bars, n_bins=n_bins, gap_tol=gap_tol
+    )
+    if not segments:
+        return [], []
+    sparse_runs: list[tuple[float, float, int]] = []
+    ribbons: list[tuple[float, float, np.ndarray]] = []
+    for seg in segments:
+        seg_s = seg[0][0]
+        seg_e = max(e for _, e, _ in seg)
+        seg_span = seg_e - seg_s
+        if seg_span <= 0.0:
+            continue
+        seg_bins = max(1, int(round(seg_span / target_bin_w)))
+        if _is_sparse_segment(seg, seg_bins, gap_tol):
+            for s, e, k in seg:
+                if sparse_runs and sparse_runs[-1][2] == k and abs(s - sparse_runs[-1][1]) <= 1e-9:
+                    sparse_runs[-1] = (sparse_runs[-1][0], max(sparse_runs[-1][1], e), k)
+                else:
+                    sparse_runs.append((s, e, k))
+            continue
+
+        uniq_k = sorted({k for _, _, k in seg if 0 <= k < len(region_colours)})
+        if not uniq_k:
+            continue
+        k_to_i = {k: idx for idx, k in enumerate(uniq_k)}
+        acc = np.zeros((len(uniq_k), seg_bins), dtype=np.float64)
+        valid_seg = [(s, e, k) for s, e, k in seg if k in k_to_i]
+        _accumulate_intervals(
+            acc,
+            np.array([k_to_i[k] for _, _, k in valid_seg], dtype=np.int64),
+            np.array([s for s, _, _ in valid_seg], dtype=np.float64),
+            np.array([e for _, e, _ in valid_seg], dtype=np.float64),
+            seg_s,
+            seg_span,
+        )
+        rgbs = [_colour_to_rgb_u8(region_colours[k]) for k in uniq_k]
+        rgba = np.zeros((height_px, seg_bins, 4), dtype=np.uint8)
+        for bi in range(seg_bins):
+            col = acc[:, bi]
+            if float(col.sum()) <= 1e-12:
+                continue
+            y = 0
+            for ki, h_k in enumerate(_proportional_pixel_heights(col, height_px)):
+                if h_k <= 0:
+                    continue
+                y_end = min(height_px, y + h_k)
+                rgba[y:y_end, bi, :3] = rgbs[ki]
+                rgba[y:y_end, bi, 3] = 255
+                y = y_end
+        ribbons.append((seg_s, seg_e, rgba))
+    return sparse_runs, ribbons
