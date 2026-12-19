@@ -369,10 +369,22 @@ class Nvidia:
     def power_sampler(
         self, env: Mapping[str, str] | None = None, platform: Platform | None = None
     ) -> PowerSampler:
-        """Board-level NVML power sampler respecting `env` device scope and MIG limits."""
+        """Board-level NVML power sampler respecting `env` device scope and MIG limits.
+
+        Power is attributed to a run by the physical GPU UUID its helper reports, and this
+        sampler starts before the run has chosen a device: sampling only the first visible
+        GPU would leave a run on any other GPU of the machine unmatched. So every visible
+        GPU is sampled unless the caller pinned the scope itself, by `WEAVEPROF_HW_DEVICES`
+        or by a device variable naming exactly one GPU.
+        """
         min_ref = platform.power_min_refresh_ns if platform is not None else None
+        scope = dict(env or {})
+        visible = scope.get(self.devices_variable)
+        pinned = visible is not None and len([t for t in visible.split(",") if t.strip()]) == 1
+        if not scope.get(HW_DEVICES_ENV) and not pinned:
+            scope[HW_DEVICES_ENV] = "all"
         try:
-            devs = self.hardware_devices(env or {})
+            devs = self.hardware_devices(scope)
         except Exception as error:  # noqa: BLE001
             return _PowerSampler(set(), min_refresh_ns=min_ref, fail_why=f"discovery: {error}")
         non_mig = [u for _, u in devs if not u.strip().upper().startswith("MIG-")]

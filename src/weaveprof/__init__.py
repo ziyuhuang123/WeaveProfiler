@@ -19,3 +19,7 @@ modules:
 Docstrings cite the interface reference by section: "UI N" is section N of
 docs/ui.md (the definition of the user interfaces and schemas).
 """
+
+# The version this source tree is, for a run off PYTHONPATH with no `.dist-info` to ask.
+# Mirrors `version` in pyproject.toml.
+__version__ = "0.1.0"

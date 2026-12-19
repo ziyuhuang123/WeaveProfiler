@@ -148,6 +148,40 @@ def test_make_copy_ignores_common_non_source_directories(tmp_path):
     assert sorted(p.name for p in copy.iterdir()) == ["kernel.cu"]
 
 
+def test_a_read_only_source_tree_still_gives_a_writable_copy(tmp_path):
+    """`chmod a-w src/` must not break the call: the working copy is made owner-writable so
+    the build can write in it, the caller's own tree keeps its modes, and a symlink's
+    target outside the copy is never chmod'ed."""
+    source, inputs = tmp_path / "src", tmp_path / "in"
+    (source / "nested").mkdir(parents=True)
+    inputs.mkdir()
+    (source / "kernel.cu").write_text("// kernel\n")
+    (source / "nested" / "header.cuh").write_text("// header\n")
+    (inputs / "run_once.py").write_text(PROGRAM)
+    (inputs / "probe.json").write_text("{}")
+    (inputs / "run.json").write_text("{}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target.h").write_text("// outside\n")
+    (source / "link.h").symlink_to(outside / "target.h")
+    tree = [p for p in (source, *source.rglob("*")) if not p.is_symlink()]
+    before = {p: p.stat().st_mode for p in tree}
+    for path in tree:
+        path.chmod(before[path] & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+    read_only = {p: p.stat().st_mode for p in tree}
+    try:
+        copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
+        copied = [p for p in (copy, *copy.rglob("*")) if not p.is_symlink()]
+        assert copied and all(p.stat().st_mode & stat.S_IWUSR for p in copied)
+        assert runner.build(copy, spec(build=["echo built > made.txt"]), tmp_path / "b.log") == 0
+        assert (copy / "made.txt").read_text() == "built\n"
+        assert {p: p.stat().st_mode for p in tree} == read_only
+        assert (outside / "target.h").stat().st_mode & stat.S_IWUSR
+    finally:
+        for path in tree:
+            path.chmod(before[path])
+
+
 def test_a_relative_symlink_that_stays_inside_the_copy_is_accepted(tmp_path):
     """A relative symlink staying inside the copy is allowed even when listed in probe.json."""
     source, inputs = tmp_path / "src", tmp_path / "in"

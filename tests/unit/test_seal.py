@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+import weaveprof
 from weaveprof import seal
 from weaveprof.formats import artifacts
 from weaveprof.formats import run as run_format
@@ -330,6 +331,33 @@ def test_a_seal_this_engine_wrote_is_read_back_by_verify_as_a_pass(sealed):
     assert set(artifacts.REQUIRED_ON_PASS) <= set(written["files"])
 
 
+def test_a_run_off_pythonpath_with_no_dist_info_is_still_sealed(sealed, monkeypatch):
+    """Missing packaging metadata is not a reason to leave a passing call unsealed: the
+    engine's own version and the installed packages' versions are recorded, and the seal
+    verifies end to end exactly as an installed run's does."""
+    out, source_dir = sealed()
+    (out / artifacts.SEAL).unlink()
+
+    real_distribution = seal.metadata.distribution
+
+    def missing(name, *args, **kwargs):
+        if name == "weaveprof":
+            raise seal.metadata.PackageNotFoundError(name)
+        return real_distribution(name, *args, **kwargs)
+
+    monkeypatch.setattr(seal.metadata, "distribution", missing)
+    assert seal.seal(out, source_dir) is None
+    written = json.loads((out / artifacts.SEAL).read_text())
+    recorded = {d["name"]: d["found"] for d in written["dependencies"]}
+    assert recorded["weaveprof"] == weaveprof.__version__
+    assert recorded["numpy"] == seal.metadata.version("numpy")
+    assert all(d["tested"] is False for d in written["dependencies"])
+    answer = seal.verify(out, source_dir)
+    assert (answer.produced, answer.supplied) == (Status.OK, Status.OK)
+    assert (answer.signature, answer.required) == (Status.OK, Status.OK)
+    assert answer.why is None and answer.code == ExitCode.PASS
+
+
 def test_an_edited_source_is_code_1_and_an_edited_artifact_is_code_2(sealed):
     """On a seal this engine wrote: an edited source is code 1 (ordinary rerun case),
     an edited artifact is code 2 (evidence moved), and both at once reads as code 2."""
@@ -427,7 +455,7 @@ WRITTEN_FROM = {
     "files": "the artifact directory's own paths, with hashes of their bytes",
     "engine": "a hash of the engine's own source files",
     "python": "the interpreter's version, from the standard library",
-    "dependencies": "names and versions out of the installed packages' metadata",
+    "dependencies": "names and versions of the packages the call ran with",
     "hardware": "one of three members of an enum",
     "tolerance": "two numbers out of run.json, or null",
 }

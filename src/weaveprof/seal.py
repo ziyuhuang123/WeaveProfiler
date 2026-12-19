@@ -69,6 +69,7 @@ import secrets
 from importlib import metadata
 from pathlib import Path
 
+import weaveprof
 from weaveprof.formats import artifacts, declared, paths
 from weaveprof.formats import probe as probe_format
 from weaveprof.formats import run as run_format
@@ -221,16 +222,19 @@ def _write(out_dir: Path, source_dir: Path, key: Path) -> str | None:
         )
     try:
         dist = metadata.distribution(NAME)
-        installed = tuple(
-            Dependency(name=one["name"], found=one["found"], tested=one["tested"])
-            for one in declared.dependencies(dist)
-            if one["found"] is not None
-        )
-    except (metadata.PackageNotFoundError, *declared.UNREADABLE) as broken:
+    except metadata.PackageNotFoundError:
+        installed = _installed_off_pythonpath()
+    except declared.UNREADABLE as broken:
         return (
             "what this engine declares could not be read at sealing time "
             f"({type(broken).__name__}: {broken}), so the seal would not say which "
             "versions this call ran with; nothing was sealed"
+        )
+    else:
+        installed = tuple(
+            Dependency(name=one["name"], found=one["found"], tested=one["tested"])
+            for one in declared.dependencies(dist)
+            if one["found"] is not None
         )
     # How the call was made, from what the call itself wrote. Asked of the summary
     # rather than taken as an argument, so that the seal cannot say the call was made
@@ -259,6 +263,22 @@ def _write(out_dir: Path, source_dir: Path, key: Path) -> str | None:
     written = SealFile(**fields, signature=_signature(unsigned, key.read_bytes()))
     (out_dir / artifacts.SEAL).write_text(written.model_dump_json(by_alias=True), encoding="utf-8")
     return None
+
+
+def _installed_off_pythonpath() -> tuple[Dependency, ...]:
+    """The versions to record when the engine runs off PYTHONPATH with no `.dist-info`.
+
+    Missing packaging metadata is not a reason to leave a passing call unsealed: the
+    engine carries its own version, and the packages it imported are installed and know
+    theirs. What a seal records is what ran, not how it was installed.
+    """
+    found = [Dependency(name=NAME, found=weaveprof.__version__, tested=False)]
+    for package in declared.CORE_PACKAGES:
+        try:
+            found.append(Dependency(name=package, found=metadata.version(package), tested=False))
+        except metadata.PackageNotFoundError:
+            continue
+    return tuple(found)
 
 
 def _read_key(path: Path | None = None) -> bytes | None:

@@ -68,6 +68,7 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
     if copy.exists():
         shutil.rmtree(copy)
     shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns(*_COPY_IGNORE))
+    _make_writable(copy)
     extra = [f for f in sorted(inputs.iterdir()) if f.name not in (PROBE_FILE, RUN_FILE)]
     clashes = [f.name for f in extra if (copy / f.name).exists() or (copy / f.name).is_symlink()]
     if clashes:
@@ -81,8 +82,22 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
             shutil.copytree(f, copy / f.name, symlinks=True)
         else:
             shutil.copy2(f, copy / f.name)
+        _make_writable(copy / f.name)
     _check_probe_sources(copy, inputs)
     return copy
+
+
+def _make_writable(copy: Path) -> None:
+    """Give the owner write permission on every directory and file of the working copy.
+
+    `copytree` carries the source's mode bits over, so a source tree its owner made
+    read-only (`chmod a-w src/`) would leave a copy the build cannot write in. Only the
+    copy is touched: the caller's own files keep the modes they were given. Symlinks are
+    skipped - chmod would follow one and change its target, which may be outside the copy.
+    """
+    for path in (copy, *copy.rglob("*")):
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
 def private_dir(path: Path) -> Path:

@@ -290,6 +290,53 @@ def test_power_sampler_stops_before_fallback_or_next_gpu_and_bounds_init_and_sco
         s_hang.close()
 
 
+def test_power_sampler_covers_every_visible_gpu_unless_the_caller_pinned_one(monkeypatch):
+    """Power is attributed by physical UUID after the run, and the sampler starts before the
+    run picks its device: an unpinned scope samples every visible GPU, while an explicit
+    WEAVEPROF_HW_DEVICES or a device variable naming one GPU is respected."""
+    nv = nvidia.Nvidia()
+    every = [(0, "GPU-AAAA-0000"), (1, "GPU-BBBB-1111"), (2, "GPU-CCCC-2222")]
+
+    def devices(env):
+        pool = every
+        visible = env.get("CUDA_VISIBLE_DEVICES")
+        if visible is not None:
+            want = {int(t) for t in visible.split(",") if t.strip()}
+            pool = [d for d in every if d[0] in want]
+        return pool if (env.get("WEAVEPROF_HW_DEVICES") or "first") == "all" else pool[:1]
+
+    monkeypatch.setattr(nv, "hardware_devices", devices)
+    h20 = load_platform("h20")
+    assert nv.power_sampler({}, h20)._want_uuids == {"aaaa0000", "bbbb1111", "cccc2222"}
+    assert nv.power_sampler({"CUDA_VISIBLE_DEVICES": "1,2"}, h20)._want_uuids == {
+        "bbbb1111", "cccc2222"
+    }
+    assert nv.power_sampler({"CUDA_VISIBLE_DEVICES": "2"}, h20)._want_uuids == {"cccc2222"}
+    assert nv.power_sampler({"WEAVEPROF_HW_DEVICES": "first"}, h20)._want_uuids == {"aaaa0000"}
+
+
+def test_sudo_power_scope_samples_the_gpu_that_really_ran(monkeypatch):
+    """Under sudo the collector execs the program with a restored environment, so the GPU
+    that ran need not be the one run.json names: the scope widens to every physical GPU and
+    the UUID the helper reports is among the samples. Other modes keep the caller's scope."""
+    from weaveprof import pipeline
+    from weaveprof.formats.vocab import HardwareMode
+
+    nv = nvidia.Nvidia()
+    every = [(0, "GPU-AAAA-0000"), (3, "GPU-DDDD-3333")]
+    monkeypatch.setattr(
+        nv,
+        "hardware_devices",
+        lambda env: every if env.get("WEAVEPROF_HW_DEVICES") == "all" else every[:1],
+    )
+    scope = pipeline._power_scope({"CUDA_VISIBLE_DEVICES": "0"}, HardwareMode.SUDO)
+    assert scope["WEAVEPROF_HW_DEVICES"] == "all"
+    assert nv.power_sampler(scope, load_platform("h20"))._want_uuids == {"aaaa0000", "dddd3333"}
+    direct = pipeline._power_scope({"CUDA_VISIBLE_DEVICES": "0"}, HardwareMode.DIRECT)
+    assert "WEAVEPROF_HW_DEVICES" not in direct
+    assert nv.power_sampler(direct, load_platform("h20"))._want_uuids == {"aaaa0000"}
+
+
 def test_sub_ms_kernel_preserves_run_power_and_ref_clock_masks_nan_rows(
     tmp_path: Path, monkeypatch
 ):
