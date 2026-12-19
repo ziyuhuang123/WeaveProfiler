@@ -13,7 +13,9 @@ evidence is run 6's per-GPU hardware/power rows rather than the Evidence the fiv
 blocking checks share, and board power is only demanded of a platform whose backend
 declares a power sampler. An explicit `--hardware off` asks for no curves and is
 never gated here. GPUs deliberately left unsampled by the primary-only device scope
-(`skipped_first`) are out of scope, not failures.
+(`skipped_first`) are out of scope, not failures. An empty row set is never a pass:
+`expected` names the GPUs the recording run ran on, and an expected GPU whose whole
+row is missing blocks just like a row that came back empty.
 """
 
 from collections.abc import Callable, Collection, Mapping
@@ -38,12 +40,42 @@ def _missing(
     asked: str,
     skipped: Collection[str],
     renderable: Renderable,
+    expected: Collection[str] | None = None,
 ) -> tuple[Problem, ...]:
+    if expected is None:
+        keys = sorted(rows, key=int)
+    else:
+        keys = sorted(set(expected) | set(rows), key=int)
+    if not keys:
+        return (
+            Problem(
+                check=check,
+                what=(
+                    f"overview.png was not drawn: {asked} ({mode.value}) "
+                    "but no GPU rows were produced"
+                ),
+                measured={
+                    "gpu": None,
+                    "hardware_mode": mode.value,
+                    "why": "no GPU rows were produced",
+                },
+                action=Action.NONE,
+                who="user",
+            ),
+        )
     problems = []
-    for gpu in sorted(rows, key=int):
-        aligned, block = rows[gpu]
-        if gpu in skipped or _skipped_first(block) or renderable(aligned, block):
+    for gpu in keys:
+        if gpu in skipped:
             continue
+        if gpu not in rows:
+            aligned, block = None, {
+                "available": False,
+                "why": "no curve row was produced for this GPU",
+            }
+        else:
+            aligned, block = rows[gpu]
+            if _skipped_first(block) or renderable(aligned, block):
+                continue
         why = str(
             block.get("why")
             or (
@@ -72,13 +104,21 @@ def _missing(
 
 
 def hardware_gate(
-    mode: HardwareMode, rows: Mapping[str, Row], *, renderable: Renderable
+    mode: HardwareMode,
+    rows: Mapping[str, Row],
+    *,
+    renderable: Renderable,
+    expected: Collection[str] | None = None,
 ) -> tuple[Problem, ...]:
-    """Block requested hardware metrics that are absent or cannot survive Panel A's filters."""
+    """Block requested hardware metrics that are absent or cannot survive Panel A's filters.
+
+    `expected` names the GPU labels the recording run ran on: an expected GPU with no
+    row at all blocks, and an empty row set never passes.
+    """
     if mode == HardwareMode.OFF:
         return ()
     return _missing(
-        Check.HARDWARE, mode, rows, "hardware curves were requested", (), renderable
+        Check.HARDWARE, mode, rows, "hardware curves were requested", (), renderable, expected
     )
 
 
@@ -89,13 +129,16 @@ def power_gate(
     supported: bool,
     renderable: Renderable,
     skipped: Collection[str] = (),
+    expected: Collection[str] | None = None,
 ) -> tuple[Problem, ...]:
     """Block when a requested, supported board-power curve cannot be rendered.
 
     `supported` is the platform backend's declaration (a callable power sampler);
     `renderable` is the figure's own in-window-or-full-run predicate, supplied by the
     pipeline so this capability never imports its sibling export capability;
-    `skipped` names the GPUs the primary-only device scope deliberately left out.
+    `skipped` names the GPUs the primary-only device scope deliberately left out;
+    `expected` names the GPU labels the recording run ran on, so a missing whole row
+    blocks instead of passing on an empty set.
     """
     if mode == HardwareMode.OFF or not supported:
         return ()
@@ -106,4 +149,5 @@ def power_gate(
         "hardware was requested on a platform that samples board power",
         skipped,
         renderable,
+        expected,
     )

@@ -4,6 +4,7 @@
 backend declares a board-power sampler, the power curve too. A curve that was not
 collected, came back empty, or was omitted beyond the alignment tolerance blocks the
 call (code 2, who=user, the gate's word in `failed`) instead of passing on a notice.
+An empty row set, or an expected GPU whose whole row is missing, blocks too.
 An explicit `--hardware off` keeps the software-only behavior.
 
 The pure rules are tested on the row shapes decode and the pipeline produce. The
@@ -95,7 +96,94 @@ def test_hardware_gate_passes_valid_curves_and_deliberate_skips(mode):
         "1": (None, {"available": False, "skipped_first": True, "why": "primary GPU only"}),
     }
     assert checks.hardware_gate(mode, rows, renderable=_panel_a) == ()
-    assert checks.hardware_gate(mode, {}, renderable=_panel_a) == ()
+    assert (
+        checks.hardware_gate(mode, rows, renderable=_panel_a, expected=("0", "1")) == ()
+    )
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_empty_rows_block_both_gates(mode):
+    """An empty row set is a missing measurement, never a pass on an empty set."""
+    (hw_problem,) = checks.hardware_gate(mode, {}, renderable=_panel_a)
+    assert hw_problem.check == Check.HARDWARE and hw_problem.who == "user"
+    assert hw_problem.action == "none"
+    assert hw_problem.measured == {
+        "gpu": None,
+        "hardware_mode": mode.value,
+        "why": "no GPU rows were produced",
+    }
+    (pw_problem,) = checks.power_gate(
+        mode, {}, supported=True, renderable=_renderable_power
+    )
+    assert pw_problem.check == Check.POWER and pw_problem.who == "user"
+    assert pw_problem.action == "none"
+    assert pw_problem.measured == {
+        "gpu": None,
+        "hardware_mode": mode.value,
+        "why": "no GPU rows were produced",
+    }
+
+
+def test_power_gate_direct_empty_rows_counterexample():
+    """Astra R4 P1-1: the deterministic counterexample must block, not return ()."""
+    (problem,) = checks.power_gate(
+        HardwareMode.DIRECT, {}, supported=True, renderable=lambda a, b: False
+    )
+    assert problem.check == Check.POWER and problem.who == "user"
+    assert problem.action == "none"
+    assert problem.measured["gpu"] is None
+    assert problem.measured["why"] == "no GPU rows were produced"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_expected_gpu_with_no_row_blocks(mode):
+    """Astra R4 P1-1: rows covering only GPU "0" must not hide GPU "1"'s missing row."""
+    (hw_problem,) = checks.hardware_gate(
+        mode,
+        {"0": (ALIGNED, {"available": True, "alignment_confidence": "ok"})},
+        renderable=_panel_a,
+        expected=("0", "1"),
+    )
+    assert hw_problem.check == Check.HARDWARE and hw_problem.who == "user"
+    assert hw_problem.measured["gpu"] == "1"
+    assert hw_problem.measured["why"] == "no curve row was produced for this GPU"
+    (pw_problem,) = checks.power_gate(
+        mode,
+        {"0": (POWER_ALIGNED, {"available": True})},
+        supported=True,
+        renderable=_renderable_power,
+        expected=("0", "1"),
+    )
+    assert pw_problem.check == Check.POWER and pw_problem.who == "user"
+    assert pw_problem.measured["gpu"] == "1"
+    assert pw_problem.measured["why"] == "no curve row was produced for this GPU"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_expected_gpu_explicitly_skipped_passes(mode):
+    """A deliberately skipped GPU is out of scope even when its whole row is absent."""
+    assert (
+        checks.power_gate(
+            mode,
+            {"0": (POWER_ALIGNED, {"available": True})},
+            supported=True,
+            renderable=_renderable_power,
+            skipped={"1"},
+            expected=("0", "1"),
+        )
+        == ()
+    )
+    assert (
+        checks.power_gate(
+            mode,
+            {},
+            supported=True,
+            renderable=_renderable_power,
+            skipped={"0", "1"},
+            expected=("0", "1"),
+        )
+        == ()
+    )
 
 
 def test_hardware_off_is_never_gated():
@@ -286,6 +374,36 @@ def test_both_curves_valid_passes(call, monkeypatch, mode):
     assert summary["per_gpu"][0]["hardware"]["available"] is True
     assert summary["power"]["available"] is True
     assert (out / "overview.png").is_file() and (out / "seal.json").is_file()
+
+
+def test_pipeline_gates_receive_the_run6_gpu_set_as_expected(call, monkeypatch):
+    """The gates must know every GPU run 6 ran on, so a dropped whole row cannot pass."""
+    source, inputs, out, _ = call
+    _hw_on(monkeypatch, HardwareMode.DIRECT, _read_anchored)
+    monkeypatch.setattr(pipeline, "_power_capture", _given_power)
+    seen = {}
+    real_hardware_gate, real_power_gate = checks.hardware_gate, checks.power_gate
+
+    def hardware_spy(mode, rows, *, renderable, expected=None):
+        seen["hardware"] = expected
+        return real_hardware_gate(mode, rows, renderable=renderable, expected=expected)
+
+    def power_spy(mode, rows, *, supported, renderable, skipped=(), expected=None):
+        seen["power"] = expected
+        return real_power_gate(
+            mode,
+            rows,
+            supported=supported,
+            renderable=renderable,
+            skipped=skipped,
+            expected=expected,
+        )
+
+    monkeypatch.setattr(pipeline.checks, "hardware_gate", hardware_spy)
+    monkeypatch.setattr(pipeline.checks, "power_gate", power_spy)
+    result = pipeline.profile(source, inputs, HardwareMode.DIRECT, out)
+    assert result.code == ExitCode.PASS, result.error
+    assert seen == {"hardware": ("0",), "power": ("0",)}
 
 
 @pytest.mark.parametrize("mode", MODES)

@@ -1133,6 +1133,7 @@ class _Call:
                 self.hardware,
                 hardware_rows,
                 renderable=lambda aligned, _block: figure.has_panel_a_curves(aligned, platform),
+                expected=tuple(timelines.keys()),
             ),
             *checks.power_gate(
                 self.hardware,
@@ -1145,6 +1146,7 @@ class _Call:
                 skipped={
                     gpu for gpu, (_, block) in hardware_rows.items() if _is_skipped_first(block)
                 },
+                expected=tuple(timelines.keys()),
             ),
         ]
         extra.extend(requested_problems)
