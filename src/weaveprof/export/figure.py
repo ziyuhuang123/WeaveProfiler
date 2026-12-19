@@ -908,7 +908,7 @@ def _one_sm(
             else (rep_reason or "selected CTA")
         )
         x_label += (
-            f"; {why} {representative} of {n_ctas_on_sm} on this SM, "
+            f"; {why} {representative} of {n_ctas_on_sm} on this {unit_name}, "
             "the other CTAs are not drawn"
         )
     return Panel(
