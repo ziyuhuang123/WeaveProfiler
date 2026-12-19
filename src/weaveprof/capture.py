@@ -729,10 +729,18 @@ def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> d
     return {pid: (mine["end"] - mine["start"])[mine["pid"] == pid] for pid in sorted(set(pids))}
 
 
-def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[int, int]]:
+def profiled_windows(
+    data: CaptureData, mangled: str, pid: int, device: int | None = None
+) -> list[tuple[int, int]]:
     """Chronological `(start_ns, end_ns)` windows for one process's launches of `mangled`."""
     named = [i for i, name in enumerate(data.mangled) if name == mangled]
     mine = data.kernels[np.isin(data.kernels["name"], named) & (data.kernels["pid"] == pid)]
+    if len(mine) and "device" in (mine.dtype.names or ()):
+        devs = np.unique(mine["device"])
+        if len(devs) > 1:
+            if device is None or int(device) not in devs:
+                return []
+            mine = mine[mine["device"] == int(device)]
     mine = np.sort(mine, order="start")
     return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
 

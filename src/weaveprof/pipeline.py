@@ -36,6 +36,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -54,6 +55,7 @@ from weaveprof.formats.artifacts import (
     FIGURE,
     INPUT,
     LOGS,
+    POWER,
     RECORDS,
     SUMMARY,
     TRACE,
@@ -560,6 +562,104 @@ def _lock_broken(file: Path, error: OSError) -> RuntimeError:
     )
 
 
+@contextmanager
+def _power_capture(
+    vendor: Any, env: Mapping[str, str] | None = None, platform: Platform | None = None
+):
+    """Sample board power around one run; sensor failures are recorded, never raised."""
+    box: dict[str, Any] = {"data": None, "why": None}
+    sampler: Any = None
+    try:
+        factory = getattr(vendor, "power_sampler", None)
+        if not callable(factory):
+            raise RuntimeError("platform backend provides no board power sampler")
+        try:
+            sampler = factory(env, platform)
+        except TypeError:
+            sampler = factory(env)
+        if sampler is None:
+            raise RuntimeError("platform backend offers no power sensor")
+        if getattr(sampler, "why", None):
+            raise RuntimeError(str(sampler.why).removeprefix("not available: "))
+        sampler.start()
+        if getattr(sampler, "why", None):
+            raise RuntimeError(str(sampler.why).removeprefix("not available: "))
+    except Exception as error:  # noqa: BLE001 - optional sensor never fails a run
+        if sampler is not None and callable(getattr(sampler, "close", None)):
+            with suppress(Exception):
+                sampler.close()
+        box["why"] = f"not available: {type(error).__name__}: {error}"
+        sampler = None
+    try:
+        yield box
+    finally:
+        if sampler is not None:
+            try:
+                box["data"] = sampler.stop()
+                if box["data"] is None:
+                    why = getattr(sampler, "why", None)
+                    box["why"] = str(why) if why else "not available: no power samples read"
+            except Exception as error:  # noqa: BLE001
+                box["why"] = f"not available: {type(error).__name__}: {error}"
+            finally:
+                if callable(getattr(sampler, "close", None)):
+                    with suppress(Exception):
+                        sampler.close()
+
+
+def _recorded_window(
+    data, mangled: str, pid: int, probe: ProbeSpec, timeline,
+    marked_calls: int, recorded_offset: int | None, device: int | None = None,
+) -> tuple[int, int] | None:
+    """Collector window of the recorded launch (disambiguated by `device` when needed)."""
+    try:
+        windows = capture.profiled_windows(data, mangled, pid, device=device)
+    except TypeError:
+        windows = capture.profiled_windows(data, mangled, pid)
+    launch = probe.launch or 0
+    if marked_calls <= 1:
+        return windows[launch] if 0 <= launch < len(windows) else None
+    offset = (marked_calls - 1) if recorded_offset is None else recorded_offset
+    per_call = _expected_launches_per_call(timeline)
+    if per_call is None and len(windows) >= marked_calls and len(windows) % marked_calls == 0:
+        per_call = len(windows) // marked_calls
+    if per_call is None or len(windows) != marked_calls * per_call:
+        return None
+    if 0 <= launch < per_call and 0 <= offset < marked_calls:
+        return windows[offset * per_call + launch]
+    return None
+
+
+def _commit_power_artifact(
+    artifacts_dir: Path, timelines: Mapping[str, Any],
+    power_rows: dict[str, tuple[Any, dict[str, Any]]],
+    power_summary: dict[str, Any], power_payload: Mapping[str, Any] | None,
+) -> tuple[dict[str, tuple[Any, dict[str, Any]]], dict[str, Any]]:
+    """Atomically write `power.json` and validate strict JSON, or retract all power claims."""
+    tmp_pw = artifacts_dir / f".{POWER}.tmp"
+    try:
+        if power_payload is not None:
+            raw_text = json.dumps(power_payload, indent=1, allow_nan=False)
+            tmp_pw.write_text(raw_text, encoding="utf-8")
+            os.replace(tmp_pw, artifacts_dir / POWER)
+            power_summary["raw_file"] = POWER
+        json.dumps(power_summary, allow_nan=False)
+        return power_rows, power_summary
+    except Exception as error:  # noqa: BLE001
+        with suppress(OSError):
+            tmp_pw.unlink(missing_ok=True)
+        with suppress(OSError):
+            (artifacts_dir / POWER).unlink(missing_ok=True)
+        why = f"not available: raw power export failed ({type(error).__name__}: {error})"
+        retracted_rows = {g: (None, {"available": False, "why": why}) for g in timelines}
+        retracted_summary = {
+            "available": False, "source": None, "sample_interval_s": None,
+            "stage": "run6", "raw_file": None, "why": why,
+            "gpus": {g: {"available": False, "why": why} for g in timelines},
+        }
+        return retracted_rows, retracted_summary
+
+
 class _Call:
     """State for one profile call across its build, run, decode, check, and export steps."""
 
@@ -581,6 +681,7 @@ class _Call:
         self.collector_program: dict[str, str | None] | None = None
         self.hardware_measured: dict[str, Any] = {}
         self.figure_meta: dict[str, Any] = {}
+        self._power_box: dict[str, Any] = {"data": None, "why": "not available: run 6 did not run"}
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -766,6 +867,13 @@ class _Call:
                     who="user",
                 )
             )
+        power_rows, power_summary, power_payload = self._power(
+            run6, self._power_box, timelines, kernel[1].name, probe,
+            marked_calls=marked_calls, recorded_offset=recorded_offset,
+        )
+        power_rows, power_summary = _commit_power_artifact(
+            self.artifacts, timelines, power_rows, power_summary, power_payload
+        )
         evidence = checks.Evidence(
             probe=probe,
             plan=plan,
@@ -870,6 +978,7 @@ class _Call:
             arch=arch,
             chosen_gpu=primary_gpu,
             diagnostic_grade=diagnostic_grade,
+            power_rows=power_rows,
         )
         if no_picture is not None:
             problems = [*problems, no_picture]
@@ -904,6 +1013,7 @@ class _Call:
             figure_meta=self.figure_meta,
             spill=spill,
             gpu_summaries=gpu_summaries,
+            power_summary=power_summary,
         )
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
@@ -929,6 +1039,7 @@ class _Call:
         arch: str | None = None,
         chosen_gpu: str | None = None,
         diagnostic_grade: str | None = None,
+        power_rows: dict | None = None,
     ) -> Problem | None:
         """Render overview.png, or log the full traceback and return a user-facing Problem."""
         keys = sorted(hardware_rows, key=int)
@@ -938,6 +1049,7 @@ class _Call:
             else _choose_display_gpu(keys, hardware_rows)
         )
         hw_aligned, hw_block = hardware_rows[chosen]
+        power_aligned, power_block = (power_rows or {}).get(chosen, (None, {}))
         hardware_alignment_note: str | None = None
         if hw_aligned is not None and hw_block.get("alignment_confidence") == "low":
             err = hw_block.get("alignment_error_pct")
@@ -970,6 +1082,8 @@ class _Call:
                 gpu_index=int(chosen) if str(chosen).isdigit() else 0,
                 diagnostic_grade=diagnostic_grade,
                 hardware_alignment_note=hardware_alignment_note,
+                power=power_aligned,
+                power_block=power_block,
             )
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
@@ -1056,8 +1170,16 @@ class _Call:
         raw_dir = out_dir / capture.RAW_DIR
         sudo_cleanup = mode == HardwareMode.SUDO
         entered_read = False
+        sample_power = plan.record_call == RECORD_CALL and (traced or mode != HardwareMode.OFF)
+        if plan.record_call == RECORD_CALL and not sample_power:
+            self._power_box = {"data": None, "why": "not collected: trace and hardware off"}
         try:
-            outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+            if sample_power:
+                with _power_capture(vendor_of(platform), spec.env, platform) as power:
+                    outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+                self._power_box = power
+            else:
+                outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
             self._keep(out_dir / "run.log", f"{name}.log")
 
             data = None
@@ -1229,6 +1351,145 @@ class _Call:
                 rows[gpu] = (None, found | {"not_collected": True})
         return rows
 
+    def _power(
+        self, run6, power_box: Mapping[str, Any], timelines, mangled: str, probe: ProbeSpec, *,
+        marked_calls: int = 1, recorded_offset: int | None = None,
+    ) -> tuple[dict[str, tuple[Any, dict[str, Any]]], dict[str, Any], dict[str, Any] | None]:
+        """Align board-power samples per GPU; optional failures degrade cleanly."""
+        summary: dict[str, Any] = {
+            "available": False, "source": None, "sample_interval_s": None,
+            "stage": "run6", "gpus": {}, "raw_file": None,
+        }
+        try:
+            processes, data = run6
+            pdata = power_box.get("data")
+            if pdata is None:
+                why = str(power_box.get("why") or "not available: no board power samples collected")
+                summary["why"] = why
+                empty = {g: (None, {"available": False, "why": why}) for g in timelines}
+                return empty, summary, None
+            mono = getattr(data, "session_start_mono_ns", None)
+            unix = getattr(data, "session_start_unix_ns", None)
+            raw_cwin = getattr(pdata, "capture_window_mono_ns", None)
+            cap_win = (int(raw_cwin[0]), int(raw_cwin[1])) if raw_cwin is not None else None
+            complete = bool(getattr(pdata, "complete", True))
+            trunc_set = getattr(pdata, "truncated_uuids", frozenset())
+            err_msg = getattr(pdata, "error", None)
+            iv = pdata.interval_s
+            safe_iv = (
+                float(iv)
+                if isinstance(iv, (int, float)) and math.isfinite(iv) and iv > 0 else None
+            )
+            summary.update(
+                source=pdata.source, sample_interval_s=safe_iv,
+                sampling_complete=complete, thread_error=err_msg,
+                collector_session_start_mono_ns=mono, collector_session_start_unix_ns=unix,
+                capture_window_mono_ns=list(cap_win) if cap_win is not None else None,
+                sensor_note=pdata.note,
+            )
+            rows, matched = {}, {}
+            for gpu, timeline in timelines.items():
+                try:
+                    res = processes[gpu].result if gpu in processes else {}
+                    dev_info = res.get("device") or {}
+                    raw_uuid, raw_ord = dev_info.get("uuid"), dev_info.get("ordinal")
+                    ord_id = (
+                        int(raw_ord)
+                        if isinstance(raw_ord, int) and not isinstance(raw_ord, bool) else None
+                    )
+                    uuid = _norm_uuid(raw_uuid)
+                    key = next((k for k in pdata.samples if uuid and _norm_uuid(k) == uuid), None)
+                    if key is None:
+                        why = "no power curve: GPU UUID missing or unmatched in power samples"
+                        aligned = None
+                        block = {"available": False, "gpu_uuid": raw_uuid, "why": why}
+                    else:
+                        matched[key] = pdata.samples[key]
+                        win = (
+                            _recorded_window(
+                                data, mangled, int(res["pid"]), probe, timeline,
+                                marked_calls, recorded_offset, device=ord_id,
+                            )
+                            if data is not None and "pid" in res else None
+                        )
+                        src_u = pdata.sources.get(key) or pdata.source
+                        ref_u = pdata.min_refresh_by_uuid.get(key)
+                        aligned, block = decode.align_power(
+                            timeline, win, pdata.samples[key], source=src_u,
+                            interval_s=pdata.interval_s, session_start_mono_ns=mono,
+                            session_start_unix_ns=unix, min_refresh_ns=ref_u,
+                            capture_window_mono_ns=cap_win,
+                            sampling_complete=complete, truncated=(key in trunc_set),
+                            sampling_error=err_msg,
+                        )
+                        if win is not None:
+                            block.setdefault("kernel_window_ns", [int(win[0]), int(win[1])])
+                        block["gpu_uuid"] = key
+                        if "sensor_kind" not in block and pdata.sensor_kinds.get(key):
+                            block["sensor_kind"] = pdata.sensor_kinds[key]
+                except Exception as gpu_err:  # noqa: BLE001
+                    aligned = None
+                    block = {
+                        "available": False,
+                        "why": f"power alignment failed: {type(gpu_err).__name__}: {gpu_err}",
+                    }
+                rows[gpu] = (aligned, block)
+                summary["gpus"][gpu] = {
+                    k: v for k, v in block.items() if not str(k).startswith("_")
+                }
+            summary["available"] = any(a is not None for a, _ in rows.values())
+            if not matched:
+                return rows, summary, None
+            devs = []
+            for k, arr in matched.items():
+                dnames = set(arr.dtype.names or ())
+                devs.append({
+                    "gpu_uuid": k, "gpu_name": pdata.names.get(k),
+                    "source": pdata.sources.get(k) or pdata.source,
+                    "sensor_kind": pdata.sensor_kinds.get(k),
+                    "min_refresh_ns": pdata.min_refresh_by_uuid.get(k),
+                    "truncated": k in trunc_set, "sample_count": len(arr),
+                    "samples": [
+                        {
+                            "mono_ns": int(r["mono_ns"]), "unix_ns": int(r["unix_ns"]),
+                            "query_ns": int(r["query_ns"]) if "query_ns" in dnames else 0,
+                            "sensor_ts_us": (
+                                int(r["sensor_ts_us"]) if "sensor_ts_us" in dnames else 0
+                            ),
+                            "power_w": float(r["power_w"]) if math.isfinite(r["power_w"]) else None,
+                            "power_limit_w": (
+                                float(r["power_limit_w"])
+                                if "power_limit_w" in dnames and math.isfinite(r["power_limit_w"])
+                                else None
+                            ),
+                            "limit_code": int(r["limit_code"]) if "limit_code" in dnames else 0,
+                            "sensor_code": int(r["sensor_code"]) if "sensor_code" in dnames else 0,
+                        }
+                        for r in arr
+                    ],
+                })
+            clk = {"session_start_mono_ns": mono, "session_start_unix_ns": unix}
+            payload = {
+                "schema": 1, "power_protocol_version": 1,
+                "source": pdata.source, "sample_interval_s": safe_iv,
+                "stage": "run6", "sampling_complete": complete, "thread_error": err_msg,
+                "capture_window_mono_ns": list(cap_win) if cap_win is not None else None,
+                "max_query_ns": decode.POWER_MAX_QUERY_NS,
+                "align_limit_pct": decode.ALIGN_LIMIT_PCT,
+                "sensor_note": pdata.note, "host": socket.gethostname(),
+                "collector_clock": clk, "devices": devs, "gpus": summary["gpus"],
+            }
+            return rows, summary, payload
+        except Exception as error:  # noqa: BLE001
+            why = f"not available: {type(error).__name__}: {error}"
+            empty = {g: (None, {"available": False, "why": why}) for g in timelines}
+            err_summary: dict[str, Any] = {
+                "available": False, "source": None, "sample_interval_s": None,
+                "stage": "run6", "raw_file": None, "why": why,
+                "gpus": {g: {"available": False, "why": why} for g in timelines},
+            }
+            return empty, err_summary, None
+
     def _keep(self, log: Path, name: str) -> None:
         if log.exists():
             (self.logs / name).write_text("\n".join(_tail(log, LOG_LINES)) + "\n")
@@ -1287,6 +1548,7 @@ class _Call:
         figure_meta: Mapping[str, Any] | None = None,
         spill: Mapping[str, Any] | None = None,
         gpu_summaries: Mapping[str, Mapping[str, Any]] | None = None,
+        power_summary: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
@@ -1439,6 +1701,7 @@ class _Call:
             "flags": list(flags),
             **({"spill": dict(spill)} if spill is not None else {}),
             **({"diagnostic_quality": diag_quality} if diag_quality is not None else {}),
+            **({"power": dict(power_summary)} if power_summary is not None else {}),
             "not_done": list(NOT_DONE),
             "notices": self.notices,
             "inputs": {
