@@ -50,6 +50,25 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
     return float(np.median(positive)) if len(positive) else None
 
 
+def _observed_frequency_hz(times: np.ndarray, resolution: str) -> int | None:
+    """The sampling rate actually observed INSIDE the kernel window (Hz), or None.
+
+    This is the reciprocal of the median positive spacing of the in-window samples, and
+    it is a different quantity from the requested rate: idle stretches, retry windows and
+    the kernel's own length all move it. Reporting one number for both is what makes
+    "41 samples over 4.2 ms" look inconsistent with a kHz label, so they are named apart.
+    A per-dispatch aggregate has no sampling rate at all, and one sample has no interval.
+    """
+    if resolution == "per_dispatch" or len(times) < 2:
+        return None
+    ordered = np.sort(np.asarray(times, dtype=np.int64))
+    diffs = np.diff(ordered)
+    positive = diffs[diffs > 0]
+    if not len(positive):
+        return None
+    return int(round(1e9 / float(np.median(positive))))
+
+
 def align_hardware(
     timeline: Timeline,
     window_ns: tuple[int, int] | None,
@@ -59,6 +78,8 @@ def align_hardware(
     reference_columns: Collection[str] = (),
     resolution: Literal["time_series", "per_dispatch"] = "time_series",
     dispatch_pid: int | None = None,
+    dispatch_identity: tuple[int, int] | None = None,
+    requested_frequency_hz: int | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -81,6 +102,8 @@ def align_hardware(
         "source": source,
         "resolution": resolution,
     }
+    if requested_frequency_hz is not None:
+        block["requested_frequency_hz"] = int(requested_frequency_hz)
     if samples is None:
         block["why"] = "no hardware samples for this GPU"
         return None, block
@@ -117,10 +140,51 @@ def align_hardware(
 
     t = samples["time"] - start
     end_bound = min(span, last) if last > 0.0 else span
+    names = samples.dtype.names or ()
     if resolution == "per_dispatch":
+        # The aggregate must be THIS dispatch, not merely one that fits the window: the
+        # kernel trace's own dispatch_id/correlation_id are verified, and a conflict or an
+        # ambiguity is `not_collected` rather than a neighbour's counters.
+        if "dispatch_id" not in names or "correlation_id" not in names:
+            block["why"] = (
+                "not collected: the per-dispatch aggregates carry no dispatch_id/"
+                "correlation_id to verify against the kernel trace"
+            )
+            block["not_collected"] = True
+            return None, block
+        if dispatch_identity is None:
+            block["why"] = (
+                "not collected: the profiled launch has no unambiguous dispatch_id/"
+                "correlation_id in the kernel trace"
+            )
+            block["not_collected"] = True
+            return None, block
+        want_dispatch, want_correlation = (int(v) for v in dispatch_identity)
+        block["dispatch_id"], block["correlation_id"] = want_dispatch, want_correlation
         inside = samples["time"] == start
-        if "end_time" in (samples.dtype.names or ()):
+        if "end_time" in names:
             inside &= samples["end_time"] == end
+        same_id = (samples["dispatch_id"] == want_dispatch) & (
+            samples["correlation_id"] == want_correlation
+        )
+        if bool((inside & ~same_id).any()):
+            block["why"] = (
+                "not collected: an aggregate inside the profiled window "
+                f"[{start}, {end}] carries another dispatch identity (expected "
+                f"dispatch_id={want_dispatch}, correlation_id={want_correlation})"
+            )
+            block["samples_in_window"] = int(inside.sum())
+            block["not_collected"] = True
+            return None, block
+        if bool((same_id & ~inside).any()):
+            block["why"] = (
+                f"not collected: the aggregate with dispatch_id={want_dispatch}, "
+                f"correlation_id={want_correlation} covers a different window than the "
+                f"kernel trace's [{start}, {end}]"
+            )
+            block["not_collected"] = True
+            return None, block
+        inside &= same_id
     else:
         inside = (t >= 0) & (t <= end_bound)
         if not inside.any() and end_bound < span:
@@ -214,6 +278,7 @@ def align_hardware(
         samples_in_window=int(inside.sum()),
         alignment_confidence=confidence,
     )
+    block["observed_kernel_frequency_hz"] = _observed_frequency_hz(aligned["time"], resolution)
     if confidence == "low":
         block["alignment_note"] = (
             f"window duration mismatch ({error:.2f}%, {delta_ns:+.0f} ns) exceeded "

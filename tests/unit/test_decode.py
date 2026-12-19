@@ -68,6 +68,8 @@ def make(
     grid=(0, 0, 0),
     block=(0, 0, 0),
     dynamic_shared: int = 0,
+    mixed_launch: bool = False,
+    launch_owner: int = 0,
 ) -> records.Buffer:
     """segments: segment -> dict(t0 (ns), c0 (cycles), rate (ns per cycle), sm,
     records [(cycles, tag, aux)], end (cycles), closed, and for the header: full,
@@ -94,7 +96,13 @@ def make(
         # A full segment is closed without an exit anchor ("full"); flags go into the state word.
         state = records.STATE_CLOSED if closed or d.get("full") else records.STATE_OPEN
         header[segment, :4] = [state | d.get("flags", 0), i, d.get("launches", 1), d.get("lost", 0)]
-    raw[-28:] = np.array([*grid, *block, dynamic_shared], "<u4").view(np.uint8)
+    raw[-40:] = np.array(
+        [
+            *grid, *block, dynamic_shared,
+            int(mixed_launch), launch_owner & 0xFFFF_FFFF, launch_owner >> 32,
+        ],
+        "<u4",
+    ).view(np.uint8)
     return records.split(raw.tobytes(), size_log2, n_segments)
 
 
@@ -483,7 +491,7 @@ def test_a_segment_left_open_is_read_to_its_last_record():
     rows = raw.view(records.RECORD).reshape(buffer.records.shape)
     words = raw.view("<u4").reshape(len(rows), -1)
     words[0, 1] = 3  # the count as the recorder left it
-    full = bytes(raw) + bytes(4 * 7)
+    full = bytes(raw) + bytes(4 * 10)
     t = decode.timeline_of(records.split(full, K, 4), 2, PLAN)
     assert len(t.spans["/regions/0"]) == 2 and not t.warps["closed"][0]
 

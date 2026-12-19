@@ -70,7 +70,7 @@ from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.frontends import get as frontend_of
 from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
-from weaveprof.model import CaptureData, Instance, RunPlan, Timeline
+from weaveprof.model import CaptureData, Instance, RunPlan, Timeline, cu_display_rows
 from weaveprof.platforms import detect as detect_platform
 from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
@@ -391,7 +391,13 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
     constants = _layout(records_file, per_segment, warps_per_cta)
     plan = _vocabulary(summary, out_dir)
     probe = read_input(ProbeSpec, out_dir / INPUT / probe_format.FILE_NAME)
-    timeline = decode.read_timeline(records_file, constants, plan)
+    # The same display rows the call itself used: a post-hoc export must not renumber a
+    # physical unit just because it decodes the buffer again.
+    env = summary.get("env") if isinstance(summary, dict) else {}
+    cards = (env or {}).get("gpus_used")
+    device = cards[gpu] if isinstance(cards, list) and gpu < len(cards) else {}
+    rows = _known_cu_rows(str((env or {}).get("device") or "gpu"), device, str(gpu))
+    timeline = decode.read_timeline(records_file, constants, plan, rows or None)
     asked, whole = trace.cost(timeline, shown)
     if asked > trace.BUDGET:
         raise _no_trace(
@@ -677,6 +683,72 @@ def _match_hardware_indices(
             index = next(iter(samples))
         indices[gpu] = index
     return indices
+
+
+def _dispatch_identity(
+    data: Any, pid: int | None, window: tuple[int, int] | None
+) -> tuple[int, int] | None:
+    """The kernel trace's own `(dispatch_id, correlation_id)` for one exact launch window.
+
+    A per-dispatch counter aggregate is only this launch's measurement when it carries the
+    identity the trace gave that launch. Zero or several trace rows for the window mean the
+    identity is not unambiguous, and None makes alignment refuse the aggregate.
+    """
+    table = getattr(data, "dispatch_ids", None)
+    if table is None or pid is None or window is None or not len(table):
+        return None
+    hit = table[
+        (table["pid"] == pid) & (table["start"] == window[0]) & (table["end"] == window[1])
+    ]
+    if len(hit) != 1:
+        return None
+    return int(hit["dispatch_id"][0]), int(hit["correlation_id"][0])
+
+
+def _cu_map_file(platform_name: str, device: Mapping[str, Any], gpu: str) -> Path:
+    """Where one device's physical-unit -> display-row map is kept, by physical identity."""
+    ident = _norm_uuid(device.get("uuid")) or str(device.get("pci_bus") or f"label-{gpu}")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{platform_name}-{ident}")
+    return paths.cu_maps() / f"{name}.json"
+
+
+def _known_cu_rows(platform_name: str, device: Mapping[str, Any], gpu: str) -> dict[int, int]:
+    """The rows this device's physical units were already given, or none yet."""
+    path = _cu_map_file(platform_name, device, gpu)
+    if not path.is_file():
+        return {}
+    try:
+        raw = read_json(path)
+        return {int(k): int(v) for k, v in raw.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}  # a map that cannot be read gives no rows: the units keep their own ids
+
+
+def _stable_cu_rows(
+    timelines: Mapping[str, Timeline], processes: Mapping[str, Any], platform: Platform | None
+) -> None:
+    """Show every physical unit on the row it keeps across runs, and remember the new ones.
+
+    Ranking the units one run observed renumbers them in every subset ({4, 9} puts CU 9 on
+    row 1, {9} on row 0, {2, 4, 9} on row 2), so the row comes from the device's persisted
+    map instead. `physical_id` is left exactly as the anchor carried it: it is the identity.
+    """
+    name = platform.name if platform is not None else "gpu"
+    for gpu, timeline in timelines.items():
+        ids = timeline.warps["physical_id"]
+        if not len(ids):
+            continue
+        proc = processes.get(gpu)
+        device = (proc.result if proc is not None else {}).get("device") or {}
+        known = _known_cu_rows(name, device, gpu)
+        rows = cu_display_rows(known, ids.tolist())
+        timeline.warps["sm"] = [rows[int(p)] for p in ids]
+        if rows == known:
+            continue
+        path = _cu_map_file(name, device, gpu)
+        with suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({str(k): v for k, v in sorted(rows.items())}, indent=1))
 
 
 def _process_ordinal(process: Any) -> int | None:
@@ -1352,6 +1424,7 @@ class _Call:
                 device_name=platform.name,
                 arch=resolved_arch,
                 hw_freq_hz=hw_freq_hz,
+                hw_observed_freq_hz=hw_block.get("observed_kernel_frequency_hz"),
                 n_gpus=len(timelines),
                 gpu_index=int(chosen) if str(chosen).isdigit() else 0,
                 diagnostic_grade=diagnostic_grade,
@@ -1592,6 +1665,7 @@ class _Call:
             gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
             for gpu, p in run6[0].items()
         }
+        _stable_cu_rows(timelines, run6[0], platform)
         windows = _resolve_recorded_windows(
             run6,
             mangled,
@@ -1682,6 +1756,16 @@ class _Call:
                     kw["dispatch_pid"] = raw_pid
             if getattr(hw, "resolution", "time_series") == "per_dispatch":
                 kw["resolution"] = "per_dispatch"
+                proc = processes.get(gpu)
+                raw_pid = (proc.result if proc is not None else {}).get("pid")
+                pid = (
+                    int(raw_pid)
+                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
+                    else None
+                )
+                kw["dispatch_identity"] = _dispatch_identity(data, pid, window)
+            if isinstance(hw.frequency_hz, int) and hw.frequency_hz > 0:
+                kw["requested_frequency_hz"] = hw.frequency_hz
             aligned, block = decode.align_hardware(timeline, window, s_arr, hw.source, **kw)
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}

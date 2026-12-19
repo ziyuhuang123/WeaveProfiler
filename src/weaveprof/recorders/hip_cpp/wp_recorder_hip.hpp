@@ -78,19 +78,28 @@
 //   WP_NSEGMENTS << K is below 2^32, or the cursor would wrap into another
 //   segment (checked at compile time below).
 //
-//   The seven words after the last segment hold the grid and block size of the
+//   The ten words after the last segment hold the grid and block size of the
 //   recorded launch, then the shared memory it was given at launch (dynamic,
-//   in bytes). The reader compares the sizes with the constants: in the
-//   counting build the waves beyond WP_NSEGMENTS are not counted, and in the
-//   final build a block of other than WP_WARPS_PER_CTA waves puts two waves
-//   in one segment. The shared memory is what the occupancy check needs and
-//   the compiled file does not hold.
+//   in bytes), then the launch flags and the 64-bit launch-owner token. The
+//   reader compares the sizes with the constants: in the counting build the
+//   waves beyond WP_NSEGMENTS are not counted, and in the final build a block
+//   of other than WP_WARPS_PER_CTA waves puts two waves in one segment. The
+//   shared memory is what the occupancy check needs and the compiled file does
+//   not hold.
+//
+//   Overlapping launches: a per-segment ticket alone lets launch A win segment 0
+//   while launch B wins segment 1, splicing one timeline out of two. So the first
+//   winner also claims the WHOLE buffer for its dispatch (the owner token, the
+//   dispatch packet every wave of one launch shares), and a winner from another
+//   dispatch sets WP_FLAG_MIXED_LAUNCH and records nothing. The reader refuses a
+//   flagged buffer, so a mixed timeline can never pass as one launch's.
 //
 //   Clocks: __builtin_amdgcn_s_memrealtime() is the card-wide 100 MHz monotonic
 //   counter (1 tick = 10 ns), so wall_ns = s_memrealtime * 10. Cycles are the
 //   per-CU __builtin_readcyclecounter(). Each anchor records WP_AUX_SPARSE alongside
 //   the sparse physical CU encoding (xcc << 6) | (se << 4) | cu, which preserves the
-//   real hardware identity across harvested CU gaps. Readers densely rank observed ids.
+//   real hardware identity across harvested CU gaps. Readers keep that id as the unit's
+//   identity and take its display row from a map that does not depend on the observed subset.
 //
 //   Probes write one 16-byte record with a single masked global_store_dwordx4
 //   (off nt streaming) after v_cmp_ne_u32_e64 / s_and_saveexec_b64, restoring
@@ -117,8 +126,12 @@
 #define WP_TAG_OPEN 0x40000000u
 #define WP_TAG_CLOSE 0x08000000u
 #define WP_TAG_CLOCK 0x10000000u
-// Anchor aux: the low bits are a sparse physical CU id, densely ranked by the decoder.
+// Anchor aux: the low bits are a sparse physical CU id, preserved as the unit's identity.
 #define WP_AUX_SPARSE 0x80000000u
+// Trailing info block: word 7 holds the launch flags, words 8..9 the 64-bit owner token.
+#define WP_INFO_FLAGS_ 7
+#define WP_INFO_OWNER_ 8
+#define WP_FLAG_MIXED_LAUNCH 1u
 
 #define WP_STR2_(x) #x
 #define WP_STR_(x) WP_STR2_(x)
@@ -153,6 +166,10 @@ static_assert(WP_BASE == 0x600000000000ULL, "WP_BASE must match the host's fixed
 static_assert(WP_LOST_WORD == WP_BASE + 12ULL, "WP_LOST_WORD must be WP_BASE + 12");
 static_assert(WP_TAG_CLOSE <= WP_TAG_OPEN && WP_TAG_CLOCK != 0u, "recorder tag layout");
 static_assert(WP_AUX_SPARSE == 0x80000000u, "sparse anchor aux marker must match records.py");
+static_assert((static_cast<unsigned long long>(WP_NSEGMENTS)
+                   * (sizeof(unsigned) << WP_HEADER_SHIFT_)
+               + 4ull * WP_INFO_OWNER_) % 8ull == 0ull,
+              "the 64-bit launch-owner token must be 8-byte aligned");
 
 __attribute__((device, always_inline)) inline unsigned workgroup_size_x() {
     return __builtin_amdgcn_workgroup_size_x();
@@ -199,6 +216,12 @@ __attribute__((device, always_inline)) inline unsigned physical_cu() {
     // distinct; compressing either one to a guessed dense rank aliases anchors.
     return WP_AUX_SPARSE | ((xcc << 6) | (se << 4) | cu);
 }
+// The identity of this launch: the dispatch packet, which every wave of one launch reads
+// the same and two concurrent launches never do. It is the buffer-wide admission token.
+__attribute__((device, always_inline)) inline unsigned long long launch_token() {
+    return reinterpret_cast<unsigned long long>(__builtin_amdgcn_dispatch_ptr());
+}
+
 __attribute__((device, always_inline)) inline unsigned dynamic_shared() {
     unsigned total = ((const unsigned __attribute__((address_space(4)))*)
                       __builtin_amdgcn_dispatch_ptr())[7];
@@ -329,6 +352,24 @@ struct Scope {
     __attribute__((device, always_inline)) void in() { check_held(held, cur); cur = take(); }
 };
 
+// Claim the whole buffer for this launch. The per-segment ticket only says this wave won
+// its own segment; two overlapping launches can win different segments of the same buffer
+// and splice one timeline out of two. The first winner stores its dispatch token, and a
+// winner carrying another token flags the buffer and records nothing.
+__attribute__((device, always_inline)) inline bool claim_buffer() {
+    unsigned* info = header(WP_NSEGMENTS);
+    const unsigned long long token = launch_token();
+    unsigned long long* owner =
+        reinterpret_cast<unsigned long long*>(info + WP_INFO_OWNER_);
+    unsigned long long expected = 0ull;
+    if (__atomic_compare_exchange_n(owner, &expected, token, false, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED))
+        return true;
+    if (expected == token) return true;  // another wave of this same launch
+    __atomic_fetch_or(info + WP_INFO_FLAGS_, WP_FLAG_MIXED_LAUNCH, __ATOMIC_RELAXED);
+    return false;
+}
+
 // In the entry function of the profiled kernel: atomically take this segment's launch
 // ticket, open it only for the selected launch, and close it on every way out. The atomic
 // ticket is required because overlapping launches execute constructors concurrently.
@@ -343,6 +384,7 @@ struct KernelScope {
         // dependency and is injected ahead of the target's own includes.
         const unsigned launch = __atomic_fetch_add(h + 2, 1u, __ATOMIC_RELAXED);
         if (launch != WP_LAUNCH) return;
+        if (!claim_buffer()) return;
         if (segment == 0u) {
             unsigned* info = header(WP_NSEGMENTS);
             info[0] = grid_dim_x(); info[1] = grid_dim_y(); info[2] = grid_dim_z();

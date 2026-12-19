@@ -76,6 +76,15 @@ def drawing_cache() -> Path:
     return engine_dir() / "drawing-cache"
 
 
+def cu_maps() -> Path:
+    """Where the physical-unit -> display-row map of each device is kept.
+
+    Engine state, not an artifact: the row a physical compute unit was first given has to
+    outlive the run that gave it, or the next run's subset of units would renumber it.
+    """
+    return engine_dir() / "cu_maps"
+
+
 def left_by_a_call(out_dir: Path | None) -> tuple[Path, ...]:
     """The only places a finished profile call may have left a file.
 

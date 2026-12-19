@@ -249,7 +249,6 @@ def _write_collection(root: Path, counters: dict[str, float], *, marked_dispatch
 
 
 def test_rocprofv3_csv_parses_kernels_and_mi308x_curves(tmp_path, monkeypatch):
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: None)  # exercise the GRBM fallback clock
     monkeypatch.setattr(amd, "_smi_cards", lambda: [
         {"index": 0, "name": "AMD Instinct MI308X", "uuid": "9df375f0f4e516de",
          "pci": "0000:0A:00.0", "node": 2},
@@ -274,16 +273,19 @@ def test_rocprofv3_csv_parses_kernels_and_mi308x_curves(tmp_path, monkeypatch):
     hw = data.hardware
     assert hw is not None and hw.resolution == "per_dispatch"
     assert hw.uuids == {1: "56a24ecf03af2238"}
-    assert hw.missing == ()
     table = hw.samples[1]
     assert len(table) == 1 and table["time"][0] == 5_000_000_000_000_000
     # GRBM counts once per XCC (4000/4 = 1000 CU-cycles), busy CU once per CU, and the
     # MFMA counter once per SIMD, so it alone needs the extra four-wide divisor.
     assert table["tensor_active_pct"][0] == pytest.approx(40000.0 / (1000.0 * 80 * 4) * 100.0)
     assert table["sm_active_pct"][0] == pytest.approx(72000.0 / (1000.0 * 80) * 100.0)
-    assert table["sm_clock_mhz"][0] == pytest.approx(1000.0)
+    # A per-dispatch aggregate has no synchronous frequency source: its CU clock is
+    # unavailable (NaN), and so is Effective MFMA, which scales by that clock. The GRBM
+    # activity rate is never substituted for a clock, and no sensor is read afterwards.
+    assert np.isnan(table["sm_clock_mhz"]).all()
+    assert np.isnan(table["effective_mfma_pct"]).all()
+    assert hw.missing == ("effective_mfma_pct", "sm_clock_mhz")
     assert table["sm_clock_max_mhz"][0] == 1850.0
-    assert table["effective_mfma_pct"][0] == pytest.approx(12.5 * 1000.0 / 1850.0)
     traffic = 100.0 * 128.0 + 900.0 * 64.0 + 500.0 * 64.0
     assert table["memory_bw_pct"][0] == pytest.approx(traffic / 1000e-9 / amd.HBM_PEAK_BPS * 100.0)
     assert data.session_start_mono_ns == 0 and data.session_start_unix_ns
@@ -310,13 +312,24 @@ def test_missing_write_counter_is_honest_nan_and_no_trace_is_rejected(tmp_path, 
     assert failed.value.problems[0].measured["raw_dir_kept"] is False
 
 
-def _write_dcs(path, windows, *, pci="0000:80:00.0", cu=80, xcc=4, names=amd.PMC_COUNTERS):
+def _dcs_path(root, pci="0000:80:00.0", pid=123):
+    return root / f"dcs_{pid}_{pci.replace(':', '-')}.csv"
+
+
+def _write_dcs(path, windows, *, pci="0000:80:00.0", cu=80, xcc=4, names=amd.PMC_COUNTERS,
+               sclk=1420.0, read_ns=40_000, agent_id=7):
+    """The tool's v3 series: each row carries THIS device's own read bracket and the SCLK
+    sampled inside that read. `sclk` is one value for every window, or one per window
+    (None/NaN writes `nan`, i.e. no sensor answered inside that window)."""
+    clocks = list(sclk) if isinstance(sclk, (list, tuple)) else [sclk] * len(windows)
     lines = [
-        "# wp_dcs 1", f"# agent pci={pci} cu={cu} xcc={xcc}", "# interval_us 50",
+        "# wp_dcs 3", f"# agent pci={pci} cu={cu} xcc={xcc} id={agent_id}", "# interval_us 50",
         "# counters " + " ".join(names),
     ]
-    for seq, (begin, end, values) in enumerate(windows, start=2):
-        head = ["S", str(seq), str(begin), str(end), str(len(names))]
+    for seq, ((begin, end, values), clock) in enumerate(zip(windows, clocks, strict=True), start=2):
+        text = "nan" if clock is None or not np.isfinite(clock) else f"{clock:.3f}"
+        head = ["S", str(seq), str(begin), str(end), str(len(names)),
+                str(end - read_ns), str(end), text]
         lines.append(" ".join([*head, *(f"{v:.6f}" for v in values)]))
     lines.append(f"# end rows={len(windows)}")
     path.write_text("\n".join(lines) + "\n")
@@ -331,7 +344,6 @@ def _dcs_window(gui, mfma_pct, cu_pct, read=1_000_000.0, write=500_000.0, bubble
 
 
 def test_dcs_file_becomes_a_real_time_series_with_clock_and_effective_curves(tmp_path, monkeypatch):
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: None)  # exercise the GRBM fallback clock
     monkeypatch.setattr(amd, "_smi_cards", lambda: [
         {"index": 1, "name": "AMD Instinct MI308X", "uuid": "56a24ecf03af2238",
          "pci": "0000:80:00.0", "node": 3},
@@ -342,11 +354,15 @@ def test_dcs_file_becomes_a_real_time_series_with_clock_and_effective_curves(tmp
         (base + i * 100_000, base + (i + 1) * 100_000, _dcs_window(gui, pct, 90.0))
         for i, pct in enumerate(ramp)
     ]
-    path = tmp_path / amd.DCS_FILE
+    path = _dcs_path(tmp_path)
     _write_dcs(path, windows)
     names, meta, rows = amd._dcs_series(path)
     assert names == list(amd.PMC_COUNTERS) and len(rows) == 4
-    assert meta == {"pci": "0000:80:00.0", "cu": "80", "xcc": "4"}
+    assert meta == {"pci": "0000:80:00.0", "cu": "80", "xcc": "4", "id": "7"}
+    # Each row keeps its own read bracket and its own in-window SCLK (P0-2, P0-3).
+    assert [(r[4], r[5], r[3]) for r in rows] == [
+        (w[1] - 40_000, w[1], 1420.0) for w in windows
+    ]
     hw = amd._dcs_hardware(path, p, [(1, "56a24ecf03af2238")], None)
     assert hw is not None and hw.resolution == "time_series"
     assert hw.uuids == {1: "56a24ecf03af2238"} and hw.missing == ()
@@ -361,7 +377,10 @@ def test_dcs_file_becomes_a_real_time_series_with_clock_and_effective_curves(tmp
     traffic = 100_000 * 128 + 900_000 * 64 + 500_000 * 64
     expected_bw = traffic / 100e-6 / amd.HBM_PEAK_BPS * 100.0
     assert table["memory_bw_pct"].tolist() == pytest.approx([expected_bw] * 4)
-    assert hw.frequency_hz == 10_000
+    # frequency_hz is the REQUESTED rate (the description default here); the cadence the
+    # series really sampled is kept in its timestamps and measured at alignment.
+    assert hw.frequency_hz == p.metric_frequency_hz
+    assert np.median(np.diff(table["time"])) == 100_000
     assert amd._dcs_hardware(tmp_path / "absent.txt", p, [(1, "56a24ecf03af2238")], None) is None
     assert amd._dcs_series(tmp_path / "absent.txt") is None
     both = [(0, "9df375f0f4e516de"), (1, "56a24ecf03af2238")]
@@ -374,19 +393,27 @@ def test_saturated_burn_keeps_both_utilisation_curves_inside_zero_to_hundred():
     # A register-operand MFMA burn filling every SIMD measured busy CU at 99.7% of a
     # CU-cycle and the MFMA sum at 278%, so only the latter may be divided by four.
     gui = 128_000.0
-    rates = amd._rates(
-        {"GRBM_GUI_ACTIVE": 4 * gui, "SQ_BUSY_CU_CYCLES": 80 * gui * 0.997,
-         "SQ_VALU_MFMA_BUSY_CYCLES": 80 * gui * 2.78},
-        90_000, 80, 4, 1850.0,
-    )
+    counters = {
+        "GRBM_GUI_ACTIVE": 4 * gui, "SQ_BUSY_CU_CYCLES": 80 * gui * 0.997,
+        "SQ_VALU_MFMA_BUSY_CYCLES": 80 * gui * 2.78,
+    }
+    rates = amd._rates(counters, 90_000, 80, 4, 1850.0, 1500.0)
     assert rates["sm_active_pct"] == pytest.approx(99.7)
     assert rates["tensor_active_pct"] == pytest.approx(69.5)
-    assert rates[amd.CLOCK_CURVE] == pytest.approx(1422.2, abs=0.1)
+    # The CU clock is the SCLK sampled inside the window, never the GRBM activity rate
+    # (4*gui/4/90us = 1422.2 MHz here), which an idle stretch would deflate.
+    assert rates[amd.CLOCK_CURVE] == pytest.approx(1500.0)
+    assert rates["effective_mfma_pct"] == pytest.approx(69.5 * 1500.0 / 1850.0)
     assert rates["effective_mfma_pct"] < rates["tensor_active_pct"]
+    # Without a synchronous SCLK the clock and Effective MFMA are unavailable (NaN), not
+    # the GRBM activity rate substituted for a clock; the utilisation curves still hold.
+    blind = amd._rates(counters, 90_000, 80, 4, 1850.0)
+    assert np.isnan(blind[amd.CLOCK_CURVE]) and np.isnan(blind["effective_mfma_pct"])
+    assert blind["tensor_active_pct"] == pytest.approx(69.5)
+    assert blind["sm_active_pct"] == pytest.approx(99.7)
 
 
 def test_read_prefers_the_sampled_series_over_per_dispatch_aggregates(tmp_path, monkeypatch):
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: None)  # exercise the GRBM fallback clock
     monkeypatch.setattr(amd, "_smi_cards", lambda: [
         {"index": 1, "name": "AMD Instinct MI308X", "uuid": "56a24ecf03af2238",
          "pci": "0000:80:00.0", "node": 3},
@@ -397,7 +424,7 @@ def test_read_prefers_the_sampled_series_over_per_dispatch_aggregates(tmp_path, 
         "TCC_EA0_WRREQ_sum": 500.0, "TCC_BUBBLE_sum": 100.0,
     })
     base = 5_000_000_000_000_000
-    _write_dcs(tmp_path / amd.DCS_FILE, [
+    _write_dcs(_dcs_path(tmp_path), [
         (base + i * 90_000, base + (i + 1) * 90_000, _dcs_window(128_000.0, pct, 97.0))
         for i, pct in enumerate((5.0, 60.0, 99.0, 40.0, 2.0))
     ])
@@ -406,7 +433,10 @@ def test_read_prefers_the_sampled_series_over_per_dispatch_aggregates(tmp_path, 
     )
     hw = data.hardware
     assert hw is not None and hw.resolution == "time_series"
-    assert len(hw.samples[1]) == 5 and hw.frequency_hz == 11_111
+    # The sampled series wins over the per-dispatch aggregates; its rate label is the
+    # requested rate, while the 90 us window cadence is kept in the timestamps.
+    assert len(hw.samples[1]) == 5 and hw.frequency_hz == _mi308x().metric_frequency_hz
+    assert np.median(np.diff(hw.samples[1]["time"])) == 90_000
     assert hw.samples[1]["tensor_active_pct"].max() == pytest.approx(99.0)
     assert hw.samples[1]["memory_bw_pct"].min() > 0.0
 
@@ -550,7 +580,6 @@ def test_kernel_ordinal_follows_the_visible_order_for_multiple_devices(tmp_path,
 
 def test_pmc_dispatch_key_is_isolated_by_process_id(tmp_path, monkeypatch):
     monkeypatch.setattr(amd, "_smi_cards", _two_cards)
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: None)
     _write_trace(tmp_path, ["Agent 3"])  # pid 123, dispatch 1, correlation 1
     out = tmp_path / "host" / "123"
     start = 5_000_000_000_000_000
@@ -595,24 +624,30 @@ def test_dcs_rejects_an_unconfirmable_pci_even_for_a_single_device(tmp_path, mon
 
 def test_clock_prefers_the_real_sclk_sensor_over_idle_deflated_grbm(tmp_path, monkeypatch):
     monkeypatch.setattr(amd, "_smi_cards", _two_cards)
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: 1500.0)
     p, base = _mi308x(), 5_000_000_000_000_000
-    # A nearly-idle window: GRBM activity is tiny, but the real working clock is 1500 MHz.
+    # A nearly-idle window: GRBM activity is tiny (1000 CU-cycles / 100 us = 10 MHz), but
+    # the SCLK the tool sampled inside the window is the real working clock, 1500 MHz.
     windows = [(base + i * 100_000, base + (i + 1) * 100_000, _dcs_window(1_000.0, 50.0, 90.0))
                for i in range(3)]
-    path = tmp_path / amd.DCS_FILE
-    _write_dcs(path, windows)
+    path = _dcs_path(tmp_path)
+    _write_dcs(path, windows, sclk=1500.0)
     hw = amd._dcs_hardware(path, p, [(1, "56a24ecf03af2238")], None)
     table = hw.samples[1]
-    # The clock curve is the real SCLK, never the idle-deflated GRBM activity rate (P1).
+    # The clock curve is the in-window SCLK, never the idle-deflated GRBM activity rate (P1).
     assert table["sm_clock_mhz"].tolist() == pytest.approx([1500.0] * 3)
     assert table["effective_mfma_pct"].tolist() == pytest.approx(
         [v * 1500.0 / 1850.0 for v in table["tensor_active_pct"]]
     )
-    # With no sensor, the GRBM activity rate is the fallback (and is labelled as such).
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: None)
+    # With no sensor answering inside the window, the clock and Effective MFMA are
+    # unavailable (NaN); the GRBM activity rate is never substituted for a clock.
+    _write_dcs(path, windows, sclk=None)
+    blind = amd._dcs_hardware(path, p, [(1, "56a24ecf03af2238")], None)
+    btable = blind.samples[1]
+    assert np.isnan(btable["sm_clock_mhz"]).all()
+    assert np.isnan(btable["effective_mfma_pct"]).all()
+    assert np.isfinite(btable["tensor_active_pct"]).all()
     rates = amd._rates({"GRBM_GUI_ACTIVE": 4 * 1000.0}, 100_000, 80, 4, 1850.0)
-    assert rates[amd.CLOCK_CURVE] == pytest.approx(10.0)  # 1000 CU-cycles / 100 us
+    assert np.isnan(rates[amd.CLOCK_CURVE])  # the 10 MHz activity rate is not a clock
 
 
 def test_power_average_sensor_is_labelled_average_and_lifecycle_is_safe(tmp_path, monkeypatch):
@@ -705,8 +740,7 @@ def test_frequency_override_reaches_the_dcs_poll_interval(tmp_path, monkeypatch)
     assert "--pmc" not in cmd and env[amd.TOOL_LIB_ENV].endswith("libwp_rocm_dcs-abc.so")
 
 
-def test_per_dispatch_aggregates_carry_their_exact_dispatch_identity(monkeypatch):
-    monkeypatch.setattr(amd, "_sclk_mhz", lambda card: None)
+def test_per_dispatch_aggregates_carry_their_exact_dispatch_identity():
     p, start = _mi308x(), 5_000_000_000_000_000
     rows, keys = [], []
     # Two adjacent dispatches of one process: [start, start+100] and [start+100, start+200].

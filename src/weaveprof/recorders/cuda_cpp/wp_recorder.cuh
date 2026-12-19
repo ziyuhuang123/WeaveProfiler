@@ -83,13 +83,15 @@
 //   WP_NSEGMENTS << K is below 2^32, or the cursor would wrap into another
 //   segment (checked at compile time below).
 //
-//   The seven words after the last segment hold the grid and block size of the
+//   The ten words after the last segment hold the grid and block size of the
 //   recorded launch, then the shared memory it was given at launch (dynamic,
-//   in bytes). The reader compares the sizes with the constants: in the
-//   counting build the warps beyond WP_NSEGMENTS are not counted, and in the
-//   final build a block of other than WP_WARPS_PER_CTA warps puts two warps
-//   in one segment. Neither shows anywhere else. The shared memory is what the
-//   occupancy check needs and the compiled file does not hold.
+//   in bytes), then the launch flags and the 64-bit launch-owner token, which
+//   this backend leaves zero (the host cleared the buffer). The reader compares
+//   the sizes with the constants: in the counting build the warps beyond
+//   WP_NSEGMENTS are not counted, and in the final build a block of other than
+//   WP_WARPS_PER_CTA warps puts two warps in one segment. Neither shows anywhere
+//   else. The shared memory is what the occupancy check needs and the compiled
+//   file does not hold.
 //
 //   User code can move across a probe. The compiler keeps the probes in their
 //   order and keeps everything inside one together, but it may move the

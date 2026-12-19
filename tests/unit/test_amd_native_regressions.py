@@ -57,7 +57,11 @@ _RECORDER_PREFIX = r"""
 #define ext_vector_type(n) vector_size((n) * sizeof(unsigned))
 #define address_space(n)
 static unsigned fake_cu, fake_se, fake_xcc;
-static unsigned fake_dispatch[8] = {};
+static unsigned fake_dispatch_a[8] = {}, fake_dispatch_b[8] = {};
+// One dispatch packet per launch: every wave of a launch reads the same address, and two
+// concurrent launches never do. A thread of this harness stands for one wave.
+static thread_local unsigned* host_dispatch_ptr = fake_dispatch_a;
+static thread_local unsigned host_cx = 0;
 static unsigned host_s_getreg(unsigned reg) {
     if (reg == ((3u << 11) | (8u << 6) | 4u)) return fake_cu;
     if (reg == ((1u << 11) | (13u << 6) | 4u)) return fake_se;
@@ -74,7 +78,7 @@ static unsigned host_wgz() { return host_wz; }
 static unsigned host_gridx() { return host_gx; }
 static unsigned host_gridy() { return host_gy; }
 static unsigned host_gridz() { return host_gz; }
-static void* host_dispatch() { return fake_dispatch; }
+static void* host_dispatch() { return host_dispatch_ptr; }
 static unsigned atomicAdd(unsigned* address, unsigned value) {
     return __atomic_fetch_add(address, value, __ATOMIC_RELAXED);
 }
@@ -90,7 +94,7 @@ static unsigned atomicAdd(unsigned* address, unsigned value) {
 #define __builtin_amdgcn_workitem_id_x() host_zero()
 #define __builtin_amdgcn_workitem_id_y() host_zero()
 #define __builtin_amdgcn_workitem_id_z() host_zero()
-#define __builtin_amdgcn_workgroup_id_x() host_zero()
+#define __builtin_amdgcn_workgroup_id_x() host_cx
 #define __builtin_amdgcn_workgroup_id_y() host_zero()
 #define __builtin_amdgcn_workgroup_id_z() host_zero()
 #define __builtin_amdgcn_dispatch_ptr() host_dispatch()
@@ -155,26 +159,34 @@ int main() {
 """
 
 
-@pytest.fixture(scope="module")
-def recorder_program(tmp_path_factory):
-    if CXX is None:
-        pytest.skip("no offline C++ compiler")
-    root = tmp_path_factory.mktemp("recorder-native")
-    # Replace only the AMD instruction block with its host cursor equivalent. The actual
-    # production full-segment accounting and KernelScope code are compiled and executed.
+def _build_recorder(root, name: str, main: str, n_segments: int = 1):
+    """Compile the production recorder for the host: only the AMD probe instruction block
+    is replaced by its cursor equivalent, so the accounting, the launch ticket and the
+    buffer-wide launch guard are the real code, compiled and executed."""
+    prefix = _RECORDER_PREFIX.replace(
+        "#define WP_NSEGMENTS 1u", f"#define WP_NSEGMENTS {n_segments}u"
+    )
     marker = 'asm volatile(\n        "v_add_u32_e32'
     source = RECORDER_SOURCE.read_text()
     assert source.count(marker) == 1
     source = source.replace(marker, 'WP_HOST_RECORD_ASM(\n        "v_add_u32_e32')
     (root / "recorder_host.hpp").write_text(source)
-    harness = root / "recorder_harness.cpp"
-    harness.write_text(_RECORDER_PREFIX + '\n#include "recorder_host.hpp"\n' + _RECORDER_MAIN)
-    program = root / "recorder_harness"
+    harness = root / f"{name}.cpp"
+    harness.write_text(prefix + '\n#include "recorder_host.hpp"\n' + main)
+    program = root / name
     _compile([
         CXX, "-O1", "-std=gnu++17", "-pthread", "-D_GNU_SOURCE", f"-I{root}",
         str(harness), "-o", str(program),
     ])
     return program
+
+
+@pytest.fixture(scope="module")
+def recorder_program(tmp_path_factory):
+    if CXX is None:
+        pytest.skip("no offline C++ compiler")
+    return _build_recorder(tmp_path_factory.mktemp("recorder-native"), "recorder_harness",
+                           _RECORDER_MAIN)
 
 
 def test_hip_recorder_sparse_cu_lost_accounting_and_atomic_launch_ticket(recorder_program):
@@ -183,6 +195,123 @@ def test_hip_recorder_sparse_cu_lost_accounting_and_atomic_launch_ticket(recorde
     assert "sparse-cu=marked-distinct" in output
     assert "lost=2 inert=0" in output
     assert "ticket-winners=1" in output
+
+
+_OVERLAP_MAIN = r"""
+#include <cstdint>
+
+static void spin_until(std::atomic<int>& ready, int n) {
+    ready.fetch_add(1, std::memory_order_relaxed);
+    while (ready.load(std::memory_order_acquire) != n) std::this_thread::yield();
+}
+
+// Two waves race for the two segments of ONE buffer: `token_b` is the dispatch packet of
+// the second wave's launch (fake_dispatch_a for the same launch, fake_dispatch_b for another).
+static int race(unsigned cta_a, unsigned cta_b, unsigned* token_b, int rounds,
+                const char* dump, int* both_open, int* one_open, int* flagged) {
+    const size_t bytes = 2 * WP_SEGMENT_BYTES + 4 * 10;
+    void* mapped = mmap((void*)WP_BASE, bytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapped == MAP_FAILED) { fprintf(stderr, "mmap: %s\n", strerror(errno)); return 2; }
+    for (int round = 0; round < rounds; ++round) {
+        memset(mapped, 0, bytes);
+        std::atomic<int> ready{0}, winners{0};
+        std::thread a([&]() {
+            host_cx = cta_a;
+            host_dispatch_ptr = fake_dispatch_a;
+            spin_until(ready, 2);
+            wp::KernelScope scope;
+            if (scope.cur != WP_INERT) winners.fetch_add(1, std::memory_order_relaxed);
+        });
+        std::thread b([&]() {
+            host_cx = cta_b;
+            host_dispatch_ptr = token_b;
+            spin_until(ready, 2);
+            wp::KernelScope scope;
+            if (scope.cur != WP_INERT) winners.fetch_add(1, std::memory_order_relaxed);
+        });
+        a.join();
+        b.join();
+        unsigned* info = wp::header(WP_NSEGMENTS);
+        int open = 0;
+        for (unsigned s = 0; s < 2; ++s)
+            open += (wp::header(s)[0] & (WP_STATE_OPEN | WP_STATE_CLOSED)) != 0;
+        *both_open += open == 2;
+        *one_open += open == 1;
+        *flagged += (info[WP_INFO_FLAGS_] & WP_FLAG_MIXED_LAUNCH) != 0;
+        if (winners.load() != open) return 20;
+        const unsigned long long owner =
+            (unsigned long long)info[WP_INFO_OWNER_]
+            | ((unsigned long long)info[WP_INFO_OWNER_ + 1] << 32);
+        if (open && owner == 0ull) return 21;
+        if (open && owner != (unsigned long long)(uintptr_t)fake_dispatch_a
+            && owner != (unsigned long long)(uintptr_t)token_b) return 22;
+    }
+    if (dump) {
+        FILE* out = fopen(dump, "wb");
+        if (!out) return 23;
+        if (fwrite(mapped, 1, bytes, out) != bytes) { fclose(out); return 24; }
+        fclose(out);
+    }
+    munmap(mapped, bytes);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) return 64;
+    int both = 0, one = 0, flag = 0;
+    const int rounds = 200;
+    if (race(0, 1, fake_dispatch_b, rounds, argv[1], &both, &one, &flag)) return 10;
+    if (both != 0 || one != rounds || flag != rounds) return 11;
+    printf("OVERLAP rounds=%d both-open=%d one-open=%d flagged=%d\n", rounds, both, one, flag);
+    both = one = flag = 0;
+    if (race(0, 1, fake_dispatch_a, 1, argv[2], &both, &one, &flag)) return 12;
+    if (both != 1 || one != 0 || flag != 0) return 13;
+    puts("SAME-LAUNCH both-open=1 flagged=0");
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def recorder_overlap_program(tmp_path_factory):
+    if CXX is None:
+        pytest.skip("no offline C++ compiler")
+    return _build_recorder(
+        tmp_path_factory.mktemp("recorder-overlap"), "recorder_overlap", _OVERLAP_MAIN,
+        n_segments=2,
+    )
+
+
+def test_two_overlapping_launches_never_splice_one_valid_buffer(recorder_overlap_program, tmp_path):
+    """P0-5: a per-segment ticket alone lets launch A win segment 0 while launch B wins
+    segment 1. The buffer-wide owner guard must leave exactly one launch recording, flag
+    the buffer, and the engine must refuse that flagged buffer instead of reading a
+    spliced timeline. Two waves of ONE launch still both record."""
+    from tests.unit.test_checks import PLAN, evidence
+    from weaveprof import checks, decode
+
+    mixed, same = tmp_path / "mixed.bin", tmp_path / "same.bin"
+    output = _run([recorder_overlap_program, mixed, same])
+    assert "both-open=0" in output and "one-open=200" in output and "flagged=200" in output
+    assert "SAME-LAUNCH both-open=1 flagged=0" in output
+
+    bad = records.split(mixed.read_bytes(), 3, 2)
+    assert bad.mixed_launch is True and bad.launch_owner != 0
+    assert int((bad.state != 0).sum()) == 1  # one launch's wave recorded, the other nothing
+    bad_dir, good_dir = tmp_path / "bad", tmp_path / "good"
+    bad_dir.mkdir()
+    good_dir.mkdir()
+    result = checks.records(evidence(bad_dir, gpus={"0": decode.timeline_of(bad, 1, PLAN)}))
+    assert not result.passed
+    assert result.summary["mixed_launch_gpus"] == ["0"]
+    assert any(p.who == "user" and "overlapping launches" in p.what for p in result.problems)
+
+    good = records.split(same.read_bytes(), 3, 2)
+    assert good.mixed_launch is False and good.launch_owner != 0
+    assert int((good.state != 0).sum()) == 2  # both waves of one launch recorded
+    ok = checks.records(evidence(good_dir, gpus={"0": decode.timeline_of(good, 1, PLAN)}))
+    assert ok.summary["mixed_launch_gpus"] == []
 
 
 _FAKE_HIP_C = r"""
@@ -466,6 +595,7 @@ typedef struct {
 } rocprofiler_tool_configure_result_t;
 #define ROCPROFILER_STATUS_SUCCESS 0
 #define ROCPROFILER_STATUS_ERROR_FINALIZED -1
+#define ROCPROFILER_STATUS_ERROR -2
 #define ROCPROFILER_AGENT_TYPE_GPU 2
 #define ROCPROFILER_AGENT_INFO_VERSION_0 0
 #define ROCPROFILER_COUNTER_INFO_VERSION_0 0
@@ -525,9 +655,16 @@ _DCS_HARNESS = r"""
 #include <utility>
 #include <vector>
 
-static int g_mode = 0;  // 0: scripted windows, 1: dimension query fails, 2: every device
+// Modes: 0 completeness/monotonicity, 1 dimension query fails, 2 two cards with a known
+// read delay, 3 a rollback the per-counter sum hides, 4 duplicate instance id registered,
+// 5 requested PCI absent, 6 requested counter absent, 7 live hwmon SCLK, 8 pp_dpm_sclk.
+static int g_mode = 0;
 static size_t g_round = 0;
 static uint64_t g_clock = 1000;
+static uint64_t g_tick = 1000;         // one timestamp call costs 1 us
+static uint64_t g_read_delay = 40000;  // the synchronous SDK read costs 40 us
+static bool g_dup_instance = false;
+static bool g_two_cards = false;
 static std::vector<std::vector<std::pair<uint64_t, double>>> g_script;
 
 static void script_windows() {
@@ -542,10 +679,40 @@ static void script_windows() {
     };
 }
 
+// (100, 100) -> (10, 210): the sum rises 200 -> 220 while instance 100 goes backwards.
+static void script_masked_rollback() {
+    g_script = {
+        {{100, 100.0}, {101, 100.0}},   // baseline
+        {{100, 10.0}, {101, 210.0}},    // invalid: one instance rolled back
+        {{100, 150.0}, {101, 250.0}},   // rebuilt baseline, no row
+        {{100, 160.0}, {101, 260.0}},   // one row: 10 + 10
+    };
+}
+
+// Two cards read one after another, three rounds each: baseline, window, window.
+static void script_two_cards() {
+    g_script = {
+        {{100, 100.0}, {101, 100.0}},
+        {{100, 100.0}, {101, 100.0}},
+        {{100, 130.0}, {101, 140.0}},
+        {{100, 150.0}, {101, 160.0}},
+        {{100, 160.0}, {101, 180.0}},
+        {{100, 200.0}, {101, 220.0}},
+    };
+}
+
+static void set_freq1(const char* root, const char* text) {
+    char path[8192];
+    snprintf(path, sizeof(path), "%s/bus/pci/devices/0000:a4:00.0/hwmon/hwmon1/freq1_input",
+             root);
+    FILE* file = fopen(path, "w");
+    if (file) { fprintf(file, "%s\n", text); fclose(file); }
+}
+
 extern "C" {
 rocprofiler_status_t rocprofiler_get_timestamp(rocprofiler_timestamp_t* ts) {
     *ts = g_clock;
-    g_clock += 100000;
+    g_clock += g_tick;
     return ROCPROFILER_STATUS_SUCCESS;
 }
 rocprofiler_status_t rocprofiler_create_context(rocprofiler_context_id_t* ctx) {
@@ -566,8 +733,10 @@ rocprofiler_status_t rocprofiler_query_counter_info(
         return ROCPROFILER_STATUS_SUCCESS;
     }
     if (g_mode == 1) return ROCPROFILER_STATUS_ERROR_FINALIZED;
+    // Static storage: the tool reads the instance set after this call has returned.
     static fake_dimension_instance_t i0{100}, i1{101};
     static fake_dimension_instance_t* instances[2] = {&i0, &i1};
+    instances[1] = g_dup_instance ? &i0 : &i1;
     static rocprofiler_counter_info_v1_t v1{sizeof(v1), 2, instances};
     *static_cast<rocprofiler_counter_info_v1_t*>(out) = v1;
     return ROCPROFILER_STATUS_SUCCESS;
@@ -587,7 +756,7 @@ rocprofiler_status_t rocprofiler_query_available_agents(
     static rocprofiler_agent_v0_t b{ROCPROFILER_AGENT_TYPE_GPU, rocprofiler_agent_id_t{2},
                                     0, 0xc800u, 80, 4};
     const void* agents[2] = {&a, &b};
-    return cb(ROCPROFILER_AGENT_INFO_VERSION_0, agents, g_mode == 2 ? 2 : 1, user);
+    return cb(ROCPROFILER_AGENT_INFO_VERSION_0, agents, g_two_cards ? 2 : 1, user);
 }
 rocprofiler_status_t rocprofiler_iterate_agent_supported_counters(
     rocprofiler_agent_id_t,
@@ -606,6 +775,7 @@ rocprofiler_status_t rocprofiler_configure_device_counting_service(
 rocprofiler_status_t rocprofiler_sample_device_counting_service(
     rocprofiler_context_id_t, rocprofiler_user_data_t, int,
     rocprofiler_counter_record_t* records, size_t* count) {
+    g_clock += g_read_delay;  // the synchronous read is not free: ~40 us on gfx942
     if (g_round >= g_script.size()) return ROCPROFILER_STATUS_ERROR_FINALIZED;
     const auto& round = g_script[g_round++];
     size_t n = 0;
@@ -619,58 +789,100 @@ rocprofiler_status_t rocprofiler_sample_device_counting_service(
 }
 }
 
+// What sample_loop does for one device: its own bracket around its own read, and every
+// baseline rebuilt when the window is invalid.
+static bool read_one(Device& dev, uint64_t seq, uint64_t* before, uint64_t* after) {
+    *before = now_ns();
+    *after = *before;
+    int status = 0;
+    const bool ok = read_device(dev, *before, seq, &status, after);
+    if (!ok) dev.have_previous = false;
+    return ok;
+}
+
+static void finish(Device& dev) {
+    fprintf(dev.out, "# end rows=%llu\n", (unsigned long long)dev.rows);
+    fclose(dev.out);
+    dev.out = nullptr;
+}
+
+static void print_output(const char* dir, const Device& dev) {
+    char safe[32];
+    snprintf(safe, sizeof(safe), "%s", dev.pci);
+    for (char* p = safe; *p; ++p)
+        if (*p == ':' || *p == '/') *p = '-';
+    printf("OUTPUT %s/dcs_%d_%s.csv\n", dir, (int)getpid(), safe);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) return 64;
     g_mode = atoi(argv[2]);
+    g_two_cards = g_mode == 2 || g_mode == 7 || g_mode == 8;
+    g_dup_instance = g_mode == 4;
     setenv("WP_DCS_OUT_DIR", argv[1], 1);
-    setenv("WP_DCS_COUNTERS", "A", 1);
-    setenv("WP_DCS_PCI", g_mode == 2 ? "all" : "0000:a4:00.0", 1);
+    setenv("WP_DCS_COUNTERS", g_mode == 6 ? "A,B" : "A", 1);
+    setenv("WP_DCS_PCI", g_two_cards ? "all" : "0000:a4:00.0", 1);
     // The same state tool_init() derives from the environment, without its sampling thread.
     snprintf(g_out_dir, sizeof(g_out_dir), "%s", argv[1]);
-    g_want_all = g_mode == 2;
-    if (!g_want_all) g_want_pci = split("0000:a4:00.0", ',');
-    if (g_mode == 1) {
-        if (configure()) return 10;  // a counter with no queryable dimensions never registers
-        puts("DCS nodims=refused");
+    g_want_all = g_two_cards;
+    if (!g_want_all)
+        g_want_pci = split(g_mode == 5 ? "0000:a4:00.0,0000:ff:00.0" : "0000:a4:00.0", ',');
+    if (g_mode == 7 || g_mode == 8) {
+        if (argc < 4) return 64;
+        snprintf(g_sysfs_root, sizeof(g_sysfs_root), "%s", argv[3]);
+    }
+    if (g_mode == 1 || g_mode == 4 || g_mode == 5 || g_mode == 6) {
+        if (configure()) return 10;  // the registration or the request must be refused
+        printf("DCS refused=%d\n", g_mode);
         return 0;
     }
-    script_windows();
+    if (g_mode == 3) script_masked_rollback();
+    else if (g_two_cards) script_two_cards();
+    else script_windows();
     if (!configure()) return 8;
-    if (g_devices.size() != (g_mode == 2 ? 2u : 1u)) return 9;
-    for (auto& dev : g_devices)
+    if (g_devices.size() != (g_two_cards ? 2u : 1u)) return 9;
+    for (auto& dev : g_devices) {
         if (dev.expected != 2) return 9;
-    for (auto& dev : g_devices) write_header(dev);  // what sample_loop writes once started
-    if (g_mode == 2) {
+        write_header(dev);  // what sample_loop writes once started
+    }
+    if (g_two_cards) {
+        for (int round = 0; round < 3; ++round) {
+            // The clock changes between windows: only a read inside the window sees it.
+            if (round == 2 && g_mode == 7) set_freq1(argv[3], "1850000000");
+            for (auto& dev : g_devices) {
+                uint64_t before = 0, after = 0;
+                if (!read_one(dev, round + 1, &before, &after)) return 10;
+                printf("READ pci=%s seq=%d before=%llu after=%llu\n", dev.pci, round + 1,
+                       (unsigned long long)before, (unsigned long long)after);
+            }
+        }
         for (auto& dev : g_devices) {
-            g_round = 0;
-            int status = 0;
-            if (!read_device(dev, 1000, 1, &status)) return 10;
-            if (!read_device(dev, 2000, 2, &status)) return 10;
-            fprintf(dev.out, "# end rows=%llu\n", (unsigned long long)dev.rows);
-            fclose(dev.out);
-            dev.out = nullptr;
+            finish(dev);
+            print_output(argv[1], dev);
             printf("DEVICE %s rows=%llu\n", dev.pci, (unsigned long long)dev.rows);
         }
         puts("DCS multi=2");
         return 0;
     }
     Device& dev = g_devices[0];
-    bool ok[7];
-    for (int i = 0; i < 7; ++i) {
-        int status = 0;
-        ok[i] = read_device(dev, 1000 + 1000 * i, i + 1, &status);
-        if (!ok[i]) dev.have_previous = false;  // the sampling loop rebuilds the baseline
+    const int rounds = g_mode == 3 ? 4 : 7;
+    std::vector<bool> ok(rounds);
+    for (int i = 0; i < rounds; ++i) {
+        uint64_t before = 0, after = 0;
+        ok[i] = read_one(dev, i + 1, &before, &after);
+    }
+    if (g_mode == 3) {
+        if (!(ok[0] && !ok[1] && ok[2] && ok[3])) return 10;
+        if (dev.rows != 1) return 11;
+        finish(dev);
+        print_output(argv[1], dev);
+        puts("DCS masked-rollback=invalid rows=1");
+        return 0;
     }
     if (!(ok[0] && ok[1] && !ok[2] && !ok[3] && !ok[4] && ok[5] && ok[6])) return 10;
     if (dev.rows != 2) return 11;
-    fprintf(dev.out, "# end rows=%llu\n", (unsigned long long)dev.rows);
-    fclose(dev.out);
-    dev.out = nullptr;
-    char safe[32];
-    snprintf(safe, sizeof(safe), "%s", dev.pci);
-    for (char* p = safe; *p; ++p)
-        if (*p == ':' || *p == '/') *p = '-';
-    printf("OUTPUT %s/dcs_%d_%s.csv\n", argv[1], (int)getpid(), safe);
+    finish(dev);
+    print_output(argv[1], dev);
     puts("DCS expected=2 rows=2 invalid=3");
     return 0;
 }
@@ -693,40 +905,149 @@ def dcs_program(tmp_path_factory):
     return program
 
 
+def _dcs_rows(path):
+    """The v3 series: its counter names and its window rows, checked for the full shape."""
+    lines = path.read_text().splitlines()
+    assert lines[0] == "# wp_dcs 3"
+    names = next(ln.split()[2:] for ln in lines if ln.startswith("# counters"))
+    rows = [ln.split() for ln in lines if ln.startswith("S ")]
+    assert all(len(row) == 8 + len(names) for row in rows)
+    assert lines[-1].startswith("# end rows=")
+    return names, rows
+
+
+def _dcs_pci(path):
+    header = next(ln for ln in path.read_text().splitlines() if ln.startswith("# agent"))
+    return next(part.split("=", 1)[1] for part in header.split() if part.startswith("pci="))
+
+
 def test_dcs_registers_after_dimensions_and_invalidates_incomplete_windows(dcs_program, tmp_path):
     out = tmp_path / "windows"
     out.mkdir()
     text = _run([dcs_program, out, "0"])
     assert "DCS expected=2 rows=2 invalid=3" in text
-    lines = Path(_fields(text)["OUTPUT"]).read_text().splitlines()
-    assert any(ln.startswith("# agent pci=0000:a4:00.0 cu=80 xcc=4") for ln in lines)
-    rows = [ln.split() for ln in lines if ln.startswith("S ")]
+    path = Path(_fields(text)["OUTPUT"])
+    assert any(
+        ln.startswith("# agent pci=0000:a4:00.0 cu=80 xcc=4")
+        for ln in path.read_text().splitlines()
+    )
+    _names, rows = _dcs_rows(path)
     # Only the two complete, monotonic windows emit a row: the missing, duplicate and
-    # rollback rounds invalidate themselves and rebuild the differential baseline (P0-5).
-    assert [float(row[5]) for row in rows] == [40.0, 40.0]
-    assert lines[-1] == "# end rows=2"
+    # rollback rounds invalidate themselves and rebuild the differential baseline.
+    assert [float(row[8]) for row in rows] == [40.0, 40.0]
+    assert path.read_text().splitlines()[-1] == "# end rows=2"
+
+
+def test_dcs_discards_a_window_whose_instance_rollback_the_sum_hides(dcs_program, tmp_path):
+    """P0-1: (100, 100) -> (10, 210) sums 200 -> 220, so a per-counter comparison passes it.
+    Every instance is compared with its OWN previous value, the window is discarded, and
+    the next complete read rebuilds the baseline instead of emitting the masked spike."""
+    out = tmp_path / "masked"
+    out.mkdir()
+    text = _run([dcs_program, out, "3"])
+    assert "DCS masked-rollback=invalid rows=1" in text
+    _names, rows = _dcs_rows(Path(_fields(text)["OUTPUT"]))
+    assert len(rows) == 1
+    assert float(rows[0][8]) == 20.0  # (160-150) + (260-250), not 220-200
 
 
 def test_dcs_refuses_a_counter_whose_dimensions_cannot_be_queried(dcs_program, tmp_path):
     out = tmp_path / "nodims"
     out.mkdir()
-    assert "DCS nodims=refused" in _run([dcs_program, out, "1"])
+    assert "DCS refused=1" in _run([dcs_program, out, "1"])
     assert list(out.iterdir()) == []
 
 
-def test_dcs_covers_every_requested_device_with_its_own_isolated_file(dcs_program, tmp_path):
+def test_dcs_refuses_a_duplicate_instance_id_at_registration(dcs_program, tmp_path):
+    """One hardware instance standing in for another would let a rollback look complete."""
+    out = tmp_path / "duplicate"
+    out.mkdir()
+    assert "DCS refused=4" in _run([dcs_program, out, "4"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_refuses_a_requested_pci_the_agent_list_did_not_answer(dcs_program, tmp_path):
+    out = tmp_path / "absent-pci"
+    out.mkdir()
+    assert "DCS refused=5" in _run([dcs_program, out, "5"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_refuses_when_a_requested_counter_did_not_register(dcs_program, tmp_path):
+    out = tmp_path / "absent-counter"
+    out.mkdir()
+    assert "DCS refused=6" in _run([dcs_program, out, "6"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_two_cards_keep_their_own_read_brackets(dcs_program, tmp_path):
+    """P0-2: the cards are read one after another (40 us each here), so one shared loop
+    timestamp would hide every later card's delay. Each card's row carries its own bracket."""
     out = tmp_path / "multi"
     out.mkdir()
     text = _run([dcs_program, out, "2"])
     assert "DCS multi=2" in text
+    reads = [
+        dict(part.split("=", 1) for part in ln.split()[1:])
+        for ln in text.splitlines()
+        if ln.startswith("READ ")
+    ]
+    assert len(reads) == 6
+    for round_index in range(3):
+        first, second = reads[2 * round_index], reads[2 * round_index + 1]
+        assert first["pci"] != second["pci"]
+        assert int(first["after"]) - int(first["before"]) >= 40000
+        assert int(second["before"]) >= int(first["after"])  # serial, not one shared stamp
     files = sorted(out.iterdir())
-    assert len(files) == 2  # one file per device, never one shared destination (P0-6)
+    assert len(files) == 2  # one file per device, never one shared destination
     assert len({p.name.split("_")[1] for p in files}) == 1  # one process, one pid prefix
-    # The BDF is filesystem-safe in the name; the real PCI identity stays in the header.
-    assert {p.name.split("_", 2)[2] for p in files} == {
-        "0000-a4-00.0.csv", "0000-c8-00.0.csv"
-    }
+    assert {p.name.split("_", 2)[2] for p in files} == {"0000-a4-00.0.csv", "0000-c8-00.0.csv"}
+    deltas = {}
     for path in files:
-        assert any(
-            ln.startswith("# agent pci=0000:") for ln in path.read_text().splitlines()
-        )
+        pci = _dcs_pci(path)
+        _names, rows = _dcs_rows(path)
+        assert len(rows) == 2
+        for row in rows:
+            begin, end, read_begin, read_end = (int(row[i]) for i in (2, 3, 5, 6))
+            assert begin <= read_begin <= read_end == end
+            assert read_end - read_begin >= 40000
+        deltas[pci] = [float(row[8]) for row in rows]
+    assert deltas == {"0000:a4:00.0": [70.0, 70.0], "0000:c8:00.0": [110.0, 110.0]}
+
+
+def _sysfs_with_sclk(root, pci, hz):
+    hwmon = root / "bus/pci/devices" / pci / "hwmon/hwmon1"
+    hwmon.mkdir(parents=True)
+    (hwmon / "freq1_label").write_text("sclk\n")
+    (hwmon / "freq1_input").write_text(f"{hz}\n")
+    return hwmon / "freq1_input"
+
+
+def test_dcs_samples_sclk_inside_every_window_not_after_the_run(dcs_program, tmp_path):
+    """P0-3: the CU clock is read synchronously in each window. The clock rises between
+    the two windows here, so an init-time snapshot would report 1400 twice and a post-hoc
+    snapshot would report 1850 twice; neither is what the hardware ran at. A card with no
+    sensor reports nan, never an activity-cycle rate standing in for a clock."""
+    out, root = tmp_path / "sclk", tmp_path / "sys"
+    out.mkdir()
+    sensor = _sysfs_with_sclk(root, "0000:a4:00.0", 1400000000)
+    text = _run([dcs_program, out, "7", root])
+    assert "DCS multi=2" in text
+    by_pci = {_dcs_pci(p): _dcs_rows(p)[1] for p in sorted(out.iterdir())}
+    assert [row[7] for row in by_pci["0000:a4:00.0"]] == ["1400.000", "1850.000"]
+    assert [row[7] for row in by_pci["0000:c8:00.0"]] == ["nan", "nan"]
+    before = {p: p.read_text() for p in out.iterdir()}
+    sensor.write_text("999000000\n")  # a snapshot taken now must paint no past window
+    assert {p: p.read_text() for p in out.iterdir()} == before
+
+
+def test_dcs_reads_the_current_pp_dpm_sclk_level(dcs_program, tmp_path):
+    out, root = tmp_path / "dpm", tmp_path / "sys"
+    out.mkdir()
+    device = root / "bus/pci/devices/0000:a4:00.0"
+    device.mkdir(parents=True)
+    (device / "pp_dpm_sclk").write_text("0: 500Mhz\n1: 1420Mhz *\n2: 1850Mhz\n")
+    _run([dcs_program, out, "8", root])
+    by_pci = {_dcs_pci(p): _dcs_rows(p)[1] for p in sorted(out.iterdir())}
+    assert [row[7] for row in by_pci["0000:a4:00.0"]] == ["1420.000", "1420.000"]
+    assert [row[7] for row in by_pci["0000:c8:00.0"]] == ["nan", "nan"]

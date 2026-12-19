@@ -19,28 +19,37 @@
 //   WP_DCS_RETRY_INTERVAL_US  lower-rate retry window used after a failed read.
 //   WP_DCS_MAX_ROWS     stop after this many windows per device, default 200000
 //   WP_DCS_COUNTERS     comma-separated counter names, default the set below
+//   WP_DCS_SYSFS_ROOT   sysfs mount point, default /sys (where the SCLK sensor is read)
 //   WP_DCS_DEBUG        when set, one diagnostic line per failure on stderr
 //
 // Output (text, one header block then one line per window, per device file):
 //
-//   # wp_dcs 2
+//   # wp_dcs 3
 //   # agent pci=0000:a4:00.0 cu=80 xcc=4 id=<agent handle>
 //   # interval_us 90
 //   # counters NAME NAME ...
-//   S <seq> <begin_ns> <end_ns> <records> <delta> <delta> ...
+//   S <seq> <begin_ns> <end_ns> <records> <read_begin_ns> <read_end_ns> <sclk_mhz> <delta> ...
 //   # end rows=<n>
 //
 // The first read only establishes the baseline; the first `S` line is the second read's
-// difference from it. `begin_ns`/`end_ns` bracket the window the deltas belong to. The
-// header's pci is the BDF actually read from the agent, so the reader can bind the series
-// to a known device by identity rather than by guesswork.
+// difference from it. `begin_ns`/`end_ns` bracket the window the deltas belong to, and
+// both are THIS device's own read timestamps: devices are read one after another, so a
+// shared loop timestamp would hide every later card's serial read delay. `read_begin_ns`
+// and `read_end_ns` are the bracket of this device's own SDK call (the SCLK read happens
+// inside it), and `sclk_mhz` is the real CU working clock sampled synchronously in that
+// same window — `nan` when no sensor could be read. Nothing here is filled in afterwards.
+// The header's pci is the BDF actually read from the agent, so the reader can bind the
+// series to a known device by identity rather than by guesswork.
 //
-// Integrity of every window (P0-5): a counter is registered only after its dimension
-// query succeeds and its expected instance set is known. Each round must collect every
-// expected instance exactly once (no missing, no duplicate); a missing/duplicate instance
-// or a cumulative counter that went backwards (curr < prev) invalidates that window — no
-// line is emitted and the differential baseline is rebuilt — so a dropped instance can
-// never masquerade as a negative or positive spike.
+// Integrity of every window: a counter is registered only after its dimension query
+// succeeds and its expected instance set is known, no instance id is registered twice,
+// every requested counter registers, and every requested PCI is among the configured
+// devices. Each round must collect every expected instance exactly once (no missing, no
+// duplicate), every value must be finite, and EVERY instance must be >= its own previous
+// value: a per-counter sum can hide one instance going backwards ((100,100) -> (10,210)
+// still sums upwards), so the comparison is per slot, never per sum. Any violation
+// invalidates the whole window — no line is emitted and every instance baseline is
+// rebuilt — so a dropped or rolled-back instance can never masquerade as a spike.
 //
 // Why the shape it has (measured on gfx942, ROCm 7.2):
 //   - the context and the counter config must be created in rocprofiler_configure's
@@ -64,11 +73,16 @@
 #include <rocprofiler-sdk/registration.h>
 #include <rocprofiler-sdk/rocprofiler.h>
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -91,6 +105,7 @@ int g_interval_us = 90;
 int g_retry_us = 200;
 int g_max_rows = 200000;
 bool g_debug = false;
+char g_sysfs_root[4096] = "/sys";
 
 void note(const char* what, int status) {
     if (g_debug) fprintf(stderr, "[wp_dcs] %s -> %d\n", what, status);
@@ -125,7 +140,7 @@ struct Counter {
 };
 
 // One sampled device: its own context/config (so a read's records belong to it alone),
-// its real BDF, and its own output file and differential baseline.
+// its real BDF, its own output file, and its own per-instance differential baseline.
 struct Device {
     rocprofiler_agent_id_t agent{};
     rocprofiler_context_id_t ctx{};
@@ -139,13 +154,98 @@ struct Device {
     std::vector<size_t> slot_counter;              // slot -> counter index
     size_t expected = 0;
     FILE* out = nullptr;
-    std::vector<double> previous;
-    std::vector<double> sums;
+    // The baseline is per instance, never per counter sum: one instance of a sum can go
+    // backwards while another goes further forwards, and the sum would still rise.
+    std::vector<double> previous_instance;
+    std::vector<double> values;
+    std::vector<double> deltas;
     std::vector<unsigned char> seen;
     bool have_previous = false;
+    bool bad_registration = false;
     uint64_t previous_t = 0;
     uint64_t rows = 0;
+    // The SCLK sensor resolved once at init and read synchronously in every window.
+    int sclk_fd = -1;
+    int sclk_kind = 0;  // 0: none, 1: hwmon freq1_input (Hz), 2: pp_dpm_sclk level
 };
+
+// The counters this run asks for, parsed once from the environment.
+const std::vector<std::string>& requested_counters() {
+    static const std::vector<std::string> want = split(
+        getenv("WP_DCS_COUNTERS") ? getenv("WP_DCS_COUNTERS") : kDefaultCounters, ',');
+    return want;
+}
+
+// The real CU working clock, read inside the sampling window. `nan` when unreadable:
+// an activity-cycle rate is not a clock and is never substituted for one.
+//
+// pread at offset 0, never a buffered FILE* rewound: sysfs regenerates the attribute on
+// every read, while a stream keeps what it first read in its buffer and answers every
+// later window with that stale value (measured: a clock that rose 1400 -> 1850 MHz between
+// two windows was reported as 1400 in both).
+double read_sclk(Device& dev) {
+    if (dev.sclk_fd < 0 || dev.sclk_kind == 0) return std::nan("");
+    char text[4096];
+    const ssize_t got = pread(dev.sclk_fd, text, sizeof(text) - 1, 0);
+    if (got <= 0) return std::nan("");
+    text[got] = '\0';
+    if (dev.sclk_kind == 1) {
+        char* end = nullptr;
+        double hz = strtod(text, &end);
+        if (end == text || !std::isfinite(hz) || hz <= 0.0) return std::nan("");
+        return hz / 1e6;
+    }
+    for (char* line = text; line && *line;) {
+        char* next = strchr(line, '\n');
+        if (next) *next++ = '\0';
+        if (strchr(line, '*')) {
+            // "1: 1420Mhz *" — the level the hardware is actually at.
+            const char* mhz = strstr(line, "Mhz");
+            if (!mhz) mhz = strstr(line, "MHz");
+            if (mhz) {
+                const char* p = mhz;
+                while (p > line && (p[-1] == ' ' || p[-1] == '\t')) --p;
+                const char* start = p;
+                while (start > line && isdigit(static_cast<unsigned char>(start[-1]))) --start;
+                if (start != p) {
+                    double value = strtod(std::string(start, p).c_str(), nullptr);
+                    if (std::isfinite(value) && value > 0.0) return value;
+                }
+            }
+        }
+        line = next;
+    }
+    return std::nan("");
+}
+
+// Resolve and open this device's SCLK source once: hwmon freq1_input labelled sclk, or
+// the current pp_dpm_sclk level. A device with neither keeps sclk_kind 0 and writes nan.
+void open_sclk(Device& dev) {
+    char base[8192], hwmon[8448];
+    snprintf(base, sizeof(base), "%s/bus/pci/devices/%s", g_sysfs_root, dev.pci);
+    snprintf(hwmon, sizeof(hwmon), "%s/hwmon", base);
+    if (DIR* dir = opendir(hwmon)) {
+        while (const dirent* entry = readdir(dir)) {
+            if (strncmp(entry->d_name, "hwmon", 5) != 0) continue;
+            char path[8704];
+            snprintf(path, sizeof(path), "%s/%s/freq1_label", hwmon, entry->d_name);
+            FILE* label = fopen(path, "r");
+            if (!label) continue;
+            char text[64] = "";
+            if (fgets(text, sizeof(text), label)) text[strcspn(text, "\r\n")] = '\0';
+            fclose(label);
+            if (strcmp(text, "sclk") != 0) continue;
+            snprintf(path, sizeof(path), "%s/%s/freq1_input", hwmon, entry->d_name);
+            dev.sclk_fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (dev.sclk_fd >= 0) { dev.sclk_kind = 1; closedir(dir); return; }
+        }
+        closedir(dir);
+    }
+    char path[8704];
+    snprintf(path, sizeof(path), "%s/pp_dpm_sclk", base);
+    dev.sclk_fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (dev.sclk_fd >= 0) dev.sclk_kind = 2;
+}
 
 std::vector<Device> g_devices;
 std::vector<std::string> g_want_pci;
@@ -163,14 +263,13 @@ bool pci_requested(unsigned domain, unsigned location) {
 }
 
 // Register counters for one device. A counter joins the set only after its dimension
-// query succeeds, so its expected instance set is fixed before any sampling (P0-5).
+// query succeeds, so its expected instance set is fixed before any sampling. An instance
+// id that is already registered is a duplicate, not a second slot: it would let one
+// hardware instance stand in for another, so the whole registration is refused.
 rocprofiler_status_t collect_counters(rocprofiler_agent_id_t, rocprofiler_counter_id_t* ids,
                                       size_t count, void* user) {
     auto* dev = static_cast<Device*>(user);
-    static const std::vector<std::string> want = split(getenv("WP_DCS_COUNTERS")
-                                                           ? getenv("WP_DCS_COUNTERS")
-                                                           : kDefaultCounters,
-                                                       ',');
+    const std::vector<std::string>& want = requested_counters();
     for (size_t i = 0; i < count; ++i) {
         rocprofiler_counter_info_v0_t info{};
         if (rocprofiler_query_counter_info(ids[i], ROCPROFILER_COUNTER_INFO_VERSION_0, &info)
@@ -193,6 +292,11 @@ rocprofiler_status_t collect_counters(rocprofiler_agent_id_t, rocprofiler_counte
         counter.slot_count = v1.dimensions_instances_count;
         for (uint64_t k = 0; k < v1.dimensions_instances_count; ++k) {
             uint64_t instance = v1.dimensions_instances[k]->instance_id;
+            if (dev->slot_of.count(instance)) {
+                note("duplicate_instance_id", ROCPROFILER_STATUS_ERROR);
+                dev->bad_registration = true;
+                return ROCPROFILER_STATUS_ERROR;
+            }
             dev->slot_of[instance] = dev->expected + static_cast<size_t>(k);
             dev->slot_counter.push_back(dev->counters.size());
         }
@@ -228,7 +332,7 @@ rocprofiler_status_t choose_agents(rocprofiler_agent_version_t, const void** age
 }
 
 void write_header(Device& dev) {
-    fprintf(dev.out, "# wp_dcs 2\n");
+    fprintf(dev.out, "# wp_dcs 3\n");
     fprintf(dev.out, "# agent pci=%s cu=%u xcc=%u id=%llu\n", dev.pci, dev.cu, dev.xcc,
             (unsigned long long)dev.agent.handle);
     fprintf(dev.out, "# interval_us %d\n", g_interval_us);
@@ -255,9 +359,26 @@ bool configure() {
     rocprofiler_query_available_agents(ROCPROFILER_AGENT_INFO_VERSION_0, choose_agents,
                                        sizeof(rocprofiler_agent_v0_t), nullptr);
     if (g_devices.empty()) return false;
+    // Every requested PCI must be among the configured devices: a request the agent list
+    // did not answer is not silently dropped, it refuses the whole configuration.
+    if (!g_want_all) {
+        for (const auto& want : g_want_pci) {
+            bool found = false;
+            for (const auto& dev : g_devices) found = found || want == dev.pci;
+            if (!found) { note("requested_pci_absent", ROCPROFILER_STATUS_ERROR); return false; }
+        }
+    }
+    const std::vector<std::string>& want = requested_counters();
     for (auto& dev : g_devices) {
         rocprofiler_iterate_agent_supported_counters(dev.agent, collect_counters, &dev);
+        if (dev.bad_registration) return false;
         if (dev.ids.empty()) return false;  // a requested device with no counters: refuse
+        // Every requested counter must have registered on this device, not just some.
+        for (const auto& name : want) {
+            bool found = false;
+            for (const auto& counter : dev.counters) found = found || counter.name == name;
+            if (!found) { note("requested_counter_absent", ROCPROFILER_STATUS_ERROR); return false; }
+        }
         int status = rocprofiler_create_counter_config(dev.agent, dev.ids.data(),
                                                        dev.ids.size(), &dev.cfg);
         note("create_counter_config", status);
@@ -271,17 +392,23 @@ bool configure() {
         note("configure_device_counting_service", status);
         if (status != ROCPROFILER_STATUS_SUCCESS) return false;
         if (!open_output(dev)) return false;
-        dev.previous.assign(dev.counters.size(), 0.0);
-        dev.sums.assign(dev.counters.size(), 0.0);
+        open_sclk(dev);
+        dev.previous_instance.assign(dev.expected, 0.0);
+        dev.values.assign(dev.expected, 0.0);
+        dev.deltas.assign(dev.counters.size(), 0.0);
         dev.seen.assign(dev.expected, 0);
     }
     return true;
 }
 
-// Read one device's counters for this window. Returns false when the window must be
-// invalidated: a missing/duplicate instance or a cumulative counter that went backwards.
+// Read one device's counters for this window, with this device's own timestamps: the
+// caller took `t_before` immediately before the call, and `*t_after_out` is taken here
+// once the SDK read and the synchronous SCLK read are both done. Returns false when the
+// window must be invalidated: a missing/duplicate/non-finite instance, or ANY instance
+// below its own previous value (a per-counter sum cannot prove that).
 // `status_out` receives the SDK status so the caller can stop cleanly on FINALIZED.
-bool read_device(Device& dev, uint64_t began, uint64_t seq, int* status_out) {
+bool read_device(Device& dev, uint64_t t_before, uint64_t seq, int* status_out,
+                 uint64_t* t_after_out) {
     std::vector<rocprofiler_counter_record_t> records(dev.expected + 64);
     rocprofiler_user_data_t user{};
     user.value = seq;
@@ -292,33 +419,46 @@ bool read_device(Device& dev, uint64_t began, uint64_t seq, int* status_out) {
     *status_out = status;
     if (status != ROCPROFILER_STATUS_SUCCESS) {
         note("sample_device_counting_service", status);
+        *t_after_out = now_ns();
         return false;
     }
-    std::fill(dev.sums.begin(), dev.sums.end(), 0.0);
+    // The CU working clock is sampled inside this window, never afterwards: a snapshot
+    // taken once at read time would paint every past window with a clock it never had.
+    const double sclk = read_sclk(dev);
+    const uint64_t t_after = now_ns();
+    *t_after_out = t_after;
     std::fill(dev.seen.begin(), dev.seen.end(), 0);
+    std::fill(dev.values.begin(), dev.values.end(), std::nan(""));
     for (size_t i = 0; i < count; ++i) {
         auto found = dev.slot_of.find(records[i].id);
         if (found == dev.slot_of.end()) continue;
         size_t slot = found->second;
         dev.seen[slot]++;
-        dev.sums[dev.slot_counter[slot]] += records[i].counter_value;
+        dev.values[slot] = records[i].counter_value;
     }
-    // Every expected instance exactly once: no missing, no duplicate (P0-5).
-    for (size_t slot = 0; slot < dev.expected; ++slot)
+    // Every expected instance exactly once, finite, and monotonic against its OWN baseline.
+    for (size_t slot = 0; slot < dev.expected; ++slot) {
         if (dev.seen[slot] != 1) return false;
+        if (!std::isfinite(dev.values[slot])) return false;
+        if (dev.have_previous && dev.values[slot] < dev.previous_instance[slot]) return false;
+    }
     if (dev.have_previous) {
+        std::fill(dev.deltas.begin(), dev.deltas.end(), 0.0);
+        for (size_t slot = 0; slot < dev.expected; ++slot)
+            dev.deltas[dev.slot_counter[slot]] += dev.values[slot] - dev.previous_instance[slot];
+        fprintf(dev.out, "S %llu %llu %llu %zu %llu %llu ", (unsigned long long)seq,
+                (unsigned long long)dev.previous_t, (unsigned long long)t_after, count,
+                (unsigned long long)t_before, (unsigned long long)t_after);
+        if (std::isfinite(sclk)) fprintf(dev.out, "%.3f", sclk);
+        else fprintf(dev.out, "nan");
         for (size_t k = 0; k < dev.counters.size(); ++k)
-            if (dev.sums[k] < dev.previous[k]) return false;  // cumulative rollback
-        fprintf(dev.out, "S %llu %llu %llu %zu", (unsigned long long)seq,
-                (unsigned long long)dev.previous_t, (unsigned long long)began, count);
-        for (size_t k = 0; k < dev.counters.size(); ++k)
-            fprintf(dev.out, " %.0f", dev.sums[k] - dev.previous[k]);
+            fprintf(dev.out, " %.0f", dev.deltas[k]);
         fprintf(dev.out, "\n");
         ++dev.rows;
         if ((dev.rows & 0x3ffu) == 0) fflush(dev.out);
     }
-    dev.previous = dev.sums;
-    dev.previous_t = began;
+    dev.previous_instance = dev.values;
+    dev.previous_t = t_after;
     dev.have_previous = true;
     return true;
 }
@@ -350,19 +490,25 @@ void sample_loop() {
         uint64_t now = now_ns();
         if (next_t > now)
             std::this_thread::sleep_for(std::chrono::nanoseconds(next_t - now));
-        const uint64_t began = now_ns();
         bool all_ok = true;
         bool finalized = false;
+        uint64_t last_end = now_ns();
         for (auto& dev : g_devices) {
             if (dev.rows >= static_cast<uint64_t>(g_max_rows)) continue;
-            // An invalid window rebuilds the baseline rather than emitting a spike; a
-            // FINALIZED context means the runtime is gone, so stop sampling cleanly.
+            // The cards are read one after another, so each one gets its own bracket:
+            // a timestamp shared across the loop would hide every later card's read
+            // delay and shift its windows against the kernel trace.
+            const uint64_t t_before = now_ns();
+            uint64_t t_after = t_before;
+            // An invalid window rebuilds every instance baseline rather than emitting a
+            // spike; a FINALIZED context means the runtime is gone, so stop cleanly.
             int status = ROCPROFILER_STATUS_SUCCESS;
-            if (!read_device(dev, began, dev.rows + 1, &status)) {
+            if (!read_device(dev, t_before, dev.rows + 1, &status, &t_after)) {
                 dev.have_previous = false;
                 all_ok = false;
                 if (status == ROCPROFILER_STATUS_ERROR_FINALIZED) finalized = true;
             }
+            last_end = t_after;
         }
         if (finalized) break;
         if (!all_ok) {
@@ -373,7 +519,7 @@ void sample_loop() {
         }
         failures = 0;
         ++rows;
-        next_t = began + static_cast<uint64_t>(g_interval_us) * 1000u;
+        next_t = last_end + static_cast<uint64_t>(g_interval_us) * 1000u;
     }
     for (auto& dev : g_devices) {
         if (dev.out) {
@@ -401,6 +547,7 @@ void shutdown() {
             fflush(dev.out);
             if (g_exited.load()) { fclose(dev.out); dev.out = nullptr; }
         }
+        if (dev.sclk_fd >= 0 && g_exited.load()) { close(dev.sclk_fd); dev.sclk_fd = -1; }
     }
 }
 
@@ -415,6 +562,8 @@ int tool_init(rocprofiler_client_finalize_t, void*) {
     if (g_interval_us < 1) g_interval_us = 1;
     if (g_retry_us < 1) g_retry_us = g_interval_us;
     if (g_max_rows < 1) g_max_rows = 1;
+    if (const char* e = getenv("WP_DCS_SYSFS_ROOT"))
+        if (*e) snprintf(g_sysfs_root, sizeof(g_sysfs_root), "%s", e);
     const char* pci = getenv("WP_DCS_PCI");
     if (pci && *pci && strcmp(pci, "all") != 0) {
         g_want_all = false;

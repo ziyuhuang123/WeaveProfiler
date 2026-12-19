@@ -31,8 +31,9 @@ def records(evidence: Evidence) -> _Found:
 
     Also fails on what the recorder flags in a segment's header: a call it saw
     that was not wrapped, a caller writing while a callee held its cursor; on
-    records out of time order, on ids this build did not plant; and, when
-    probe.json names an `entry`, on warps that saw different numbers of
+    records out of time order, on ids this build did not plant; on a buffer two
+    overlapping launches claimed, whose timeline is spliced out of two dispatches;
+    and, when probe.json names an `entry`, on warps that saw different numbers of
     launches. Counted over all GPUs of the call.
 
     Also: the recorded launch's grid and block against the constants the
@@ -155,6 +156,16 @@ def records(evidence: Evidence) -> _Found:
             "user",
             measured={"records": unknown},
         )
+    mixed = sorted(gpu for gpu, t in gpus.items() if t.mixed_launch)
+    if mixed:
+        problem(
+            "two overlapping launches of the kernel claimed one record buffer, so its records "
+            "are spliced out of two dispatches and are not one launch's timeline: run the "
+            "profiled launch without a concurrent launch of the same kernel on that GPU",
+            Action.NONE,
+            "user",
+            measured={"gpus": mixed},
+        )
 
     if n_full:
         lost = sum(int(w["lost"].sum()) for w in full.values())
@@ -235,6 +246,7 @@ def records(evidence: Evidence) -> _Found:
         "unknown": unknown,
         "unwrapped_warps": flagged["unwrapped"],
         "stale_warps": flagged["stale"],
+        "mixed_launch_gpus": mixed,
         "back_to_back_issues": back_to_back,
         "flags": _issued_more_often(evidence),
     }

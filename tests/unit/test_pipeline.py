@@ -59,7 +59,7 @@ if plan.get("record_call"):
     log2 = re.search(r"#define WP_SEGMENT_LOG2 (\d+)", source)
     log2 = int(log2.group(1)) if log2 else 0
     seg = 16 << log2
-    buf = bytearray(n * seg + 28)
+    buf = bytearray(n * seg + 40)
     counted = int(os.environ.get("WP_COUNTED", "7")) if not log2 else 7
     for w in range(2):
         base = w * seg
@@ -70,7 +70,7 @@ if plan.get("record_call"):
                     (c0 + 600, END, 0), (t0 + 2000, 0x08000000, 3), (c0 + 1000, 0x10000000, 0)]
             for i, (clock, tag, aux) in enumerate(rows, start=1):
                 struct.pack_into("<QII", buf, base + 16 * i, clock, tag, aux)
-    struct.pack_into("<7I", buf, n * seg, 1, 1, 1, 64, 1, 1, 0)
+    struct.pack_into("<10I", buf, n * seg, 1, 1, 1, 64, 1, 1, 0, 0, 0, 0)
     open(os.path.join(out, "records.bin"), "wb").write(bytes(buf))
     result["records"] = {"file": "records.bin"}
 json.dump(result, open(os.path.join(out, "result.json"), "w"))
@@ -1512,7 +1512,7 @@ def test_hardware_alignment_matches_by_uuid_without_leaking_across_gpus(monkeypa
     multi-GPU runs or explicit UUID mismatches report missing metrics instead."""
     monkeypatch.setattr(pipeline.capture, "profiled_windows", lambda *a: [(10, 30)])
     monkeypatch.setattr(
-        pipeline.decode, "align_hardware", lambda timeline, window, samples, src: (samples, {})
+        pipeline.decode, "align_hardware", lambda tl, win, samples, src, **kw: (samples, {})
     )
     probe = SimpleNamespace(launch=0)
 
@@ -1523,7 +1523,10 @@ def test_hardware_alignment_matches_by_uuid_without_leaking_across_gpus(monkeypa
             str(i): SimpleNamespace(result={"pid": 11 + i, "device": {"uuid": u}})
             for i, u in enumerate(uuids_by_proc)
         }
-        hw = SimpleNamespace(uuids=hw_uuids, samples={0: "samples-A"}, source="mock")
+        hw = SimpleNamespace(
+            uuids=hw_uuids, samples={0: "samples-A"}, source="mock",
+            frequency_hz=50000, resolution="time_series",
+        )
         return fake_call._hardware(
             (procs, SimpleNamespace(hardware=hw)),
             "k",
@@ -2630,7 +2633,7 @@ def test_h20_p0_1_dual_mark_window_selection_and_shortest_display_gpu(call, tmp_
             mp.setattr(
                 pipeline.decode,
                 "align_hardware",
-                lambda tl, win, samples, src: (
+                lambda tl, win, samples, src, **kw: (
                     seen_windows.append(win),
                     (samples, {"available": True})
                     if win is not None
@@ -2855,7 +2858,7 @@ def test_h20_p0_1_boundary_guards_launches_unaligned_shortest_and_inverted_timel
             mp.setattr(
                 pipeline.decode,
                 "align_hardware",
-                lambda _tl, win, samples, src: (
+                lambda _tl, win, samples, src, **kw: (
                     seen_windows.append(win),
                     (samples, {"available": True})
                     if win is not None
@@ -4072,8 +4075,8 @@ def test_hardware_env_failures_unified_across_first_only_and_low_confidence(call
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         return _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
 
-    def low_conf_align(timeline, window_ns, samples, hw_source):
-        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+    def low_conf_align(timeline, window_ns, samples, hw_source, **kw):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source, **kw)
         block["alignment_confidence"] = "low"
         block["alignment_error_pct"] = 1.4
         return aligned, block
@@ -4165,8 +4168,8 @@ def test_hardware_empty_and_all_nan_trigger_retry_and_env_failure(call, monkeypa
         freq = 10000 if "lowfreq" in out_dir.name else 50000
         return _make_hw_capture(procs, freq, in_window=True, sampled_indices={0})
 
-    def all_nan_align(timeline, window_ns, samples, hw_source):
-        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+    def all_nan_align(timeline, window_ns, samples, hw_source, **kw):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source, **kw)
         block["curves"] = {k: None for k in (block.get("curves") or {"sm_active": None})}
         block["alignment_error_pct"] = 0.0
         return aligned, block
@@ -4318,8 +4321,8 @@ def test_draw_forwards_hardware_alignment_note_on_low_confidence(call, monkeypat
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         return _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
 
-    def low_conf_align(timeline, window_ns, samples, hw_source):
-        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+    def low_conf_align(timeline, window_ns, samples, hw_source, **kw):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source, **kw)
         block["alignment_confidence"] = "low"
         block["alignment_error_pct"] = 1.101
         return aligned, block

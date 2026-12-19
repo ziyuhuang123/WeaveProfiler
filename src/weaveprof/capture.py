@@ -26,7 +26,7 @@ import numpy as np
 
 import weaveprof
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData
+from weaveprof.model import CaptureData, CapturePlan
 from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
 
@@ -464,6 +464,54 @@ def _resolve_scratch_for_cleanup(
     return None
 
 
+def _capture_plan(
+    vendor: Any,
+    mode: HardwareMode,
+    trace_only: bool,
+    env: Mapping[str, str],
+    raw_dir: Path,
+    platform: Platform,
+    devices: Sequence[tuple[int, str]],
+    freq_override_hz: int | None,
+    output_dir: Path,
+) -> CapturePlan:
+    """The one immutable collection decision this launch execs.
+
+    A vendor that owns the decision answers `capture_plan` once. A vendor that only spells
+    the two halves separately is asked once each, here in one call chain, and the pair is
+    frozen into the same plan: nothing downstream asks again, so the command that runs and
+    the environment it runs with cannot come from two different decisions.
+    """
+    planner = getattr(vendor, "capture_plan", None)
+    if planner is not None:
+        return planner(
+            mode, trace_only, env, raw_dir, platform, devices,
+            freq_override_hz=freq_override_hz, output_dir=output_dir,
+        )
+    command = vendor.collector_command(
+        mode, trace_only, env, raw_dir, platform, devices,
+        freq_override_hz=freq_override_hz, output_dir=output_dir,
+    )
+    extra_env = getattr(vendor, "collector_environment", None)
+    environment: Mapping[str, str] = {}
+    if extra_env is not None:
+        env_kwargs: dict[str, Any] = {"output_dir": output_dir}
+        parameters = inspect.signature(extra_env).parameters
+        if "freq_override_hz" in parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+        ):
+            env_kwargs["freq_override_hz"] = freq_override_hz
+        environment = extra_env(mode, trace_only, env, raw_dir, platform, devices, **env_kwargs)
+    return CapturePlan(
+        command=tuple(command),
+        environment=dict(environment),
+        devices=tuple(devices),
+        mode=mode,
+        freq_hz=freq_override_hz,
+        output_id=str(output_dir),
+    )
+
+
 def launch(
     platform: Platform,
     mode: HardwareMode,
@@ -506,12 +554,16 @@ def launch(
             "ino": scratch.ino,
         }
         _write_no_follow(raw_dir / SCRATCH_FILE, json.dumps(handoff), mode=0o600, excl=True)
-        cmd_kwargs: dict[str, Any] = {"output_dir": scratch.path}
-        if valid_override is not None:
-            cmd_kwargs["freq_override_hz"] = valid_override
-        collector = vendor.collector_command(
-            mode, trace_only, os.environ, raw_dir, platform, devices, **cmd_kwargs
+        orig_env = dict(os.environ)
+        orig_env.pop("SUDO_USER", None)
+        # One decision, made once: the command and the collector environment are two halves
+        # of the same immutable plan, so a vendor that arms an in-process sampling tool can
+        # never drop its own counter flag for a plan that did not arm the tool.
+        plan = _capture_plan(
+            vendor, mode, trace_only, orig_env, raw_dir, platform, devices, valid_override,
+            scratch.path,
         )
+        collector = list(plan.command)
         frequency_hz: int | None = None
         if hardware:
             if hasattr(vendor, "effective_frequency_hz"):
@@ -520,8 +572,6 @@ def launch(
                 )
             else:
                 frequency_hz = valid_override or platform.metric_frequency_hz
-        orig_env = dict(os.environ)
-        orig_env.pop("SUDO_USER", None)
         restore = _prologue("from weaveprof import capture; capture._restore_env()")
         if elevate:
             env_file = raw_dir / ENV_FILE
@@ -553,19 +603,7 @@ def launch(
                 *command,
             ]
             collector_env = {**orig_env, "TMPDIR": str(scratch.path)}
-        extra_env = getattr(vendor, "collector_environment", None)
-        if extra_env is not None:
-            env_kwargs: dict[str, Any] = {"output_dir": scratch.path}
-            parameters = inspect.signature(extra_env).parameters
-            if "freq_override_hz" in parameters or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
-            ):
-                env_kwargs["freq_override_hz"] = valid_override
-            collector_env.update(
-                extra_env(
-                    mode, trace_only, orig_env, raw_dir, platform, devices, **env_kwargs
-                )
-            )
+        collector_env.update(plan.environment)
         seen = {
             "visible_devices": orig_env.get(vendor.devices_variable),
             "hardware_devices": devices,
@@ -576,6 +614,14 @@ def launch(
             "collector_tmp_ino": scratch.ino,
             "collector_tmp_token": scratch.token,
             "collector": collector,
+            "capture_plan": {
+                "command": list(plan.command),
+                "environment": dict(plan.environment),
+                "devices": [list(d) for d in plan.devices],
+                "mode": plan.mode.value,
+                "freq_hz": plan.freq_hz,
+                "output_id": plan.output_id,
+            },
         }
         _write_no_follow(raw_dir / LAUNCH_FILE, json.dumps(seen, indent=1), mode=0o600)
         os.execvpe(collector[0], [*collector, *program], collector_env)

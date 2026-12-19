@@ -917,7 +917,7 @@ def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(t
     assert info["panel_a_legend_y0"] >= info["panel_a_axes_y1"] - 1.0
     assert "dense_pipeline (Demo-GPU)" in info["main_title"]
     assert "4 GPUs" in info["main_title"]
-    assert "arch_90" in info["subtitle"] and "200 kHz HW metrics" in info["subtitle"]
+    assert "arch_90" in info["subtitle"] and "200 kHz requested HW metrics" in info["subtitle"]
 
     # Empty timeline renders without raising or emitting singular-xlim warnings.
     empty_tl = decode.timeline_of(make({}, 2), 2, PLAN)
@@ -3581,7 +3581,7 @@ def test_hardware_alignment_note_and_unicode_scale_multiplier(tmp_path):
     )
     card_joined = " | ".join(info["hw_card_texts"])
     assert "Tensor Active ×4: peak 24.0%, mean 24.0%" in card_joined
-    assert "100 kHz · low alignment (±1.1%)" in card_joined
+    assert "100 kHz requested · low alignment (±1.1%)" in card_joined
 
     # 3. Default `None` keeps card clean; overly long note truncates cleanly without overflow
     info_none = figure._draw(
@@ -5439,7 +5439,7 @@ def _make_multi_gpu_timeline(
     n = 4
     warps = np.zeros(n, dtype=decode.WARP)
     for w in range(n):
-        warps[w] = (w, 0, w, 0, 0.0, float(dur_ns), True, 0, 2, 1, False, False, 0, 1.0, 1)
+        warps[w] = (w, 0, w, 0, 0, 0.0, float(dur_ns), True, 0, 2, 1, False, False, 0, 1.0, 1)
     compute_end = float(max(dur_ns - wait_ns, 0))
     wait_rows = [(w, compute_end, float(dur_ns), 1, -1) for w in range(n)] if wait_ns > 0 else []
     spans = {
@@ -5594,8 +5594,8 @@ def test_multi_gpu_unmatched_kernel_decoupled_wait_union_and_exclusive_stages():
     # Exclusive stage shares + time-weighted binning: outer [0, 100us] enclosing inner [10, 90us],
     # plus 8 tiny 0.1us spans on warp 1 inside a 9us compute span on warp 0.
     warps = np.zeros(2, dtype=decode.WARP)
-    warps[0] = (0, 0, 0, 0, 0.0, 100_000.0, True, 0, 2, 1, False, False, 0, 1.0, 1)
-    warps[1] = (1, 0, 1, 0, 0.0, 100_000.0, True, 0, 2, 1, False, False, 0, 1.0, 1)
+    warps[0] = (0, 0, 0, 0, 0, 0.0, 100_000.0, True, 0, 2, 1, False, False, 0, 1.0, 1)
+    warps[1] = (1, 0, 1, 0, 0, 0.0, 100_000.0, True, 0, 2, 1, False, False, 0, 1.0, 1)
     tiny_loads = [(1, float(k * 1_000), float(k * 1_000 + 100), 1, -1) for k in range(8)]
     tl_nest = decode.Timeline(
         warps_per_cta=2, warps=warps,

@@ -41,7 +41,8 @@ WARP = np.dtype(
         ("segment", "<i8"),
         ("cta", "<i8"),
         ("warp", "<i8"),
-        ("sm", "<i8"),
+        ("sm", "<i8"),  # the stable display row (see `cu_rows`)
+        ("physical_id", "<i8"),  # the hardware identity the anchor carried, never re-ranked
         ("start", "<f8"),
         ("end", "<f8"),
         ("closed", "?"),
@@ -233,16 +234,24 @@ def _exactly(got: int, want: int, what: str, where: str = "") -> None:
 
 
 def read_timeline(
-    records_file: Path, constants: RecorderConstants, plan: InjectionPlan
+    records_file: Path,
+    constants: RecorderConstants,
+    plan: InjectionPlan,
+    cu_rows: Mapping[int, int] | None = None,
 ) -> Timeline:
     """Decode one GPU's record buffer. Unpaired or out-of-order records are
     counted in the timeline, not raised: judging them is the records check's."""
     raw = records_file.read_bytes()
     buffer = records.split(raw, constants.segment_log2, constants.n_segments)
-    return timeline_of(buffer, constants.warps_per_cta, plan)
+    return timeline_of(buffer, constants.warps_per_cta, plan, cu_rows)
 
 
-def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan) -> Timeline:
+def timeline_of(
+    buffer: records.Buffer,
+    warps_per_cta: int,
+    plan: InjectionPlan,
+    cu_rows: Mapping[int, int] | None = None,
+) -> Timeline:
     """One GPU's records, decoded into its timeline (Spec 4.1 item 5).
 
     Does: give every warp that opened a segment its own line from cycles to nanoseconds
@@ -257,6 +266,12 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     `warps_per_cta` is the recorded launch's, as the recorder wrote it down, and it is
     the only thing that turns a segment's number into a CTA and a warp within it: a
     segment is one warp, and nothing in the buffer says which CTA it belonged to.
+
+    `cu_rows` is the device's persisted physical-unit -> display-row map. A warp keeps its
+    `physical_id` exactly as the anchor carried it, and its `sm` is the row that map gives
+    that unit (the unit's own id when the map has no row for it yet). Neither depends on
+    which units this run happened to observe, so one physical unit is the same row in
+    every subset of them.
     """
     opened = np.nonzero(buffer.state != 0)[0]
     flat = buffer.records.reshape(-1)
@@ -280,14 +295,19 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     t1 = np.where(closed, flat["clock"][last - 1].astype(np.int64) - origin, 0).astype(np.float64)
     c0 = flat["clock"][base + 2].astype(np.int64)
     c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
-    sm = flat["aux"][base + 1].astype(np.int64)
-    sparse = (sm & records.AUX_SPARSE_PHYSICAL) != 0
+    anchor = flat["aux"][base + 1].astype(np.int64)
+    sparse = (anchor & records.AUX_SPARSE_PHYSICAL) != 0
     if sparse.any():
         if not sparse.all():
             raise Impossible("mixed sparse and dense physical compute-unit anchor encodings")
-        physical = sm & ~records.AUX_SPARSE_PHYSICAL
-        observed = np.unique(physical)
-        sm = np.searchsorted(observed, physical).astype(np.int64)
+    physical = np.where(sparse, anchor & ~records.AUX_SPARSE_PHYSICAL, anchor)
+    # The display row comes from the device's persisted map, never from ranking the units
+    # this run observed: that ranking renumbers one physical unit in every subset of them.
+    sm = (
+        physical
+        if cu_rows is None
+        else np.array([cu_rows.get(int(p), int(p)) for p in physical], dtype=np.int64)
+    )
     rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
     # The probes' records, all warps after one another, in each warp's order.
     stop = np.where(closed, count - 2, count)
@@ -313,7 +333,7 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     warps = np.zeros(len(opened), WARP)
     warps["segment"] = opened
     warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
-    warps["sm"] = sm
+    warps["sm"], warps["physical_id"] = sm, physical
     warps["start"] = t0
     end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
     warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
@@ -376,6 +396,7 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
         buffer.block,
         len(buffer.state),
         buffer.dynamic_shared if any(buffer.grid) else None,
+        buffer.mixed_launch,
     )
 
 

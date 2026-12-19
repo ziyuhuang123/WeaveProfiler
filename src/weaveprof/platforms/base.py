@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol
 
 from weaveprof.formats._base import Strict
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, Instance, PowerData
+from weaveprof.model import CaptureData, CapturePlan, Instance, PowerData
 
 
 class UnitLimits(Strict):
@@ -157,6 +157,41 @@ class Vendor(Protocol):
         rather than some lacking the method altogether.
         """
         return {}
+
+    def capture_plan(
+        self,
+        mode: HardwareMode,
+        trace_only: bool,
+        env: Mapping[str, str],
+        raw_dir: Path,
+        platform: Platform,
+        devices: Sequence[tuple[int, str]] = (),
+        freq_override_hz: int | None = None,
+        output_dir: Path | None = None,
+    ) -> CapturePlan:
+        """The one immutable collection decision the launcher execs.
+
+        Command and environment are decided together, once: a vendor whose two halves
+        depend on the same choice (an armed sampling tool, a random output name) overrides
+        this so the choice cannot be made twice and disagree. The default asks each half
+        once and freezes the pair.
+        """
+        command = self.collector_command(
+            mode, trace_only, env, raw_dir, platform, devices,
+            freq_override_hz=freq_override_hz, output_dir=output_dir,
+        )
+        environment = self.collector_environment(
+            mode, trace_only, env, raw_dir, platform, devices,
+            output_dir=output_dir, freq_override_hz=freq_override_hz,
+        )
+        return CapturePlan(
+            command=tuple(command),
+            environment=dict(environment),
+            devices=tuple(devices),
+            mode=mode,
+            freq_hz=freq_override_hz,
+            output_id=str(output_dir if output_dir is not None else raw_dir),
+        )
 
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
         """Visible devices for this run as `(collector_index, uuid)` pairs."""

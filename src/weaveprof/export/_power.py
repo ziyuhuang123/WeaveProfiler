@@ -650,7 +650,8 @@ def _draw_curves(
 def _draw_hw_summary_card(
     fig: Any, fancy_box_cls: Any, rect_cls: Any, plotted: Sequence[PlottedCurve], dur_us: float,
     fig_w: float, fig_h: float, card_h_in: float, *, n_gpus: int = 1, gpu_index: int = 0,
-    hw_freq_hz: int | None = None, hardware_alignment_note: str | None = None,
+    hw_freq_hz: int | None = None, hw_observed_freq_hz: int | None = None,
+    hardware_alignment_note: str | None = None,
     hardware_resolution: str = "time_series",
 ) -> list[str]:
     """Unified bottom Hardware Summary Card with grid alignment & per-slot truncation."""
@@ -721,9 +722,12 @@ def _draw_hw_summary_card(
         meta_parts.append("per-dispatch aggregate")
     else:
         if max_samples > 0:
-            meta_parts.append(f"{max_samples:,} samples")
+            meta_parts.append(f"{max_samples:,} samples in kernel")
         if hw_freq_hz and hw_freq_hz > 0:
-            meta_parts.append(f"{hw_freq_hz / 1000:.0f} kHz")
+            rate = f"{hw_freq_hz / 1000:.0f} kHz requested"
+            if hw_observed_freq_hz and hw_observed_freq_hz > 0:
+                rate += f" / {hw_observed_freq_hz / 1000:.1f} kHz observed"
+            meta_parts.append(rate)
     align_note = str(hardware_alignment_note).strip() if hardware_alignment_note else ""
     if align_note:
         meta_parts.append(align_note)

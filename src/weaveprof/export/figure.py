@@ -413,6 +413,7 @@ def write(
     hardware: np.ndarray | None = None, hardware_why: str | None = None,
     flags: Sequence[Mapping[str, Any]] = (), curves: Sequence[Any] = (),
     device_name: str | None = None, arch: str | None = None, hw_freq_hz: int | None = None,
+    hw_observed_freq_hz: int | None = None,
     n_gpus: int = 1, zoom_window: tuple[float, float] | None = None, gpu_index: int = 0,
     requested: Selection | None = None, diagnostic_grade: str | None = None,
     hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
@@ -454,9 +455,13 @@ def write(
         eff_freq = getattr(hw_obj, "frequency_hz", None)
     if eff_res == "per_dispatch":
         eff_freq = None
+    # The requested rate and the rate observed inside the kernel window are two different
+    # quantities; a per-dispatch aggregate has no sampling rate at all.
+    eff_observed = None if eff_res == "per_dispatch" else hw_observed_freq_hz
     info = _draw(
         panels, timeline, probe, capture, path, lines, hardware, hardware_why, _flagged(flags),
         curves=curves, device_name=device_name, arch=arch, hw_freq_hz=eff_freq,
+        hw_observed_freq_hz=eff_observed,
         n_gpus=max(int(n_gpus), len(timelines)), gpu_index=int(gpu_index),
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
         power=power, power_block=power_block, multi_gpu=multi_gpu,
@@ -1053,7 +1058,8 @@ def _draw(
     path: Path, notes: Sequence[str] = (), hardware: np.ndarray | None = None,
     hardware_why: str | None = None, flagged: frozenset[int] = frozenset(),
     curves: Sequence[Any] = (), device_name: str | None = None, arch: str | None = None,
-    hw_freq_hz: int | None = None, n_gpus: int = 1, gpu_index: int = 0,
+    hw_freq_hz: int | None = None, hw_observed_freq_hz: int | None = None,
+    n_gpus: int = 1, gpu_index: int = 0,
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
     power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
     multi_gpu: MultiGpuOverview | None = None,
@@ -1293,7 +1299,10 @@ def _draw(
     if per_dispatch:
         sub_parts.append("per-dispatch HW aggregate")
     elif hw_freq_hz and hw_freq_hz > 0:
-        sub_parts.append(f"{hw_freq_hz / 1000:.0f} kHz HW metrics")
+        rate = f"{hw_freq_hz / 1000:.0f} kHz requested"
+        if hw_observed_freq_hz and hw_observed_freq_hz > 0:
+            rate += f" / {hw_observed_freq_hz / 1000:.1f} kHz observed in kernel"
+        sub_parts.append(f"{rate} HW metrics")
     if diagnostic_grade is not None and str(diagnostic_grade).strip().upper() == "F":
         sub_parts.append("low probe granularity (F)")
     subtitle = " · ".join(sub_parts)
@@ -1401,6 +1410,7 @@ def _draw(
             figure, FancyBboxPatch, Rectangle, card_items, dur_us, fig_w, fig_h, card_h_in,
             n_gpus=n_gpus, gpu_index=gpu_index,
             hw_freq_hz=None if per_dispatch else hw_freq_hz,
+            hw_observed_freq_hz=None if per_dispatch else hw_observed_freq_hz,
             hardware_alignment_note=hardware_alignment_note,
             hardware_resolution=hardware_resolution,
         )

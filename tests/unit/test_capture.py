@@ -790,6 +790,7 @@ def test_capture_data_carries_kernel_facts_only():
         "hardware",
         "session_start_mono_ns",
         "session_start_unix_ns",
+        "dispatch_ids",
     ]
     assert [f.name for f in dataclasses.fields(HardwareData)] == [
         "source",
@@ -2011,7 +2012,8 @@ def test_align_hardware_per_dispatch_binds_one_exact_dispatch_identity():
         [(0, 200, 4242, 1, 7, 90.0), (200, 400, 4242, 2, 8, 10.0)]
     )
     aligned, block = decode.align_hardware(
-        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=4242
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=4242,
+        dispatch_identity=(1, 7),
     )
     assert aligned is not None and len(aligned) == 2
     assert list(aligned["time"]) == [0, 200]
@@ -2022,19 +2024,22 @@ def test_align_hardware_per_dispatch_binds_one_exact_dispatch_identity():
     assert block["dispatch_pid"] == 4242
     assert set(aligned.dtype.names) == {"time", "tensor_active_pct"}  # identity is not a curve
     second, block2 = decode.align_hardware(
-        timeline, (200, 400), samples, "collector", resolution="per_dispatch", dispatch_pid=4242
+        timeline, (200, 400), samples, "collector", resolution="per_dispatch", dispatch_pid=4242,
+        dispatch_identity=(2, 8),
     )
     assert second is not None and second["tensor_active_pct"].tolist() == [10.0, 10.0]
     assert block2["samples_in_window"] == 1
-    # A window that is not exactly one dispatch's identity is refused, never averaged.
+    # A launch whose dispatch identity has no exact aggregate is refused, never averaged.
     rejected, bad = decode.align_hardware(
-        timeline, (0, 600), samples, "collector", resolution="per_dispatch", dispatch_pid=4242
+        timeline, (0, 600), samples, "collector", resolution="per_dispatch", dispatch_pid=4242,
+        dispatch_identity=(3, 9),
     )
     assert rejected is None and bad["not_collected"] is True
     assert "no per-dispatch aggregate exactly matches" in bad["why"]
     # Another process's aggregate is never adopted for this dispatch (P0-2).
     other, why = decode.align_hardware(
-        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=99
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=99,
+        dispatch_identity=(1, 7),
     )
     assert other is None and why["not_collected"] is True
 

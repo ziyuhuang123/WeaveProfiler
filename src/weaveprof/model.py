@@ -10,11 +10,15 @@ Each record gets its fields from the change that first produces one.
 """
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np
+
+from weaveprof.formats.vocab import HardwareMode
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,31 @@ class HardwareData:
 
 
 @dataclass(frozen=True)
+class CapturePlan:
+    """One collection decision, made once and never re-derived (Spec 4.1 item 4).
+
+    The collector command and the collector environment are two halves of ONE decision:
+    a vendor that arms an in-process sampling tool must drop its own counter flag exactly
+    when that tool is armed, and a fresh random output name must be the same in both. So
+    the vendor answers once with this object, and the launcher execs `command` with
+    `environment` from it. Nothing downstream asks the vendor again, and neither half can
+    be mutated afterwards: the sequences are tuples and the mapping is read-only.
+    """
+
+    command: tuple[str, ...]
+    environment: Mapping[str, str]
+    devices: tuple[tuple[int, str], ...]
+    mode: HardwareMode
+    freq_hz: int | None
+    output_id: str  # the one output directory this plan's command and environment name
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "command", tuple(self.command))
+        object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+        object.__setattr__(self, "devices", tuple(tuple(d) for d in self.devices))
+
+
+@dataclass(frozen=True)
 class CaptureData:
     """Kernel windows and hardware counters collected around one run.
 
@@ -97,6 +126,11 @@ class CaptureData:
     # Collector session clock anchor (monotonic and wall epoch in ns): origin of kernel times.
     session_start_mono_ns: int | None = None
     session_start_unix_ns: int | None = None
+    # The kernel trace's own dispatch identity, one row per launch of `kernels`:
+    # pid, start, end, dispatch_id, correlation_id. A per-dispatch counter aggregate is
+    # only adopted for the launch whose identity it carries, so alignment verifies these
+    # instead of trusting a time window alone. None when the collector reports no ids.
+    dispatch_ids: Any = None
 
 
 @dataclass(frozen=True)
@@ -127,7 +161,8 @@ class Timeline:
     """
 
     warps_per_cta: int
-    # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
+    # One row per warp that opened: segment, cta, warp, sm (the stable display row),
+    # physical_id (the hardware identity the anchor carried, never re-ranked), start, end (ns),
     # closed (it wrote its exit anchor), lost (records that did not fit),
     # records (its probes' records), launches (of the kernel it saw), and the
     # header's flags unwrapped and stale (runtime wrap/stale detection),
@@ -162,12 +197,38 @@ class Timeline:
     # Bytes of shared memory the recorded launch added per CTA (dynamic), as the recorder
     # read it on the device; None if no warp opened (the grid is zeros).
     dynamic_shared: int | None
+    # Two overlapping launches won different segments of this one buffer, so its records
+    # are spliced out of two dispatches. The recorder flags it and the records check refuses
+    # it: a mixed timeline must never pass as one launch's.
+    mixed_launch: bool = False
 
 
 # Where a warp's rate (ns per cycle, `Timeline.warps["rate_from"]`) came from: its own
 # two anchors, a fit over the warps on its SM, the median of other warps, or nowhere.
 # From RATE_OTHERS on, the warp's times are not measured: readers count those as unsure.
 RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE = 0, 1, 2, 3
+
+
+def cu_display_rows(known: Mapping[int, int], physical_ids: Any) -> dict[int, int]:
+    """Display rows for physical compute units, the same in every subset a run observes.
+
+    Ranking the units a run happened to see (`searchsorted(unique(observed), observed)`)
+    gives one physical unit a different row every time: CU 9 is row 1 of {4, 9}, row 0 of
+    {9}, row 2 of {2, 4, 9}. So a unit keeps the row it was first given -- `known`, the
+    persisted physical_id -> row map of this device -- and a unit seen for the first time
+    takes the next free row. The physical id is never re-ranked: it is the hardware identity.
+    """
+    rows = {int(k): int(v) for k, v in known.items()}
+    taken = set(rows.values())
+    nxt = max(taken, default=-1) + 1
+    for pid in sorted({int(p) for p in physical_ids}):
+        if pid in rows:
+            continue
+        while nxt in taken:
+            nxt += 1
+        rows[pid], nxt = nxt, nxt + 1
+        taken.add(rows[pid])
+    return rows
 
 
 @dataclass(frozen=True)
