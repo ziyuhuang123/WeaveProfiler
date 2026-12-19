@@ -3451,6 +3451,9 @@ def test_profile_forwards_observed_mangled_symbols_to_compiled_kernel_disambigua
     class FakeVendor:
         name = "nvidia"
 
+        def power_scope(self, env=None, *, wide=False):
+            return dict(env or {})
+
         def read_binaries(self, files):
             path = files[0]
             if path.parent.name == "orig":
@@ -4351,14 +4354,19 @@ def test_draw_forwards_hardware_alignment_note_on_low_confidence(call, monkeypat
     runner_call = pipeline._Call(source, inputs, HardwareMode.DIRECT, art, tmp_path / "work")
     probe = probe_format.load(inputs, source)
     h20 = platforms.load("h20")
+    import numpy as np
+
+    aligned = np.zeros(3, dtype=[("time", "<i8"), ("tensor_active_pct", "<f8")])
+    aligned["time"] = [0, 1_000, 2_000]
+    aligned["tensor_active_pct"] = 50.0
     for row in (
-        ("aligned-arr", {"available": True, "alignment_confidence": "low"}),
+        (aligned, {"available": True, "alignment_confidence": "low"}),
         (
-            "aligned-arr",
+            aligned,
             {"available": True, "alignment_confidence": "low", "alignment_error_pct": float("nan")},
         ),
         (
-            "aligned-arr",
+            aligned,
             {"available": True, "alignment_confidence": "high", "alignment_error_pct": 0.2},
         ),
     ):

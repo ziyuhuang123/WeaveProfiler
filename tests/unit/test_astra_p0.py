@@ -11,12 +11,13 @@ import numpy as np
 import pytest
 
 from tests.unit.test_checks import CALLS, H20, INST_KERNEL, ORIG_KERNEL
-from tests.unit.test_decode import PLAN, PROBE, two_warps
+from tests.unit.test_decode import ISSUE, PLAN, PROBE, WAIT, WAIT_, make, two_warps
 from tests.unit.test_pipeline import call  # noqa: F401 - the profile fixture
-from weaveprof import capture, checks, decode, model, pipeline
+from weaveprof import capture, checks, decode, model, pipeline, platforms
 from weaveprof.checks._output import output_with_recorded
 from weaveprof.checks._output_arrays import _load_once, _Saved
 from weaveprof.checks._output_compare import _size_mismatch
+from weaveprof.export import Selection, figure
 from weaveprof.formats import run as run_format
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
@@ -433,3 +434,144 @@ def test_a_declared_relative_path_is_matched_whole_not_by_suffix(tmp_path):
     assert pipeline._declared_binary([wrong, right], "build/k.so", copy, "instrumented") == [right]
     with pytest.raises(Rejected):
         pipeline._declared_binary([wrong], "build/k.so", copy, "instrumented")
+
+
+# --- Astra re-audit P1-B: async causality stays in raw ns across boundary ------
+
+
+def _boundary_timeline():
+    """Warp 0 issues at 4001 ns; warp 1 waits [3917, 3937] ns in the same CTA."""
+    return decode.timeline_of(
+        make(
+            {
+                0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 5000, "sm": 0,
+                    "records": [(4001, ISSUE, 0)]},
+                1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 5000, "sm": 0,
+                    "records": [(3917, WAIT, 0), (3937, WAIT_, 0)]},
+            },
+            2,
+        ),
+        2,
+        PLAN,
+    )
+
+
+def test_async_causality_at_the_64ns_boundary_agrees_between_decode_and_figure():
+    """3937 + 64 == 4001 exactly: converting to µs first loses the boundary in float."""
+    tl = _boundary_timeline()
+    assert tl.issues["/async/0"]["time"].tolist() == [4001.0]
+    wait = tl.spans["/async/0/wait/0"]
+    assert (float(wait["start"][0]), float(wait["end"][0])) == (3917.0, 3937.0)
+    assert model.async_pair_causal(4001.0, 3917.0, 3937.0, False) is True
+    summary = decode.summarize(tl, PLAN, PROBE, None)
+    consumer = summary["async"][0]["consumers"][0]
+    assert consumer["unpaired"] == 0 and consumer["in_flight"] is not None
+    analysis = figure_analysis(tl)
+    assert 0 in analysis.valid_xwarp_ctas.get("/async/0", frozenset())
+    assert 0 not in analysis.invalid_any_ctas
+
+
+# --- Astra re-audit P1-C: Panel A's drawable filters gate overview.png -------
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("sm_clock_mhz", 1500.0), ("link_tx_pct", 0.1)]
+)
+def test_panel_a_with_only_an_undrawable_curve_refuses_overview_png(
+    tmp_path, monkeypatch, column, value
+):
+    """An aligned array is not a curve: clock-only or near-zero link samples leave Panel A
+    empty, so the figure must be refused with the old picture removed."""
+    from weaveprof.export import Selection, figure
+    from weaveprof.formats import probe as probe_format
+
+    platform = platforms.load("h20")
+    hardware = np.zeros(3, dtype=[("time", "<i8"), (column, "<f8")])
+    hardware["time"] = [0, 1_000, 2_000]
+    hardware[column] = value
+    assert figure._prepare_hardware_curves(hardware, platform.curves) == []
+    assert figure.has_panel_a_curves(hardware, platform) is False
+    drawable = np.zeros(3, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
+    drawable["time"] = [0, 1_000, 2_000]
+    drawable["sm_active_pct"] = 8.0
+    assert figure.has_panel_a_curves(drawable, platform) is True
+
+    probe = probe_format.ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "work", "file": "k.cu", "lines": [1, 2]}],
+        }
+    )
+    artifacts = tmp_path / "art"
+    artifacts.mkdir()
+    stale = artifacts / "overview.png"
+    stale.write_bytes(b"an earlier call's picture")
+
+    def never_write(*args, **kwargs):
+        raise AssertionError("figure.write must not draw an empty Panel A")
+
+    monkeypatch.setattr(pipeline.figure, "write", never_write)
+    one = pipeline._Call(
+        tmp_path / "src", tmp_path / "in", HardwareMode.DIRECT, artifacts, tmp_path / "work"
+    )
+    problem = one._draw(
+        [], probe, None, Selection(None, None), platform,
+        {"0": (hardware, {"available": True})}, chosen_gpu="0",
+    )
+    assert problem is not None and problem.who == "user"
+    assert "no aligned curve" in problem.what
+    assert not stale.exists()
+    assert any("overview.png was not drawn" in notice for notice in one.notices)
+
+
+# --- Astra re-audit P1-D: Panel C warp truth on one CTA, many waves, and 2 concurrents ---
+
+
+def _cta_timeline(ctas):
+    """`ctas`: `(t0_ns, duration_ns, sm, warps)`; all CTAs share one warps-per-CTA."""
+    wpc = ctas[0][3]
+    segments = {}
+    count = 0
+    for t0, duration, sm, warps in ctas:
+        for _w in range(warps):
+            segments[count] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": duration, "sm": sm,
+                "records": [(0, 1, 0), (duration, 2 | 0x8000_0000, 0)],
+            }
+            count += 1
+    return decode.timeline_of(make(segments, count, size_log2=6), wpc, PLAN)
+
+
+def test_panel_c_unfolds_all_32_warps_of_a_single_cta():
+    """One CTA is never a concurrency summary: all 32 real warps must be drawn."""
+    tl = _cta_timeline([(0, 1_000, 0, 32)])
+    panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert panel.folded is False and panel.folded_mode == ""
+    assert panel.panel_cta is None and panel.cta_count == 1
+    assert len(panel.rows) == 32
+    assert panel.rows[0].startswith("W00") and panel.rows[-1].startswith("W31")
+    assert "CTA 0 — 32 warps" in panel.title
+    assert "concurrent CTAs" not in panel.title and "Lane " not in panel.title
+
+
+def test_panel_c_thirty_serial_one_warp_ctas_unfold_one_steady_cta_not_one_packed_row():
+    """Multi-wave is decided before the row budget: never merge 30 serial CTAs into one row."""
+    tl = _cta_timeline([(i * 1_000, 1_000, 0, 1) for i in range(30)])
+    panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert panel.folded is False and panel.panel_cta is not None
+    assert 0 < panel.panel_cta < 29  # warm-up and tail waves are excluded
+    assert panel.cta_count == 1
+    assert len(panel.rows) == 1 and panel.rows[0].startswith("W00")
+    assert "CTA 1+" not in panel.rows[0] and "CTA 1+" not in panel.title
+    assert f"CTA {panel.panel_cta}" in panel.title
+    assert f"steady-state CTA {panel.panel_cta} of 30 on this SM" in panel.x_label
+
+
+def test_panel_c_two_true_concurrent_ctas_still_fold_one_summary_row_each():
+    """per_cta_summary requires at least two genuinely concurrent CTAs."""
+    tl = _cta_timeline([(0, 1_000, 0, 16), (0, 1_000, 0, 16)])
+    panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert panel.folded is True and panel.folded_mode == "per_cta"
+    assert panel.rows == ("CTA 0", "CTA 1")
+    assert "2 concurrent CTAs" in panel.title

@@ -1185,8 +1185,16 @@ class _Call:
             else _choose_display_gpu(keys, hardware_rows)
         )
         hw_aligned, hw_block = hardware_rows[chosen]
-        if hw_aligned is None and self.hardware != HardwareMode.OFF:
-            return self._refuse_figure_without_hardware(chosen, hw_block)
+        if self.hardware != HardwareMode.OFF and not figure.has_panel_a_curves(
+            hw_aligned, platform
+        ):
+            block = hw_block if hw_aligned is None else {
+                **hw_block,
+                "why": hw_block.get("why")
+                or "no aligned curve survives Panel A's display filters (clock-only or "
+                "near-zero link samples)",
+            }
+            return self._refuse_figure_without_hardware(chosen, block)
         power_aligned, power_block = (power_rows or {}).get(chosen, (None, {}))
         hardware_alignment_note: str | None = None
         if hw_aligned is not None and hw_block.get("alignment_confidence") == "low":

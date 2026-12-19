@@ -220,26 +220,54 @@ def _cache_chosen() -> None:
 def _concurrent_cta_summary(on_sm: np.ndarray, places: int) -> bool:
     """Whether Panel C may summarise one row per CTA: only CTAs that all run at once.
 
-    Several waves on one SM, or more CTAs than there are rows for, are drawn as one
-    representative CTA's real warps instead: a packed row hides which warp did what.
+    One CTA is not a concurrency summary - its real warps are the whole picture. Several
+    waves on one SM, or more CTAs than there are rows for, are drawn as one representative
+    CTA's real warps instead: a packed row hides which warp did what.
     """
-    return places == len(on_sm) and 0 < len(on_sm) <= PANEL_C_PER_CTA_MAX
+    return places == len(on_sm) and 2 <= len(on_sm) <= PANEL_C_PER_CTA_MAX
 
 
-def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> int:
-    """The CTA Panel C unfolds when the SM ran too many warps to draw them all.
+def _cta_waves(on_sm: np.ndarray, order: Sequence[int]) -> list[list[int]]:
+    """The SM's CTAs in concurrency waves: a wave ends once the next CTA starts after
+    every CTA of that wave has finished, so a wave is what really ran at once."""
+    waves: list[list[int]] = []
+    wave_end = -math.inf
+    for i in order:
+        start, end = float(on_sm["start"][i]), float(on_sm["end"][i])
+        if waves and start < wave_end:
+            waves[-1].append(i)
+            wave_end = max(wave_end, end)
+        else:
+            waves.append([i])
+            wave_end = end
+    return waves
+
+
+def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, str]:
+    """The CTA Panel C unfolds when the SM ran too many warps to draw them all, and why.
 
     Panel D's CTA when it ran on this SM, so the two panels agree; otherwise the
-    median-duration CTA of the steady state, because the first and last CTAs of a
+    median-duration CTA of the steady state, because the first and last waves of a
     persistent loop are its warm-up and its tail rather than the work it repeats.
+    With fewer than three waves there is no interior steady state to claim, so the
+    reason says median-duration CTA instead.
     """
     order = sorted(
         range(len(on_sm)),
         key=lambda i: (float(on_sm["start"][i]), float(on_sm["end"][i]), int(on_sm["cta"][i])),
     )
     if zoom_cta is not None and int(zoom_cta) in {int(on_sm["cta"][i]) for i in order}:
-        return int(zoom_cta)
-    steady = order[1:-1] if len(order) >= 3 else order
+        return int(zoom_cta), "selected CTA"
+    waves = _cta_waves(on_sm, order)
+    if len(waves) >= 3:
+        steady = [i for wave in waves[1:-1] for i in wave]
+        reason = "steady-state CTA"
+    elif len(waves) == 2:
+        steady = waves[0]
+        reason = "median-duration CTA"
+    else:
+        steady = order
+        reason = "median-duration CTA"
     by_duration = sorted(
         steady,
         key=lambda i: (
@@ -248,15 +276,24 @@ def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> int:
             int(on_sm["cta"][i]),
         ),
     )
-    return int(on_sm["cta"][by_duration[len(by_duration) // 2]])
+    return int(on_sm["cta"][by_duration[len(by_duration) // 2]]), reason
 
 
 def _panel_c_single_cta(
     on_sm: np.ndarray, places: int, n: int, zoom_cta: int | None
-) -> int | None:
-    """The one CTA Panel C draws warp by warp, or None when it draws the whole SM."""
+) -> tuple[int | None, str | None]:
+    """The one CTA Panel C draws warp by warp and why, or `(None, None)` for the whole SM.
+
+    More CTAs than concurrent places means several waves, and several waves share rows:
+    that is decided before the row budget, so thirty serial one-warp CTAs are never
+    packed into one row just because thirty rows would have fit.
+    """
+    if len(on_sm) <= 1:
+        return None, None
+    if len(on_sm) > places:
+        return _representative_cta(on_sm, zoom_cta)
     if places * n <= PANEL_C_FOLD_THRESHOLD or _concurrent_cta_summary(on_sm, places):
-        return None
+        return None, None
     return _representative_cta(on_sm, zoom_cta)
 
 
@@ -273,12 +310,16 @@ def _measure_plot_width_px(
     place = _places(on_sm["start"], on_sm["end"])
     places = int(place.max()) + 1
     n = timeline.warps_per_cta
-    single = _panel_c_single_cta(on_sm, places, n, None)
+    single, _ = _panel_c_single_cta(on_sm, places, n, None)
     if single is not None:
         on_sm = on_sm[on_sm["cta"] == single]
         place = _places(on_sm["start"], on_sm["end"])
         places = int(place.max()) + 1 if len(place) else 0
-    if single is None and places * n > PANEL_C_FOLD_THRESHOLD:
+    if (
+        single is None
+        and places * n > PANEL_C_FOLD_THRESHOLD
+        and _concurrent_cta_summary(on_sm, places)
+    ):
         max_cta_id = int(on_sm["cta"].max())
         max_lbl = max(len(f"CTA {max_cta_id}"), 10)
     else:
@@ -352,6 +393,18 @@ def multi_gpu_layout(
         skew_ratio, stagger, shared_clock, shown_lbl, fast_lbl, slow_lbl, sm_count,
         min(waits) if waits else 0.0, max(waits) if waits else 0.0,
     )
+
+
+def has_panel_a_curves(hardware: np.ndarray | None, platform: Any = None) -> bool:
+    """Whether Panel A would draw at least one curve, by the renderer's own selection.
+
+    An aligned array is not yet a picture: clock-only columns, all-non-finite columns and
+    link curves whose peak is below the display floor are dropped when Panel A is prepared,
+    and a figure whose Panel A is empty reads like a measurement that saw no hardware
+    activity. A caller that refuses such a figure asks this, not `hardware is None`.
+    """
+    curves = getattr(platform, "curves", ()) or ()
+    return bool(_prepare_hardware_curves(hardware, curves))
 
 
 def write(
@@ -635,6 +688,7 @@ def layout(
                 timeline, probe, ctas, rep_sm, window,
                 zoom_span=zoom_span, zoom_cta=zoom_cta, zoom_omitted_reason=zoom_omitted_reason,
                 async_analysis=sm_analysis,
+                zoom_reason=zoom_info[2] if zoom_info is not None else None,
             )
         )
     if zoom_info is not None:
@@ -663,6 +717,7 @@ def _one_sm(
     zoom_cta: int | None = None,
     zoom_omitted_reason: str | None = None,
     async_analysis: "_AsyncAnalysis | None" = None,
+    zoom_reason: str | None = None,
 ) -> Panel:
     """Panel C: every warp on a representative SM, one real CTA, or concurrent CTA rows."""
     on_sm = ctas[ctas["sm"] == sm]
@@ -670,12 +725,16 @@ def _one_sm(
     n = timeline.warps_per_cta
     places = int(place.max()) + 1 if len(place) else 0
     n_ctas_on_sm = int(len(on_sm))
-    representative = _panel_c_single_cta(on_sm, places, n, zoom_cta)
+    representative, rep_reason = _panel_c_single_cta(on_sm, places, n, zoom_cta)
     if representative is not None:
         on_sm = on_sm[on_sm["cta"] == representative]
         place = _places(on_sm["start"], on_sm["end"])
         places = int(place.max()) + 1 if len(place) else 0
-    folded = representative is None and places * n > PANEL_C_FOLD_THRESHOLD
+    folded = (
+        representative is None
+        and places * n > PANEL_C_FOLD_THRESHOLD
+        and _concurrent_cta_summary(on_sm, places)
+    )
 
     if folded:
         detail_note = "; detail in Panel D" if zoom_span is not None else ""
@@ -817,9 +876,16 @@ def _one_sm(
         if zoom_span is not None
         else "Full-kernel time (µs) from first warp start"
     )
-    if representative is not None:
+    if representative is not None and n_ctas_on_sm > 1:
+        # Panel D's own reason when it picked this CTA: a peak-wait or warm-up CTA is not
+        # a steady-state one, and the two panels must not name the same CTA differently.
+        why = (
+            zoom_reason
+            if zoom_reason and zoom_cta is not None and representative == zoom_cta
+            else (rep_reason or "selected CTA")
+        )
         x_label += (
-            f"; steady-state CTA {representative} of {n_ctas_on_sm} on this SM, "
+            f"; {why} {representative} of {n_ctas_on_sm} on this SM, "
             "the other CTAs are not drawn"
         )
     return Panel(

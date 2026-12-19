@@ -57,8 +57,10 @@ def test_ctas_at_the_same_time_on_one_sm_get_rows_of_their_own():
     place = figure._places(np.array([0.0, 0.0, 300.0]), np.array([300.0, 100.0, 500.0]))
     assert list(place) == [0, 1, 0]
     panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[1]
-    assert panel.rows == ("CTA 1+ · W00 · unobserved", "CTA 2 · W00 · unobserved")
-    assert panel.unobserved_rows == frozenset({0, 1})
+    assert panel.panel_cta == 1 and panel.cta_count == 1
+    assert panel.rows == ("W00 · unobserved",)
+    assert panel.unobserved_rows == frozenset({0})
+    assert "median-duration CTA 1 of 3 on this SM" in panel.x_label
 
 
 def test_every_sm_has_a_row_with_its_ctas():
@@ -827,6 +829,9 @@ def test_panel_d_multi_cta_selects_peak_wait_or_p50_cta():
     assert len(panels_wait) == 3
     assert panels_wait[2].zoom_cta == 3
     assert "peak-wait CTA" in panels_wait[2].title
+    assert panels_wait[1].panel_cta == 3
+    assert "peak-wait CTA 3 of 5" in panels_wait[1].x_label
+    assert "steady-state CTA" not in panels_wait[1].x_label
 
     # Without waits -> Panel D picks median-duration CTA 2 ("steady-state p50 CTA").
     tl_clean = _multi_cta_tl(inject_wait_on_cta=None)
@@ -834,6 +839,8 @@ def test_panel_d_multi_cta_selects_peak_wait_or_p50_cta():
     assert len(panels_clean) == 3
     assert panels_clean[2].zoom_cta == 2
     assert "p50 CTA" in panels_clean[2].title
+    assert panels_clean[1].panel_cta == 2
+    assert "steady-state p50 CTA 2 of 5" in panels_clean[1].x_label
 
 
 def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(tmp_path):
@@ -2576,7 +2583,14 @@ def test_async_depth_requires_strict_per_slot_bijection_matching_decode():
     }
     tl_mix = decode.timeline_of(make(mixed, 4), 2, PLAN)
     pc_mix = figure.layout(tl_mix, PROBE, Selection((0,), (0,)))[1]
-    all_segs = [seg for s in pc_mix.async_strips for seg in s.segments]
+    assert pc_mix.panel_cta == 0 and pc_mix.cta_count == 1
+    assert all(s.segments == () for s in pc_mix.async_strips)
+    ctas_mix = figure.cta_spans(tl_mix)
+    win_mix = (
+        float(tl_mix.warps["start"].min()) / 1e3, float(tl_mix.warps["end"].max()) / 1e3
+    )
+    pc_mix_valid = figure._one_sm(tl_mix, PROBE, ctas_mix, 0, win_mix, zoom_cta=1)
+    all_segs = [seg for s in pc_mix_valid.async_strips for seg in s.segments]
     assert all_segs
     assert all(s0 >= 2.0 for s0, _s1, _d in all_segs)
 
@@ -4574,7 +4588,17 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
         PLAN,
     )
     pc_intra = figure.layout(tl_intra, PROBE, Selection((0,), (0,)), sm_count=1)[1]
-    assert pc_intra.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
+    assert pc_intra.panel_cta == 1  # steady interior wave carries the causal violation
+    assert pc_intra.async_rail_spans == ()
+    assert all(s.segments == () for s in pc_intra.async_strips)
+    ctas_intra = figure.cta_spans(tl_intra)
+    win_intra = (
+        float(tl_intra.warps["start"].min()) / 1e3, float(tl_intra.warps["end"].max()) / 1e3
+    )
+    pc_intra_v0 = figure._one_sm(tl_intra, PROBE, ctas_intra, 0, win_intra, zoom_cta=0)
+    pc_intra_v2 = figure._one_sm(tl_intra, PROBE, ctas_intra, 0, win_intra, zoom_cta=2)
+    assert pc_intra_v0.async_rail_spans == ((0, 0.0, 1.0),)
+    assert pc_intra_v2.async_rail_spans == ((0, 2.0, 3.0),)
 
     segs_lane: dict[int, dict[str, Any]] = {}
     for c in range(17):
@@ -4614,7 +4638,9 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
     cols = figure._region_colours(PROBE.regions)
     exp_d1 = np.asarray(to_rgba(figure._depth_color(1)), dtype=np.float64)
     for pnl, exp_ivs in (
-        (pc_intra, [(0.1, 0.4), (2.1, 2.4)]), (pc_valid, [(0.1, 0.4)])
+        (pc_intra_v0, [(0.1, 0.4)]),
+        (pc_intra_v2, [(2.1, 2.4)]),
+        (pc_valid, [(0.1, 0.4)]),
     ):
         fig = Figure(figsize=(8, 3), dpi=100)
         ax = fig.add_subplot(111)
@@ -4766,7 +4792,7 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
     assert all(not by_r[w].pure_async and by_r[w].max_depth == 2 for w in (0, 1))
     assert pc_ok.async_rail_spans == ((0, 0.0, 1.0), (1, 0.0, 1.0))
 
-    # Mixed CTA 0 (warp-local: W0 & W1) + CTA 1 (CTA-shared: W0 -> W1) in the same figure
+    # Sequential CTA 0 + CTA 1 on SM 0: Panel C unfolds the representative CTA 0 only
     segs_mix = {
         0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
             "records": [(100, iss, 0), (150, w_beg, 0), (250, w_end, 0)]},
@@ -4779,8 +4805,9 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
     }
     tl_mix = decode.timeline_of(make(segs_mix, 4), 2, PLAN)
     pc_mix = figure.layout(tl_mix, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_mix.panel_cta == 0 and pc_mix.cta_count == 1
     assert {s.row: s.max_depth for s in pc_mix.async_strips} == {0: 1, 1: 1}
-    assert pc_mix.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0), (1, 0.0, 1.0))
+    assert pc_mix.async_rail_spans == ((0, 0.0, 1.0), (1, 0.0, 1.0))
 
     # Crossed-slot mismatch & same-warp issue inside [wait_start, wait_end] both rejected cleanly
     for bad_segs in (

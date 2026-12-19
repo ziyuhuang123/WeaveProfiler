@@ -215,13 +215,16 @@ def _analyze_async_ops(
         sub_i = iss_arr[keep_i]
         sub_i = sub_i[np.lexsort((sub_i["time"], sub_i["slot"], sub_i["segment"] // wpc))]
 
+        # Pairing and causality stay in the raw ns the records were decoded in, the same
+        # unit and the same jitter slack decode's statistics use: converting to µs first
+        # splits a pair that sits exactly on the 64 ns boundary between the two answers.
         issues_by_cs: dict[tuple[int, int], list[tuple[int, float]]] = {}
         issue_slots_by_cta: dict[int, dict[int, int]] = {}
         for seg, t_ns, slot in zip(
             sub_i["segment"].tolist(), sub_i["time"].tolist(), sub_i["slot"].tolist(), strict=True
         ):
-            t_us, seg_i, cta, slot_i = float(t_ns) / 1e3, int(seg), int(seg) // wpc, int(slot)
-            issues_by_cs.setdefault((cta, slot_i), []).append((seg_i, t_us))
+            seg_i, cta, slot_i = int(seg), int(seg) // wpc, int(slot)
+            issues_by_cs.setdefault((cta, slot_i), []).append((seg_i, float(t_ns)))
             sc_i = issue_slots_by_cta.setdefault(cta, {})
             sc_i[slot_i] = sc_i.get(slot_i, 0) + 1
 
@@ -239,7 +242,7 @@ def _analyze_async_ops(
             ):
                 cta, seg_i, slot_i = int(seg) // wpc, int(seg), int(slot)
                 waits_by_cws.setdefault((cta, seg_i, slot_i), []).append(
-                    (float(s_ns) / 1e3, float(e_ns) / 1e3)
+                    (float(s_ns), float(e_ns))
                 )
                 ws_map = wait_slots_by_cta_seg.setdefault(cta, {}).setdefault(seg_i, {})
                 ws_map[slot_i] = ws_map.get(slot_i, 0) + 1
@@ -263,7 +266,7 @@ def _analyze_async_ops(
                 for k, (ws, we) in enumerate(wlist):
                     if k >= len(ilist) or not async_pair_causal(
                         ilist[k][1], ws, we, wseg == ilist[k][0],
-                        jitter_ns=CROSS_WARP_JITTER_NS / 1e3,
+                        jitter_ns=CROSS_WARP_JITTER_NS,
                     ):
                         causal_bad.add(cta)
                         break
@@ -276,19 +279,19 @@ def _analyze_async_ops(
             for (cta, wseg, slot), wlist in waits_by_cws.items():
                 if cta in local_ctas:
                     for k, (_ws, we) in enumerate(wlist):
-                        cons_local[(cta, wseg, slot, k)] = we
+                        cons_local[(cta, wseg, slot, k)] = we / 1e3
                     continue
                 if cta not in valid_ctas or (cta, slot) not in issues_by_cs:
                     continue
                 ilist = issues_by_cs[(cta, slot)]
                 for k, (_ws, we) in enumerate(wlist):
                     pseg, _i_t = ilist[k]
-                    key, is_cross = (cta, slot, k), (wseg != pseg)
+                    key, is_cross, we_us = (cta, slot, k), (wseg != pseg), we / 1e3
                     if (prev := cons_info.get(key)) is None:
-                        cons_info[key] = (we, is_cross, {wseg % wpc})
+                        cons_info[key] = (we_us, is_cross, {wseg % wpc})
                     else:
                         prev[2].add(wseg % wpc)
-                        cons_info[key] = (max(prev[0], we), prev[1] or is_cross, prev[2])
+                        cons_info[key] = (max(prev[0], we_us), prev[1] or is_cross, prev[2])
 
         loc_rank: dict[tuple[int, int, int], int] = {}
         for (cta, slot), ilist in issues_by_cs.items():
@@ -315,7 +318,7 @@ def _analyze_async_ops(
                     invalid_any.add(cta)
                     invalid_local.setdefault(cta, set()).add(pw)
                 paired_all.append(_PairedIssue(
-                    op_ref, cta, pseg, i_t,
+                    op_ref, cta, pseg, i_t / 1e3,
                     info[0] if info is not None else None,
                     info[1] if info is not None else False,
                     pw, tuple(sorted(info[2])) if info is not None else (),
