@@ -20,7 +20,7 @@ L3 Capability package converting decoded `Timeline` and aligned `CaptureData` in
 
 ## Overview Figure Contracts (`figure.py`)
 
-- **Pure layout vs rendering**: keep `layout()` pure-data (tested without drawing) and `write()` at 200 DPI across four panels plus a bottom hardware summary card:
+- **Pure layout vs rendering**: keep `layout()` pure-data (tested without drawing) and `write()` at 260 DPI across four panels plus a bottom hardware summary card:
   - Panel A: aligned hardware utilization curves (never synthesize curves when hardware samples are absent or unaligned).
   - Panel B: all-SM stage waterfall (`PANEL_B_IMG_W = 2000`) with white horizontal per-SM row separators (and slightly wider tick-group breaks) rendered above the raster so dense multi-SM plots keep every physical SM visually distinct while preserving `panel.raster.shape == (n_sms, PANEL_B_IMG_W, 3)`.
   - Panel C: representative SM timeline across three explicit regimes:

@@ -739,7 +739,8 @@ def align_power(
     capture_window_mono_ns: tuple[int, int] | None = None, sampling_complete: bool = True,
     truncated: bool = False, sampling_error: str | None = None,
     timeline_last_ns: float | None = None, max_query_ns: int = POWER_MAX_QUERY_NS,
-    align_limit_pct: float = ALIGN_LIMIT_PCT,
+    align_limit_pct: float = ALIGN_LIMIT_PCT, gpu_uuid: str | None = None,
+    sensor_kind: str | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """Align board-power samples to the kernel window with verified in-window sensor refreshes."""
     safe_iv = (
@@ -754,6 +755,12 @@ def align_power(
         "sampling_complete": bool(sampling_complete), "truncated": bool(truncated),
         "max_query_ns": max_q, "align_limit_pct": lim_pct, "min_refresh_ns": min_ref,
     }
+    if gpu_uuid is not None:
+        block["gpu_uuid"] = gpu_uuid
+    if sensor_kind:
+        block["sensor_kind"] = sensor_kind
+    if window_ns is not None:
+        block["kernel_window_ns"] = [int(window_ns[0]), int(window_ns[1])]
     if sampling_error:
         block["thread_error"] = sampling_error
     if not sampling_complete or truncated:
@@ -850,15 +857,17 @@ def align_power(
         why = "no power curve: <2 verified sensor refreshes inside kernel window"
         return None, block | {"samples_in_window": 0, "why": why}
     kept = np.zeros(
-        len(verified), dtype=[("time", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8")]
+        len(order), dtype=[("time", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8")]
     )
     kept["time"], kept["power_w"], kept["power_limit_w"] = (
-        t_ns[verified], power_w[verified], limit_w[verified],
+        t_ns[order], power_w[order], limit_w[order],
     )
     block.update(
-        available=True, alignment_confidence="ok", limit_kind=_limit_kind_of(codes[verified]),
-        samples_in_window=int(len(verified)),
-        accepted_sample_indices=[int(i) for i in verified.tolist()],
+        available=True, alignment_confidence="ok", limit_kind=_limit_kind_of(codes[order]),
+        samples_in_window=int(len(order)), verified_refreshes=int(len(verified)),
+        verified_refresh_indices=[int(i) for i in verified.tolist()],
+        accepted_sample_indices=[int(i) for i in order.tolist()],
+        first_verified_ns=int(t_ns[verified[0]]),
         first_sample_ns=int(kept["time"][0]), last_sample_ns=int(kept["time"][-1]),
     )
     return kept, block

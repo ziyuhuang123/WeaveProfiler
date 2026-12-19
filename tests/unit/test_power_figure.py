@@ -72,6 +72,18 @@ def test_figure_write_draws_both_clock_and_power_strips_zoom_low_limit_and_turbo
     assert info["power_ylim"][1] > 1140.0 and info["power_patches"] >= 3
     assert info["panel_a_ylim"] is not None and info["panel_a_ylim"][1] >= 103.0
 
+    # Pre-refresh cached readings before `first_verified_ns` must not pollute card peak/mean!
+    pre_plotted = (
+        np.array([5.0, 30.0, 130.0]),
+        np.array([1500.0, 600.0, 700.0]),
+        np.array([1100.0, 1100.0, 1100.0]),
+    )
+    card_item = figure._prepare_power_card_item(
+        pre_plotted, {"first_verified_ns": 30_000}, span=(0.0, 230.0)
+    )
+    assert card_item is not None and card_item.peak == pytest.approx(700.0)
+    assert card_item.mean == pytest.approx(650.0)
+
 
 def test_short_kernel_omits_power_strip_and_renders_honest_run_power_in_card(tmp_path: Path):
     pytest.importorskip("matplotlib")
@@ -277,8 +289,8 @@ def test_power_json_standalone_replay_preserves_query_ns_timeline_last_and_multi
 
     ra = _run_two_gpus("exp_a", q_130_ns=6_000_000, q_155_ns=1_000, last_ns=199_999_000)
     rb = _run_two_gpus("exp_b", q_130_ns=1_000, q_155_ns=6_000_000, last_ns=200_001_000)
-    assert list(ra["0"][0]["time"]) == [30_000_000, 155_000_000]
-    assert list(rb["0"][0]["time"]) == [30_000_000, 130_000_000]
+    assert list(ra["0"][0]["time"]) == [10_000_000, 30_000_000, 155_000_000, 180_000_000]
+    assert list(rb["0"][0]["time"]) == [10_000_000, 30_000_000, 130_000_000, 180_000_000]
     # P1-04A: q_end = 199_999_800 ns rejected when timeline_last_ns=199.999ms, accepted at 200.001ms
     assert ra["1"][0] is None and rb["1"][0] is not None
 

@@ -100,7 +100,7 @@ def test_align_power_rejects_single_refresh_constant_cache_and_query_interval_ov
     )
     assert a_t is None
 
-    # Valid >=2 refreshes returns ONLY the independent refresh anchors (no oversampling bias)
+    # Valid >=2 refreshes keeps full in-window curve without left/right holes + records anchors
     ok_rows = _rows([
         (5_000_000, 600.0, 1100.0, 1, 1), (30_000_000, 900.0, 1100.0, 1, 1),
         (50_000_000, 900.0, 1100.0, 1, 1), (90_000_000, 900.0, 1100.0, 1, 1),
@@ -112,8 +112,8 @@ def test_align_power_rejects_single_refresh_constant_cache_and_query_interval_ov
         min_refresh_ns=MIN_REF,
     )
     assert aligned is not None and blk["available"] is True and blk["sensor_kind"] == "instant"
-    assert aligned["power_w"].tolist() == pytest.approx([900.0, 1100.0])
-    assert blk["accepted_sample_indices"] == [1, 4] and blk["polled_samples_in_window"] == 5
+    assert aligned["power_w"].tolist() == pytest.approx([600.0, 900.0, 900.0, 900.0, 1100.0])
+    assert blk["verified_refresh_indices"] == [1, 4] and blk["polled_samples_in_window"] == 5
 
     # P1-02A/B: stripping query_ns or passing min_refresh_ns<=0 cannot bypass certification
     no_q = tight[["mono_ns", "unix_ns", "power_w", "sensor_code"]].copy()
