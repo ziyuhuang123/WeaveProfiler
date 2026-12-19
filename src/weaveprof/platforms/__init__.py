@@ -10,10 +10,11 @@ import os
 from importlib import resources
 from pathlib import Path
 
+from weaveprof.platforms.ascend import Ascend
 from weaveprof.platforms.base import Detection, Platform, Tool, Vendor
 from weaveprof.platforms.nvidia import Nvidia
 
-VENDORS: tuple[Vendor, ...] = (Nvidia(),)
+VENDORS: tuple[Vendor, ...] = (Nvidia(), Ascend())
 PLATFORM_FILE_ENV = "WEAVEPROF_PLATFORM_FILE"
 
 

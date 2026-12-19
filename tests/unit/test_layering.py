@@ -32,7 +32,7 @@ SPECIFIC_NAMES = re.compile(
     r"cuda|cupti|cuobjdump|nvidia|nvcc|nvdisasm|nsys|h20|b300|sm_90|hgmma|qgmma|tree.?sitter"
     r"|triton|cutedsl|rocm|rocprof|mi308|\b(amd|hip|ptx|sass)\b"
     # `ascend(?!ing)` keeps the English participle ("ascending order") out of the ban.
-    r"|ascend(?!ing)|\bcann\b|msprof|npu.?smi|dav.?c220|\b910b|aicore|bisheng|aclrt",
+    r"|ascend(?!ing)|\bcann\b|msprof|npu.?smi|dav.?c220|\b910b|aicore|bisheng|aclrt|\bcce\b",
     re.IGNORECASE,
 )
 

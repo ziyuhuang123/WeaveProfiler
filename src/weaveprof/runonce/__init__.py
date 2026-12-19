@@ -409,6 +409,33 @@ def c_compiler() -> str | None:
     return None
 
 
+_ACL_SOURCE = Path(__file__).with_name("wp_runonce_acl.c")
+
+
+def _build_acl(lib_dir: Path) -> Path:
+    """Compile the ACL core (dlopen-based, no vendor headers) into `lib_dir`."""
+    digest = hashlib.sha256(_ACL_SOURCE.read_bytes()).hexdigest()[:16]
+    target = lib_dir / f"libwp_runonce-acl-{digest}.so"
+    if target.exists():
+        return target
+    compiler = c_compiler()
+    if compiler is None:
+        raise RunOnceError(
+            "cannot compile the ACL helper core: no C compiler (CC, cc or gcc) on PATH"
+        )
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    partial = lib_dir / f".{target.name}.{os.getpid()}"
+    command = [compiler, "-O2", "-std=gnu99", "-shared", "-fPIC", str(_ACL_SOURCE)]
+    done = subprocess.run(command + ["-o", str(partial), "-ldl"], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RunOnceError(f"cannot compile the ACL helper core: {done.stderr.strip()[-2000:]}")
+    os.replace(partial, target)
+    return target
+
+
+_BACKEND_BUILDERS["acl"] = _build_acl
+
+
 def _cuda_targets() -> tuple[str, ...]:
     """CUDA toolkit target subdirectories ordered for the current CPU architecture."""
     machine = platform.machine().lower()

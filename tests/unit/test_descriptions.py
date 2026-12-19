@@ -17,7 +17,7 @@ from weaveprof import frontends, hosts, platforms, runonce
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.hosts.base import SKILL
-from weaveprof.platforms import nvidia
+from weaveprof.platforms import ascend, nvidia
 
 
 def test_builtin_device_descriptions_load_and_name_their_vendor():
@@ -117,7 +117,7 @@ def test_unknown_device_and_vendor_say_what_is_wrong():
     with pytest.raises(ValueError, match="no device description named 'nonexistent_gpu'"):
         platforms.load("nonexistent_gpu")
     orphan = platforms.load("h20").model_copy(update={"name": "X1", "vendor": "acme"})
-    with pytest.raises(ValueError, match="names vendor 'acme'; known: \\['nvidia'\\]"):
+    with pytest.raises(ValueError, match="names vendor 'acme'; known: \\['ascend', 'nvidia'\\]"):
         platforms.vendor_of(orphan)
 
 
@@ -157,7 +157,7 @@ def printed(monkeypatch):
     def set_up(answers: dict[str, str | None]):
         asked = []
 
-        def ask(command):
+        def ask(command, **kwargs):
             asked.append(list(command))
             if list(command[1:]) == ["--version"]:
                 return answers.get(Path(command[0]).name)
@@ -167,7 +167,9 @@ def printed(monkeypatch):
             return f"/usr/local/bin/{name}" if name in answers else None
 
         monkeypatch.setattr(nvidia, "_ask", ask)
+        monkeypatch.setattr(ascend, "_ask", ask)
         monkeypatch.setattr(nvidia.shutil, "which", which)
+        monkeypatch.delenv("ASCEND_TOOLKIT_HOME", raising=False)
         return asked
 
     return set_up
@@ -195,7 +197,7 @@ def test_a_machine_without_the_vendors_listing_has_no_device_of_it(printed):
     found = platforms.detect()
     assert (found.platform, found.gpus) == (None, ())
     assert "not on PATH" in found.why
-    assert found.known == ("B200", "B300", "H20")
+    assert found.known == ("910B1", "B200", "B300", "H20")
 
 
 def test_a_listing_that_does_not_answer_in_time_counts_as_no_device(monkeypatch):

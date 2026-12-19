@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -561,10 +562,11 @@ def test_what_the_key_proves_is_written_down_where_it_is_made():
     assert "keyed hash" in seal.KEY_IS_SYMMETRIC
 
 
-def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
-    """`_engine_hash()` hashes not only `.py` modules but also `.cuh`, `.c` and `.json`
-    assets under the package (excluding `__pycache__`), so changing recorder code,
-    runtime helpers or platform calibration files changes the engine hash."""
+def test_engine_hash_covers_every_executable_and_compiled_source_suffix(tmp_path):
+    """`_engine_hash()` hashes not only `.py` modules but every suffix the engine ships
+    executable or compiled source in (`.cuh`, `.h`, `.hpp`, `.c`, `.cpp`) plus `.json`
+    calibration data (excluding `__pycache__`), so changing any recorder header, any
+    runtime helper core or any platform description changes the engine hash."""
     real_hash = seal._engine_hash()
     assert real_hash.startswith("sha256:") and len(real_hash) == len("sha256:") + 64
 
@@ -575,14 +577,20 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
     (pkg / "platforms").mkdir()
     py_file = pkg / "mod.py"
     cuh_file = pkg / "recorders" / "rec.cuh"
+    h_file = pkg / "recorders" / "rec.h"
+    hpp_file = pkg / "recorders" / "rec.hpp"
     c_file = pkg / "runonce" / "helper.c"
+    cpp_file = pkg / "runonce" / "helper.cpp"
     json_file = pkg / "platforms" / "gpu.json"
     cache_file = pkg / "__pycache__" / "mod.cpython-312.pyc"
     md_file = pkg / "notes.md"
 
     py_file.write_text("x = 1\n", encoding="utf-8")
     cuh_file.write_text("#define WP 1\n", encoding="utf-8")
+    h_file.write_text("#define WP 1\n", encoding="utf-8")
+    hpp_file.write_text("#define WP 1\n", encoding="utf-8")
     c_file.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+    cpp_file.write_text("int f() { return 0; }\n", encoding="utf-8")
     json_file.write_text('{"warp_size": 32}\n', encoding="utf-8")
     cache_file.write_bytes(b"pyc-v1")
     md_file.write_text("# doc\n", encoding="utf-8")
@@ -594,11 +602,14 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
     md_file.write_text("# updated doc\n", encoding="utf-8")
     assert seal._engine_hash(pkg) == baseline
 
-    # Modifying each tracked asset type (.py, .cuh, .c, .json) must change the hash
+    # Modifying each tracked asset type must change the hash
     for target, mutated in (
         (py_file, "x = 2\n"),
         (cuh_file, "#define WP 2\n"),
+        (h_file, "#define WP 2\n"),
+        (hpp_file, "#define WP 2\n"),
         (c_file, "int f(void) { return 1; }\n"),
+        (cpp_file, "int f() { return 1; }\n"),
         (json_file, '{"warp_size": 64}\n'),
     ):
         original = target.read_text(encoding="utf-8")
@@ -606,3 +617,26 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
         assert seal._engine_hash(pkg) != baseline, f"changing {target.suffix} did not change hash"
         target.write_text(original, encoding="utf-8")
         assert seal._engine_hash(pkg) == baseline
+
+
+def test_the_shipped_ascend_recorder_and_acl_core_are_bound_by_the_engine_hash():
+    """The real assets, not a made-up tree: editing the Ascend recorder header or the
+    ACL run-once core must move the hash a sealed artifact carries."""
+    from weaveprof import runonce
+    from weaveprof.recorders import ascend_c
+
+    package = Path(seal.__file__).resolve().parent
+    header = package / "recorders" / "ascend_c" / ascend_c.HEADER
+    core = Path(runonce.__file__).with_name("wp_runonce_acl.c")
+    assert header.is_file() and core.is_file()
+    assert {header.suffix, core.suffix} <= seal._ENGINE_SUFFIXES
+
+    before = seal._engine_hash()
+    for asset, added in ((header, "\n// sealed-asset probe\n"), (core, "\n/* probe */\n")):
+        original = asset.read_bytes()
+        try:
+            asset.write_bytes(original + added.encode())
+            assert seal._engine_hash() != before, f"{asset.name} is not bound by the engine hash"
+        finally:
+            asset.write_bytes(original)
+    assert seal._engine_hash() == before
