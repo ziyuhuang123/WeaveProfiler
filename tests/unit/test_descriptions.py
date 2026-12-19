@@ -898,3 +898,13 @@ def test_export_select_ignores_unimodal_short_phases_continuous_ramps_and_trims_
 def test_nvidia_ask_timeout_allows_multi_gpu_nsys_enumeration():
     """8-GPU hosts can take >25s for `nsys profile --gpu-metrics-devices=help`."""
     assert nvidia.ASK_TIMEOUT_S >= 60
+
+
+def test_every_vendor_answers_collector_environment_with_an_empty_default():
+    """A vendor whose collector needs no extra variables inherits the protocol's empty
+    mapping, so the launch path never meets a vendor that lacks the call (P2)."""
+    from weaveprof.platforms.base import Vendor
+
+    args = (HardwareMode.DIRECT, False, {}, Path("/tmp/raw"), None)
+    assert Vendor.collector_environment(None, *args) == {}
+    assert nvidia.Nvidia().collector_environment(*args, output_dir=Path("/tmp/out")) == {}

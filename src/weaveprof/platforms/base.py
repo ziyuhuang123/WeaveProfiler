@@ -86,14 +86,15 @@ class Gpu(Strict):
     """One device reported by the vendor's listing.
 
     `processes_seen` only reflects processes visible in the current namespace
-    and does not guarantee the device is idle.
+    and does not guarantee the device is idle. It is None when a real read-only
+    probe cannot uniquely confirm the count, rather than a guessed zero.
     """
 
     index: int
     name: str
     uuid: str
     pci: str
-    processes_seen: int
+    processes_seen: int | None
 
 
 class Tool(Strict):
@@ -147,8 +148,15 @@ class Vendor(Protocol):
         platform: Platform,
         devices: Sequence[tuple[int, str]] = (),
         output_dir: Path | None = None,
+        freq_override_hz: int | None = None,
     ) -> Mapping[str, str]:
-        """Variables the collector child needs beyond the run's own environment."""
+        """Variables the collector child needs beyond the run's own environment.
+
+        The default is an empty mapping: a vendor whose collector needs no extra
+        variables inherits this unchanged, so every vendor answers the same call
+        rather than some lacking the method altogether.
+        """
+        return {}
 
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
         """Visible devices for this run as `(collector_index, uuid)` pairs."""

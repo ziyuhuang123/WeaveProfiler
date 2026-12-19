@@ -443,12 +443,12 @@ def _listing(out_dir: Path) -> dict[str, str]:
     }
 
 
-_ENGINE_SUFFIXES = frozenset({".py", ".cuh", ".hpp", ".c", ".json"})
+_ENGINE_SUFFIXES = frozenset({".py", ".cuh", ".hpp", ".c", ".cpp", ".json"})
 
 
 def _engine_hash(root: Path | None = None) -> str:
-    """One hash over the engine's own assets: every .py, .cuh, .hpp, .c and .json under
-    the package, by sorted relative path.
+    """One hash over the engine's own assets: every .py, .cuh, .hpp, .c, .cpp and .json
+    under the package, by sorted relative path.
 
     The path goes into the hash with the bytes, so moving code or calibration data
     between files changes it even when every byte is still somewhere. Compiled caches

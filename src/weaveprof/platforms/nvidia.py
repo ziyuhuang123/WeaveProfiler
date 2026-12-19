@@ -34,7 +34,15 @@ from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check, HardwareMode
 from weaveprof.model import CaptureData, HardwareData, Instance, Op, PowerData
-from weaveprof.platforms.base import Gpu, HardwareCurve, Platform, PowerSampler, Tool, UnitLimits
+from weaveprof.platforms.base import (
+    Gpu,
+    HardwareCurve,
+    Platform,
+    PowerSampler,
+    Tool,
+    UnitLimits,
+    Vendor,
+)
 
 REPORT = "collect"  # report stem in raw_dir: collect-<hex>.nsys-rep / .sqlite
 SUDO = "/usr/bin/sudo"  # preferred system sudo (avoids wrapper scripts on PATH)
@@ -213,7 +221,7 @@ def _local_tmp_dir() -> str | None:
     return str(local) if local.is_dir() and os.access(local, os.W_OK | os.X_OK) else None
 
 
-class Nvidia:
+class Nvidia(Vendor):
     name = "nvidia"
     runonce_backend = "cuda"
     reference_curves = ("sm_clock_max_mhz",)

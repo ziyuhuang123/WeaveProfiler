@@ -21,7 +21,7 @@ from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_END, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check, HardwareMode
 from weaveprof.model import CaptureData, HardwareData, Instance, Op, PowerData
-from weaveprof.platforms.base import Gpu, Tool
+from weaveprof.platforms.base import Gpu, Tool, Vendor
 
 SMI, ROCPROF, ROCPROF_ENV = "rocm-smi", "rocprofv3", "WEAVEPROF_ROCPROF"
 BUNDLER, OBJDUMP, READELF = ("/opt/rocm/llvm/bin/clang-offload-bundler", "/opt/rocm/llvm/bin/llvm-objdump", "/opt/rocm/llvm/bin/llvm-readelf")
@@ -39,8 +39,10 @@ SIMD_PER_CU = 4
 CLOCK_CURVE, CLOCK_MAX_CURVE = "sm_clock_mhz", "sm_clock_max_mhz"
 DCS_SOURCE = Path(runonce.__file__).with_name("wp_rocm_dcs.cpp")
 DCS_FILE, DCS_INTERVAL_US, DCS_MAX_ROWS, DCS_BUILD_TIMEOUT_S = "wp_dcs.txt", 50, 200_000, 300
+DCS_GLOB, DCS_RETRY_US = "dcs_*.csv", 200
 TOOL_LIB_ENV, HIPCC, ROCM_ROOT = "ROCP_TOOL_LIBRARIES", "hipcc", "/opt/rocm"
 HBM_PEAK_BPS, HW_DEVICES_ENV, ASK_TIMEOUT_S = 3684e9, "WEAVEPROF_HW_DEVICES", 60
+HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
 POWER_INTERVAL_S, POWER_MAX_ROWS = 0.0005, 30_000
 VERSION, WORDS = re.compile(r"\d+(?:\.\d+)+"), re.compile(r"[^0-9A-Za-z]+")
 KERNEL = np.dtype([("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")])
@@ -113,6 +115,84 @@ def _boost_of(platform):
 def _rocm_root():
     return Path(os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or ROCM_ROOT)
 
+def _sclk_mhz(card):
+    """The real CU working clock from the SCLK sensor/sysfs, or None when unreadable.
+
+    GRBM_GUI_ACTIVE is an activity-cycle count: an idle window deflates it and must never
+    be read as a real downclock. The hardware clock setting (hwmon freq1_input labelled
+    sclk, or the current pp_dpm_sclk level) is the authoritative working frequency."""
+    pci = str((card or {}).get("pci") or "").strip().lower()
+    if not pci: return None
+    base = Path("/sys/bus/pci/devices") / pci
+    for hwmon in sorted(base.glob("hwmon/hwmon*")):
+        try:
+            label = hwmon / "freq1_label"
+            if label.is_file() and label.read_text(encoding="ascii").strip().lower() != "sclk": continue
+        except OSError: continue
+        mhz = _read_uint(hwmon / "freq1_input")
+        if mhz: return mhz
+    try: text = (base / "pp_dpm_sclk").read_text(encoding="ascii")
+    except OSError: return None
+    for line in text.splitlines():
+        if "*" in line and (m := re.search(r"(\d+)\s*Mhz", line, re.I)): return float(m.group(1))
+    return None
+
+def _processes_seen(drm_root=None):
+    """Real read-only count of processes per GPU uuid, or None when not uniquely confirmable.
+
+    Parses `rocm-smi --showpidgpus`, whose DRM index is the ordinal of the physical
+    render node: the per-XCC partition nodes (`amdgpu_xcp_*`) share the render-node
+    namespace but are not GPUs, so they are skipped before numbering. When any reported
+    index cannot be resolved to a known card the count is unknown, never a guessed zero."""
+    found, cards = shutil.which(SMI), (_smi_cards() or [])
+    if not found or not cards: return None
+    text = _ask([found, "--showpidgpus"])
+    if not text: return None
+    by_pci = {str(c["pci"]).strip().lower(): c["uuid"] for c in cards}
+    root = Path(drm_root) if drm_root is not None else Path("/sys/class/drm")
+    physical = []
+    for render in root.glob("renderD*"):
+        m = re.fullmatch(r"renderD(\d+)", render.name)
+        if not m: continue
+        try: pci = Path(os.path.realpath(render / "device")).name.lower()
+        except OSError: continue
+        if pci in by_pci: physical.append((int(m.group(1)), by_pci[pci]))
+    drm_uuid = {i: uuid for i, (_, uuid) in enumerate(sorted(physical))}
+    counts, pending, complete = {c["uuid"]: 0 for c in cards}, None, True
+    for line in text.splitlines():
+        if m := re.search(r"PID\s+(\d+)\s+is using", line): pending = int(m.group(1)); continue
+        stripped = line.strip()
+        if pending is not None and stripped and re.fullmatch(r"[0-9\s]+", stripped):
+            for token in stripped.split():
+                uuid = drm_uuid.get(int(token))
+                if uuid is None: complete = False
+                else: counts[uuid] += 1
+            pending = None
+    return counts if complete else None
+
+def _device_ordinal(card, visible, devices):
+    """Visible ordinal of a traced agent's card, or -1 when it cannot be uniquely attributed.
+
+    Never falls back to ordinal 0 for an unknown agent: a dispatch that cannot be bound to
+    a requested device is isolated (-1) so it is never handed another device's work."""
+    if card is None: return -1
+    if visible and card["index"] in visible: return visible.index(card["index"])
+    hits = [j for j, (_, u) in enumerate(devices) if _norm_uuid(u) == _norm_uuid(card["uuid"])]
+    return hits[0] if len(hits) == 1 else -1
+
+def _trace_pid(path):
+    """The real process PID from a rocprofv3 `<pid>_kernel_trace.csv` filename, or -1."""
+    m = re.match(r"(\d+)_", Path(path).name)
+    return int(m.group(1)) if m else -1
+
+def _dcs_frequency(env, platform, freq_override_hz=None):
+    for candidate in (freq_override_hz, env.get(HW_FREQ_ENV), platform.metric_frequency_hz):
+        try:
+            value = int(candidate)
+            if value > 0: return value
+        except (TypeError, ValueError): continue
+    return platform.metric_frequency_hz
+
 def _dcs_library():
     """Build the periodic device-counter tool once per source revision, or None if it cannot be.
 
@@ -157,24 +237,30 @@ def _dcs_series(path):
     return (names, meta, rows) if names and rows else None
 
 def _dcs_hardware(path, platform, devices, frequency_hz):
-    """The sampled time series as `HardwareData`, or None when the tool left no usable file."""
+    """One device's sampled time series as `HardwareData`, or None when unattributable.
+
+    The series is bound to a requested device strictly by the real PCI/BDF the tool wrote
+    in its header: a PCI that is not a known card is rejected rather than adopted onto the
+    single requested device (P0-2)."""
     parsed = _dcs_series(path)
     if parsed is None or not devices: return None
     names, meta, rows = parsed
     by_pci = {str(c["pci"]).strip().lower(): c for c in (_smi_cards() or [])}
     card = by_pci.get(str(meta.get("pci", "")).strip().lower())
-    wanted = _norm_uuid(card["uuid"] if card else (devices[0][1] if len(devices) == 1 else ""))
+    if card is None: return None  # cannot confirm the sampled device's identity: reject
+    wanted = _norm_uuid(card["uuid"])
     index = next((i for i, u in devices if _norm_uuid(u) == wanted), None)
     if index is None: return None
     cu = int(meta.get("cu") or 0) or platform.compute_units
     xcc = int(meta.get("xcc") or 0) or XCC_PER_DEVICE
     boost = _boost_of(platform)
+    sclk = _sclk_mhz(card)
     curves = tuple(c.name for c in platform.curves)
     cols = curves + ((CLOCK_MAX_CURVE,) if boost else ())
     dtype = np.dtype([("time", "<i8")] + [(n, "<f8") for n in cols])
     table = []
     for begin, end, values in rows:
-        vals = _rates(dict(zip(names, values, strict=False)), end - begin, cu, xcc, boost)
+        vals = _rates(dict(zip(names, values, strict=False)), end - begin, cu, xcc, boost, sclk)
         extra = (float(boost),) if boost else ()
         table.append(((begin + end) // 2, *(vals.get(n, float("nan")) for n in curves), *extra))
     samples = np.array(table, dtype=dtype)
@@ -185,13 +271,36 @@ def _dcs_hardware(path, platform, devices, frequency_hz):
     source = f"rocprofiler-sdk device counting service ({', '.join(names)})"
     return HardwareData(source, hz, {index: samples}, {index: wanted}, missing, resolution="time_series")
 
-class Amd:
+def _dcs_merge(paths, platform, devices, frequency_hz):
+    """Merge the per-device isolated series (`dcs_<pid>_<pci>.csv`) into one HardwareData."""
+    samples, uuids, hzs, sources = {}, {}, [], []
+    for path in paths:
+        hw = _dcs_hardware(path, platform, devices, frequency_hz)
+        if hw is None: continue
+        for index, array in hw.samples.items():
+            # Several processes may each leave their own series for one device: keep every
+            # window in time order instead of letting the last file replace the others.
+            prior = samples.get(index)
+            samples[index] = array if prior is None else np.concatenate((prior, array))
+        uuids.update(hw.uuids)
+        hzs.append(hw.frequency_hz); sources.append(hw.source)
+    if not samples: return None
+    for index, array in samples.items():
+        samples[index] = np.sort(array, order="time", kind="stable")
+    curves = tuple(c.name for c in platform.curves)
+    missing = tuple(n for n in curves if not any(np.isfinite(a[n]).any() for a in samples.values()))
+    hz = max(hzs) if hzs else (frequency_hz if isinstance(frequency_hz, int) and frequency_hz > 0 else platform.metric_frequency_hz)
+    return HardwareData(sources[0], hz, samples, uuids, missing, resolution="time_series")
+
+class Amd(Vendor):
     name, devices_variable, runonce_backend = "amd", "HIP_VISIBLE_DEVICES", "hip"
     environment = ("HIP_", "ROCM_", "HSA_", "GPU_", "WEAVEPROF_HW_", "WEAVEPROF_ROCPROF", "WP_DCS_")
     collector_variables = ("LD_PRELOAD", "ROCPROF_", "ROCPROFV3_", "ROCP_TOOL_LIBRARIES", "WP_DCS_")
     reference_curves = (CLOCK_MAX_CURVE,)
 
-    def gpus(self): return [Gpu(index=c["index"], name=c["name"], uuid=c["uuid"], pci=c["pci"], processes_seen=0) for c in (_smi_cards() or [])]
+    def gpus(self):
+        seen = _processes_seen()
+        return [Gpu(index=c["index"], name=c["name"], uuid=c["uuid"], pci=c["pci"], processes_seen=(seen.get(c["uuid"]) if seen else None)) for c in (_smi_cards() or [])]
 
     def platform_name(self, gpus, descriptions):
         if not gpus:
@@ -238,7 +347,43 @@ class Amd:
     def check_metric_set(self, platform):
         found = _find_rocprof()
         if not found: return {"name": platform.metric_set, "supported": None, "why": f"{ROCPROF} is not on PATH"}
-        return {"name": platform.metric_set, "supported": True, "why": f"{platform.name} per-dispatch PMCs collected by {found}"}
+        # A real read-only probe: the collector must actually list the counters this set
+        # needs. An unanswerable probe is unknown, never a hardcoded True (P1).
+        listed = _ask([found, "--list-avail"])
+        if listed is None: return {"name": platform.metric_set, "supported": None, "why": f"{found} --list-avail did not answer"}
+        available = {line.split(":", 1)[1].strip() for line in listed.splitlines() if line.strip().startswith("Counter_Name") and ":" in line}
+        missing = sorted(set(PMC_COUNTERS) - available)
+        if missing: return {"name": platform.metric_set, "supported": False, "why": f"{found} does not list {', '.join(missing)}"}
+        return {"name": platform.metric_set, "supported": True, "why": f"{platform.name} PMCs listed by {found}"}
+
+    def _dcs_plan(self, mode, trace_only, env, platform, devices, output_dir, freq_override_hz=None):
+        """One-shot DCS sampling plan, or None to fall back to per-dispatch PMCs (P0-6).
+
+        Validates that the tool can be built, that EVERY requested device (including
+        `WEAVEPROF_HW_DEVICES=all`) is coverable by its real PCI, and that output is isolated
+        per process/device. None means the caller must keep `--pmc`: there is never a
+        no-metric hole where `--pmc` is dropped but no DCS environment is armed."""
+        if mode == HardwareMode.OFF or trace_only or output_dir is None or not devices: return None
+        library = _dcs_library()
+        if library is None: return None
+        cards = {c["uuid"]: c for c in (_smi_cards() or [])}
+        pcis = []
+        for _, uuid in devices:
+            card = cards.get(_norm_uuid(uuid))
+            pci = str((card or {}).get("pci") or "").strip().lower()
+            if not pci: return None  # a requested device is not coverable: fall back to PMC
+            pcis.append(pci)
+        frequency = _dcs_frequency(env, platform, freq_override_hz)
+        prior = env.get(TOOL_LIB_ENV)
+        return {
+            TOOL_LIB_ENV: f"{prior}:{library}" if prior else str(library),
+            "WP_DCS_OUT_DIR": str(output_dir),
+            "WP_DCS_PCI": ",".join(pcis),
+            "WP_DCS_INTERVAL_US": str(max(1, 1_000_000 // frequency)),
+            "WP_DCS_RETRY_INTERVAL_US": str(DCS_RETRY_US),
+            "WP_DCS_MAX_ROWS": str(DCS_MAX_ROWS),
+            "WP_DCS_COUNTERS": ",".join(PMC_COUNTERS),
+        }
 
     def collector_command(self, mode, trace_only, env, raw_dir, platform, devices=(), freq_override_hz=None, output_dir=None):
         rocprof = _find_rocprof()
@@ -246,26 +391,13 @@ class Amd:
         dest = output_dir if output_dir is not None else raw_dir
         command = [rocprof, "--kernel-trace", "--mangled-kernels", "--marker-trace", "--selected-regions", "-d", str(dest), "-f", "csv"]
         # Dispatch counting and device counting cannot both own the same agent, so the
-        # periodic tool replaces --pmc whenever it can be built.
-        if mode != HardwareMode.OFF and not trace_only and _dcs_library() is None: command += ["--pmc", *PMC_COUNTERS]
+        # periodic tool replaces --pmc only when the same plan arms it in the environment.
+        if mode != HardwareMode.OFF and not trace_only and self._dcs_plan(mode, trace_only, env, platform, devices, output_dir, freq_override_hz) is None:
+            command += ["--pmc", *PMC_COUNTERS]
         return [*command, "--"]
 
-    def collector_environment(self, mode, trace_only, env, raw_dir, platform, devices=(), output_dir=None):
-        if mode == HardwareMode.OFF or trace_only or output_dir is None or not devices: return {}
-        library = _dcs_library()
-        if library is None: return {}
-        cards = {c["uuid"]: c for c in (_smi_cards() or [])}
-        card = cards.get(_norm_uuid(devices[0][1]))
-        if card is None or not str(card.get("pci") or "").strip(): return {}
-        prior = env.get(TOOL_LIB_ENV)
-        return {
-            TOOL_LIB_ENV: f"{prior}:{library}" if prior else str(library),
-            "WP_DCS_OUT": str(output_dir / DCS_FILE),
-            "WP_DCS_PCI": str(card["pci"]).strip().lower(),
-            "WP_DCS_INTERVAL_US": str(DCS_INTERVAL_US),
-            "WP_DCS_MAX_ROWS": str(DCS_MAX_ROWS),
-            "WP_DCS_COUNTERS": ",".join(PMC_COUNTERS),
-        }
+    def collector_environment(self, mode, trace_only, env, raw_dir, platform, devices=(), output_dir=None, freq_override_hz=None):
+        return self._dcs_plan(mode, trace_only, env, platform, devices, output_dir, freq_override_hz) or {}
 
     def read(self, raw_dir, platform, visible_devices, devices=(), frequency_hz=None, output_dir=None):
         source = output_dir if output_dir is not None else raw_dir
@@ -278,25 +410,28 @@ class Amd:
         by_node = {c["node"]: c for c in cards if c.get("node") is not None}
         tokens = [t.strip() for t in (visible_devices or "").split(",") if t.strip()]
         visible = [int(t) for t in tokens] if tokens and all(t.isdigit() for t in tokens) else []
-        rows = list(_csv_rows(trace_files))
+        # The real process PID comes from the `<pid>_kernel_trace.csv` filename (the kernel
+        # trace itself carries no Process_Id), never from Thread_Id (P0-2).
+        rows = [(file_pid, row) for tf in trace_files for file_pid in (_trace_pid(tf),) for row in _csv_rows([tf])]
         names, index_of, keys, marked = [], {}, [], set()
         kernels = np.zeros(len(rows), KERNEL)
-        for i, row in enumerate(rows):
+        for i, (file_pid, row) in enumerate(rows):
             agent = str(row.get("Agent_Id", "")).strip()
             card = by_node.get(int(re.sub(r"\D", "", agent) or 0))
-            uuid = card["uuid"] if card else (devices[0][1] if len(devices) == 1 else "")
-            if visible and card and card["index"] in visible: ordinal = visible.index(card["index"])
-            elif len(devices) <= 1: ordinal = 0
-            else: ordinal = next((j for j, (_, u) in enumerate(devices) if _norm_uuid(u) == _norm_uuid(uuid)), 0)
+            ordinal = _device_ordinal(card, visible, devices)
+            pid_raw = str(row.get("Process_Id", "")).strip()
+            pid = int(pid_raw) if pid_raw.lstrip("-").isdigit() else file_pid
             sym = str(row.get("Kernel_Name", "")).strip()
             if sym not in index_of: index_of[sym] = len(names); names.append(sym)
             start, end = int(row["Start_Timestamp"]), int(row["End_Timestamp"])
-            kernels[i] = (int(row["Thread_Id"]), ordinal, start, end, index_of[sym])
-            key = (agent, int(row["Dispatch_Id"]), int(row["Correlation_Id"]))
+            kernels[i] = (pid, ordinal, start, end, index_of[sym])
+            key = (agent, int(row["Dispatch_Id"]), int(row["Correlation_Id"]), pid)
             keys.append((*key, start, end)); marked.add(key)
         if len(kernels): kernels = kernels[np.argsort(kernels["start"], kind="stable")]
         counters = sorted(source.rglob("*_counter_collection.csv"))
-        hardware = _dcs_hardware(source / DCS_FILE, platform, devices, frequency_hz)
+        dcs_paths = sorted(source.rglob(DCS_GLOB))
+        if (source / DCS_FILE).is_file(): dcs_paths.append(source / DCS_FILE)
+        hardware = _dcs_merge(dcs_paths, platform, devices, frequency_hz)
         if hardware is None and devices and counters:
             hardware = _hardware(list(_csv_rows(counters)), keys, marked, platform, devices, by_node, frequency_hz)
         return CaptureData("rocprofv3 kernel trace", visible_devices, kernels, tuple(names), tuple(names), hardware, 0, time.time_ns() - time.monotonic_ns())
@@ -354,27 +489,28 @@ def _csv_rows(paths):
         with path.open(newline="", encoding="utf-8", errors="replace") as handle:
             yield from csv.DictReader(handle)
 
-def _rates(counters, duration_ns, cu, xcc, boost):
+def _rates(counters, duration_ns, cu, xcc, boost, sclk_mhz=None):
     """One window's counters as the description's curves.
 
     GRBM accumulates over every XCC, so one CU-cycle is `grbm / xcc`. SQ_BUSY_CU_CYCLES
     accumulates over CUs and gives `sum / cu / gui`; SQ_VALU_MFMA_BUSY_CYCLES accumulates
     over the SIMDs of each CU and needs the extra SIMD_PER_CU divisor (see the burn
-    measurement above). Dividing the same GRBM sum by the window length gives the CU
-    clock in MHz, which is what the effective-throughput curve scales by. HBM bytes
-    follow the vendor's own request-size expressions with the 32-byte read and 64-byte
-    write terms measured at zero on this device: a read is 128 bytes when it is a bubble
-    and 64 otherwise, a write is 64."""
+    measurement above). `grbm / xcc / duration` is an activity-cycle rate, NOT a measured
+    downclock: an idle window deflates it. The real working clock is the SCLK sensor when
+    readable (`sclk_mhz`); the activity rate is only a fallback when no sensor is available.
+    HBM bytes follow the vendor's own request-size expressions: a read is 128 bytes when it
+    is a bubble and 64 otherwise, a write is 64."""
     nan = float("nan")
     grbm, mfma, busy = counters.get("GRBM_GUI_ACTIVE"), counters.get("SQ_VALU_MFMA_BUSY_CYCLES"), counters.get("SQ_BUSY_CU_CYCLES")
     gui = grbm / xcc if grbm is not None and xcc > 0 else None
     ok = gui is not None and gui > 0 and cu > 0 and duration_ns > 0
     tensor = mfma / cu / SIMD_PER_CU / gui * 100.0 if ok and mfma is not None else nan
-    clock = gui * 1000.0 / duration_ns if ok else nan
+    activity_clock = gui * 1000.0 / duration_ns if ok else nan
+    clock = sclk_mhz if sclk_mhz is not None else activity_clock
     read, write, bubble = counters.get("TCC_EA0_RDREQ_sum"), counters.get("TCC_EA0_WRREQ_sum"), counters.get("TCC_BUBBLE_sum")
     traffic_ok = read is not None and write is not None and bubble is not None and duration_ns > 0
     traffic = bubble * 128.0 + (read - bubble) * 64.0 + write * 64.0 if traffic_ok else None
-    effective = tensor * clock / boost if boost and ok and mfma is not None else nan
+    effective = tensor * clock / boost if boost and ok and mfma is not None and clock == clock else nan
     return {
         "tensor_active_pct": tensor,
         "effective_mfma_pct": effective,
@@ -386,7 +522,9 @@ def _rates(counters, duration_ns, cu, xcc, boost):
 def _hardware(rows, dispatch_keys, marked, platform, devices, by_node, frequency_hz):
     entries = {}
     for row in rows:
-        key = (str(row.get("Agent_Id", "")).strip(), int(row.get("Dispatch_Id", -1)), int(row.get("Correlation_Id", -1)))
+        # The dispatch association key carries the process identity (P0-2): two processes
+        # reusing the same (agent, dispatch, correlation) must never share counter rows.
+        key = (str(row.get("Agent_Id", "")).strip(), int(row.get("Dispatch_Id", -1)), int(row.get("Correlation_Id", -1)), int(row.get("Process_Id", -1)))
         if key not in marked: continue
         entry = entries.setdefault(key, {"start": int(row.get("Start_Timestamp", 0)), "end": int(row.get("End_Timestamp", 0)), "c": {}})
         try: entry["c"][str(row.get("Counter_Name", "")).strip()] = float(row["Counter_Value"])
@@ -394,18 +532,22 @@ def _hardware(rows, dispatch_keys, marked, platform, devices, by_node, frequency
     curves = tuple(c.name for c in platform.curves)
     boost = _boost_of(platform)
     cols = curves + ((CLOCK_MAX_CURVE,) if boost else ())
-    dtype = np.dtype([("time", "<i8")] + [(n, "<f8") for n in cols])
+    # Each aggregate carries its own dispatch identity (pid, start, end, dispatch and
+    # correlation id) so alignment can bind it to exactly one dispatch instead of
+    # averaging whatever falls inside the window (P0-4).
+    identity = [("pid", "<i8"), ("end_time", "<i8"), ("dispatch_id", "<i8"), ("correlation_id", "<i8")]
+    dtype = np.dtype([("time", "<i8")] + [(n, "<f8") for n in cols] + identity)
     samples, uuids = {}, {}
     for index, uuid in devices:
         wanted, table = _norm_uuid(uuid), []
         for key in dispatch_keys:
-            if (base := key[:3]) not in marked or base not in entries: continue
+            if (base := key[:4]) not in marked or base not in entries: continue
             card = by_node.get(int(re.sub(r"\D", "", key[0]) or 0))
             if (card["uuid"] if card else (wanted if len(devices) == 1 else "")) != wanted: continue
             entry = entries[base]
-            vals = _rates(entry["c"], max(0, entry["end"] - entry["start"]), platform.compute_units, XCC_PER_DEVICE, boost)
+            vals = _rates(entry["c"], max(0, entry["end"] - entry["start"]), platform.compute_units, XCC_PER_DEVICE, boost, _sclk_mhz(card))
             extra = (float(boost),) if boost else ()
-            table.append((entry["start"], *(vals.get(n, float("nan")) for n in curves), *extra))
+            table.append((entry["start"], *(vals.get(n, float("nan")) for n in curves), *extra, base[3], entry["end"], base[1], base[2]))
         table.sort(key=lambda r: r[0]); samples[index] = np.array(table, dtype=dtype) if table else np.zeros(0, dtype=dtype)
         uuids[index] = wanted
     missing = tuple(n for n in curves if not any(len(a) and np.isfinite(a[n]).any() for a in samples.values()))
@@ -501,6 +643,11 @@ def _code(body, addrs, mns, raws, name):
 
 class _PowerSampler:
     def __init__(self, cards, *, min_refresh_ns=None, fail_why=None):
+        # Every lifecycle field exists before any early return, so stop()/close() stay safe
+        # even when no hwmon sensor was found (P1).
+        self._thread, self._stop, self._ready = None, threading.Event(), threading.Event()
+        self._began_mono_ns = self._ended_mono_ns = self._error = None
+        self._truncated = False
         self.interval_s, self.why = POWER_INTERVAL_S, (f"not available: {fail_why}" if fail_why else None)
         self._min_refresh_ns, self._targets = min_refresh_ns, {}
         if self.why is None and not cards: self.why = "not available: no target GPU matched hwmon devices"
@@ -508,8 +655,6 @@ class _PowerSampler:
             hw = _hwmon_path(card)
             if hw is None: self.why, self._targets = f"not available: no PCI hwmon power sensor for {uuid}", {}; return
             self._targets[uuid] = {"name": card.get("name") or "AMD GPU", "power": hw[0], "cap": hw[1], "rows": []}
-        self._thread, self._stop, self._ready = None, threading.Event(), threading.Event()
-        self._began_mono_ns = self._ended_mono_ns = self._error = None
 
     def start(self):
         if self.why is None and self._thread is None:
@@ -524,7 +669,7 @@ class _PowerSampler:
                 for target in self._targets.values():
                     if self._stop.is_set(): break
                     rows = target["rows"]
-                    if len(rows) >= POWER_MAX_ROWS: continue
+                    if len(rows) >= POWER_MAX_ROWS: self._truncated = True; continue
                     m0, u0 = time.monotonic_ns(), time.time_ns()
                     power = _read_uint(target["power"])
                     cap = _read_uint(target["cap"]) if target["cap"] is not None else None
@@ -546,8 +691,10 @@ class _PowerSampler:
             if not target["rows"]: continue
             arr = np.array(target["rows"], dtype=POWER_DTYPE)
             if not (np.isfinite(arr["power_w"]) & (arr["power_w"] > 0)).any(): continue
-            samples[uuid], names[uuid], kinds[uuid] = arr, target["name"], "instant"
             label = "power1_input" if target["power"].name == "power1_input" else "power1_average"
+            # power1_average is a true average sensor, never labelled "instant" (P1).
+            kind = "instant" if label == "power1_input" else "average"
+            samples[uuid], names[uuid], kinds[uuid] = arr, target["name"], kind
             if min_ref is not None: refresh[uuid] = int(min_ref); sources[uuid] = f"AMD hwmon {label} (>={min_ref / 1e6:.2f} ms refresh)"
             else: sources[uuid] = f"AMD hwmon {label} (refresh period unverified)"
         if not samples:
@@ -555,7 +702,9 @@ class _PowerSampler:
             return None
         uniq = set(sources.values())
         win = (self._began_mono_ns, self._ended_mono_ns) if self._began_mono_ns is not None and self._ended_mono_ns is not None else None
-        return PowerData(next(iter(uniq)) if len(uniq) == 1 else "AMD PCI hwmon board power", self.interval_s, samples, names, sources, kinds, refresh, capture_window_mono_ns=win, complete=(self._error is None), error=err, note="board sensor readings without interpolation; curves require verified refresh period")
+        note = "board sensor readings without interpolation; curves require verified refresh period"
+        if self._truncated: note += f"; truncated at POWER_MAX_ROWS={POWER_MAX_ROWS} (incomplete)"
+        return PowerData(next(iter(uniq)) if len(uniq) == 1 else "AMD PCI hwmon board power", self.interval_s, samples, names, sources, kinds, refresh, capture_window_mono_ns=win, complete=(self._error is None and not self._truncated), error=err, note=note)
 
     def close(self):
         self._stop.set()

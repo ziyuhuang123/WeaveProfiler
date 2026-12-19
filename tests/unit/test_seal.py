@@ -561,10 +561,10 @@ def test_what_the_key_proves_is_written_down_where_it_is_made():
     assert "keyed hash" in seal.KEY_IS_SYMMETRIC
 
 
-def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
-    """`_engine_hash()` hashes not only `.py` modules but also `.cuh`, `.c` and `.json`
-    assets under the package (excluding `__pycache__`), so changing recorder code,
-    runtime helpers or platform calibration files changes the engine hash."""
+def test_engine_hash_covers_py_cuh_c_cpp_and_json_assets(tmp_path):
+    """`_engine_hash()` hashes Python and native engine sources plus JSON assets (excluding
+    `__pycache__`), so changing recorder code, runtime helpers or platform calibrations
+    changes the engine hash."""
     real_hash = seal._engine_hash()
     assert real_hash.startswith("sha256:") and len(real_hash) == len("sha256:") + 64
 
@@ -575,14 +575,18 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
     (pkg / "platforms").mkdir()
     py_file = pkg / "mod.py"
     cuh_file = pkg / "recorders" / "rec.cuh"
+    hpp_file = pkg / "recorders" / "rec.hpp"
     c_file = pkg / "runonce" / "helper.c"
+    cpp_file = pkg / "runonce" / "wp_rocm_dcs.cpp"
     json_file = pkg / "platforms" / "gpu.json"
     cache_file = pkg / "__pycache__" / "mod.cpython-312.pyc"
     md_file = pkg / "notes.md"
 
     py_file.write_text("x = 1\n", encoding="utf-8")
     cuh_file.write_text("#define WP 1\n", encoding="utf-8")
+    hpp_file.write_text("#define WP_HPP 1\n", encoding="utf-8")
     c_file.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+    cpp_file.write_text("int dcs() { return 0; }\n", encoding="utf-8")
     json_file.write_text('{"warp_size": 32}\n', encoding="utf-8")
     cache_file.write_bytes(b"pyc-v1")
     md_file.write_text("# doc\n", encoding="utf-8")
@@ -594,11 +598,14 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
     md_file.write_text("# updated doc\n", encoding="utf-8")
     assert seal._engine_hash(pkg) == baseline
 
-    # Modifying each tracked asset type (.py, .cuh, .c, .json) must change the hash
+    # Modifying each tracked asset type must change the hash. In particular, a change
+    # confined to the device-counter .cpp cannot escape the seal's engine binding.
     for target, mutated in (
         (py_file, "x = 2\n"),
         (cuh_file, "#define WP 2\n"),
+        (hpp_file, "#define WP_HPP 2\n"),
         (c_file, "int f(void) { return 1; }\n"),
+        (cpp_file, "int dcs() { return 1; }\n"),
         (json_file, '{"warp_size": 64}\n'),
     ):
         original = target.read_text(encoding="utf-8")
