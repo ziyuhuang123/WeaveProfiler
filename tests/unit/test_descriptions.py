@@ -55,6 +55,7 @@ def test_nvidia_platforms_and_generic_archs_have_high_rate_defaults_and_semantic
         "memory_bw_pct": "HBM BW",
         "link_tx_pct": "NVLink TX",
         "link_rx_pct": "NVLink RX",
+        "sm_clock_mhz": "SM Clock",
     }
     for stem, desc in builtins.items():
         assert desc.metric_frequency_hz == expected_primary[stem]

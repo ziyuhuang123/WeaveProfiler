@@ -44,6 +44,13 @@
       "metrics": ["NVLink RX Requests User Data [Throughput %]", "NVLink RX Responses User Data [Throughput %]"],
       "label": "NVLink RX (Ingress) %",
       "short": "NVLink RX"
+    },
+    {
+      "name": "sm_clock_mhz",
+      "metrics": ["GPC Clock Frequency [MHz]"],
+      "unit": "mhz",
+      "label": "SM Clock (MHz)",
+      "short": "SM Clock"
     }
   ],
   "unit": {

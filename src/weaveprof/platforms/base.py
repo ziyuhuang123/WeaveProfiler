@@ -37,6 +37,8 @@ class HardwareCurve(Strict):
     scale: float = 1.0
     label: str | None = None  # full human-readable legend label (Panel A)
     short: str | None = None  # compact summary-card label
+    # "pct": percent of peak (Panel A); "mhz": a clock in MHz (drawn in its own strip)
+    unit: Literal["pct", "mhz"] = "pct"
 
 
 class Platform(Strict):

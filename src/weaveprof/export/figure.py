@@ -76,6 +76,10 @@ ZOOM_CAP_ITERS = 32
 ZOOM_SINGLE_CTA_CAP_THRESHOLD = 48
 ZOOM_ACCENT = "#B81D56"  # crisp publication crimson-magenta for synchronized zoom highlight
 ZOOM_FILL = "#FCE7F0"
+CLOCK_CURVE = "sm_clock_mhz"
+CLOCK_MAX_CURVE = "sm_clock_max_mhz"
+CLOCK_COLOR = "#7C3AED"
+CLOCK_STRIP_H_IN = 0.85
 
 LEGEND_FILTER_MIN_REGIONS = 6  # <= 6 declared regions are already compact; keep every swatch
 LEGEND_MIN_VISIBLE_SHARE = 0.015  # collapse <1.5% minor stages into one muted chip when >6 regions
@@ -796,6 +800,8 @@ def _depth_color(depth: int) -> str:
 
 def _pretty_curve_name(name: str) -> tuple[str, str]:
     low = name.lower()
+    if "effective" in low and "tensor" in low:
+        return "Effective Tensor % (× f / f_max)", "Eff. Tensor"
     if "tensor" in low:
         return "Tensor Active %", "Tensor Active"
     if "memory" in low or "dram" in low or "bw" in low:
@@ -838,6 +844,8 @@ def _normalize_curve_display(
 
 def _curve_style(name: str, fallback_idx: int) -> tuple[str, str, float, int]:
     low = name.lower()
+    if "effective" in low:
+        return ("#3B82F6", ":", 1.85, 6)
     if "tensor" in low:
         return ("#163663", "-", 1.75, 0)
     if "memory" in low or "dram" in low or "bw" in low:
@@ -866,7 +874,7 @@ def _prepare_hardware_curves(
         for c in curves
         if getattr(c, "name", None)
     }
-    names = [n for n in (samples.dtype.names or ()) if n != "time"]
+    names = [n for n in (samples.dtype.names or ()) if n != "time" and not n.endswith("_mhz")]
     if not names:
         return []
     times_us = np.asarray(samples["time"], dtype=np.float64) / 1e3
@@ -903,6 +911,81 @@ def _prepare_hardware_curves(
         ))
     prepared.sort(key=lambda item: item[0])
     return [c for _, c in prepared]
+
+
+def _prepare_clock_strip(
+    samples: np.ndarray | None, span: tuple[float, float] | None = None
+) -> PlottedCurve | None:
+    """The SM clock (MHz) curve for the strip under Panel A, or None when not collected.
+
+    `peak` holds the boost reference clock when known (else the observed peak) and `label`
+    the summary-card statistics; the reference itself is never invented."""
+    names = samples.dtype.names or () if samples is not None else ()
+    if CLOCK_CURVE not in names or not len(samples):
+        return None
+    times_us = np.asarray(samples["time"], dtype=np.float64) / 1e3
+    mhz = np.asarray(samples[CLOCK_CURVE], dtype=np.float64)
+    if span is not None and span[1] > span[0]:
+        win = (times_us >= span[0] - 1e-6) & (times_us <= span[1] + 1e-6)
+        if not win.any():
+            return None
+        times_us, mhz = times_us[win], mhz[win]
+    valid = np.isfinite(times_us) & np.isfinite(mhz) & (mhz > 0)
+    if not valid.any():
+        return None
+    times_us, mhz = times_us[valid], mhz[valid]
+    ref_vals = (
+        np.asarray(samples[CLOCK_MAX_CURVE], dtype=np.float64) if CLOCK_MAX_CURVE in names
+        else np.zeros(0)
+    )
+    ref_vals = ref_vals[np.isfinite(ref_vals) & (ref_vals > 0)]
+    ref = float(np.median(ref_vals)) if len(ref_vals) else None
+    mean = float(np.mean(mhz))
+    stats = f": mean {mean:,.0f} MHz"
+    if ref is not None:
+        stats += f" ({100.0 * mean / ref:.0f}% of boost)"
+    return PlottedCurve(
+        name=CLOCK_CURVE, label=stats, short="SM Clock", times_us=times_us, values=mhz,
+        color=CLOCK_COLOR, linestyle="-", linewidth=1.35,
+        peak=ref if ref is not None else float(np.max(mhz)), mean=mean,
+        sample_count=int(len(mhz)),
+    )
+
+
+def _draw_clock_strip(
+    ax: Any, clock: PlottedCurve, span: tuple[float, float],
+    zoom_span: tuple[float, float] | None = None, has_ref: bool = False,
+) -> None:
+    """Compact SM clock strip sharing Panel A's time axis, with the boost reference dashed."""
+    ax.plot(
+        clock.times_us, clock.values, color=clock.color, linewidth=clock.linewidth,
+        label="SM Clock (MHz)", zorder=3,
+    )
+    finite = clock.values[np.isfinite(clock.values)]
+    lo, hi = float(np.min(finite)), float(np.max(finite))
+    if has_ref:
+        ax.axhline(
+            clock.peak, color="#64748B", linestyle="--", linewidth=0.95, zorder=2,
+            label=f"Boost max ({clock.peak:,.0f} MHz)",
+        )
+        lo, hi = min(lo, clock.peak), max(hi, clock.peak)
+    pad = max(25.0, 0.08 * (hi - lo))
+    y0, y1 = max(0.0, lo - pad), hi + pad
+    if zoom_span is not None:
+        _draw_zoom_box(ax, zoom_span[0], zoom_span[1], y0, y1, lw=1.30, fill=True)
+    ax.set_xlim(*(span if span[1] > span[0] else (0.0, 1.0)))
+    ax.set_ylim(y0, y1)
+    ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
+    ax.set_ylabel("SM MHz", fontsize=8.0, fontweight="bold", color="#1E293B")
+    ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#94A3B8")
+    ax.legend(
+        loc="lower right", bbox_to_anchor=(1.0, 1.01),
+        frameon=False, fontsize=7.4, ncols=2, handlelength=1.6, borderaxespad=0.0,
+    )
 
 
 # --- Layout (pure data; no matplotlib import) --------------------------------
@@ -3684,6 +3767,16 @@ def _draw(
     panel_b = panels[0]
     plotted_hw = _prepare_hardware_curves(hardware, curves, span=panel_b.span)
     has_hw = bool(plotted_hw)
+    clock_curve = _prepare_clock_strip(hardware, span=panel_b.span)
+    has_clock = clock_curve is not None
+    ref_arr = (
+        np.asarray(hardware[CLOCK_MAX_CURVE], dtype=np.float64)
+        if has_clock and hardware is not None and CLOCK_MAX_CURVE in (hardware.dtype.names or ())
+        else np.zeros(0)
+    )
+    clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
+    card_items = plotted_hw + ([clock_curve] if clock_curve is not None else [])
+    has_card = bool(card_items)
     zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
     has_async_depth = any(
         d > 0 for p in panels for s in p.async_strips for _, _, d in s.segments
@@ -3778,7 +3871,8 @@ def _draw(
     header_in += 0.27 * len(leg1_rows) + 0.14
     header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
 
-    panel_heights: list[float] = [2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))]
+    base_a_h = 2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
+    panel_heights: list[float] = [base_a_h + (CLOCK_STRIP_H_IN if has_clock else 0.0)]
     for p in panels:
         if p.kind == "sm_waterfall":
             base_h = max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40))
@@ -3798,8 +3892,8 @@ def _draw(
                 panel_heights.append(max(2.05, min(5.40, 0.30 * n_r + 0.85)))
 
     gap_in = 0.76
-    card_h_in = (0.76 if len(plotted_hw) <= 4 else 1.02) if has_hw else 0.0
-    footer_in = (0.58 + card_h_in + 0.16) if has_hw else 0.54
+    card_h_in = (0.76 if len(card_items) <= 4 else 1.02) if has_card else 0.0
+    footer_in = (0.58 + card_h_in + 0.16) if has_card else 0.54
     fig_h = header_in + sum(panel_heights) + gap_in * max(0, len(panel_heights) - 1) + footer_in
 
     figure = Figure(figsize=(fig_w, fig_h), dpi=DPI, facecolor="white")
@@ -3810,7 +3904,13 @@ def _draw(
         bottom=footer_in / fig_h, hspace=gap_in / max(sum(panel_heights) / len(panel_heights), 0.5),
     )
 
-    ax_a = figure.add_subplot(gs[0])
+    ax_clock = None
+    if has_clock:
+        a_gs = gs[0].subgridspec(2, 1, height_ratios=[base_a_h, CLOCK_STRIP_H_IN], hspace=0.24)
+        ax_a = figure.add_subplot(a_gs[0])
+        ax_clock = figure.add_subplot(a_gs[1], sharex=ax_a)
+    else:
+        ax_a = figure.add_subplot(gs[0])
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
     for idx, p in enumerate(panels, start=1):
         if p.kind == "sm_waterfall":
@@ -3896,6 +3996,12 @@ def _draw(
                 fontsize=9.0 if i == 0 else 8.3, color="#334155",
                 style="italic" if i > 0 else "normal", transform=ax_a.transAxes,
             ))
+    if ax_clock is not None and clock_curve is not None:
+        if has_hw:
+            ax_a.tick_params(labelbottom=False)
+        _draw_clock_strip(
+            ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref
+        )
 
     # --- Panels B, C, D ---
     plot_w_px = _estimate_plot_width_px(left_m, fig_w=fig_w, dpi=DPI)
@@ -3914,9 +4020,9 @@ def _draw(
 
     # --- Bottom Hardware Summary Card ---
     hw_card_texts: list[str] = []
-    if has_hw:
+    if has_card:
         hw_card_texts = _draw_hw_summary_card(
-            figure, FancyBboxPatch, Rectangle, plotted_hw, dur_us, fig_w, fig_h, card_h_in,
+            figure, FancyBboxPatch, Rectangle, card_items, dur_us, fig_w, fig_h, card_h_in,
             n_gpus=n_gpus, gpu_index=gpu_index, hw_freq_hz=hw_freq_hz,
             hardware_alignment_note=hardware_alignment_note,
         )
@@ -3941,9 +4047,10 @@ def _draw(
             tuple(float(v) for v in (bb.x0, bb.y0, bb.x1, bb.y1))
             for t in panel_a_texts if (bb := t.get_window_extent(rnd)) is not None
         ],
-        "hw_card_drawn": has_hw,
+        "hw_card_drawn": has_card,
         "hw_card_texts": hw_card_texts,
         "hw_curves": [c.name for c in plotted_hw],
+        "clock_drawn": has_clock,
         "main_title": str(title_art.get_text()),
         "subtitle": str(sub_art.get_text()),
         "legend1_rows": len(leg1_rows),
@@ -4743,7 +4850,9 @@ def _draw_hw_summary_card(
                 facecolor=item.color, edgecolor="#1E293B", linewidth=0.55, zorder=11,
             ))
             is_tensor = "tensor" in item.name.lower()
-            if is_tensor and item.peak == 0.0:
+            if item.name.endswith("_mhz"):
+                stats_sfx = item.label
+            elif is_tensor and item.peak == 0.0:
                 stats_sfx = ": 0.0% (no activity)"
             elif is_tensor and item.peak < 0.05:
                 stats_sfx = ": peak <0.05%, mean <0.05%"
