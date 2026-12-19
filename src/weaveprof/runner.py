@@ -78,11 +78,15 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
             names=clashes,
         )
     for f in extra:
+        dest = copy / f.name
+        if f.is_symlink():
+            dest.symlink_to(os.readlink(f))
+            continue
         if f.is_dir():
-            shutil.copytree(f, copy / f.name, symlinks=True)
+            shutil.copytree(f, dest, symlinks=True)
         else:
-            shutil.copy2(f, copy / f.name)
-        _make_writable(copy / f.name)
+            shutil.copy2(f, dest)
+        _make_writable(dest)
     _check_probe_sources(copy, inputs)
     return copy
 

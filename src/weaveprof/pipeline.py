@@ -591,18 +591,17 @@ def _lock_broken(file: Path, error: OSError) -> RuntimeError:
     )
 
 
-def _power_scope(env: Mapping[str, str] | None, mode: HardwareMode) -> dict[str, str]:
+def _power_scope(vendor: Any, env: Mapping[str, str] | None, mode: HardwareMode) -> dict[str, str]:
     """The device scope board power is sampled over for one run.
 
     Under `sudo` the collector execs the tested program with an environment restored from
     a private file, so the GPUs the run really uses need not be the ones run.json names.
     Power is matched to the run afterwards by physical GPU UUID, so the sampler covers
-    every GPU rather than guessing one and losing the board curve of the GPU that ran.
+    every physical GPU rather than guessing one and losing the board curve of the GPU
+    that ran. Which variable restricts the target process is the vendor's own knowledge:
+    widening the scope means dropping that restriction, not only asking for every device.
     """
-    scope = dict(env or {})
-    if mode == HardwareMode.SUDO:
-        scope[_HW_DEVICES_ENV] = "all"
-    return scope
+    return vendor.power_scope(env, wide=mode == HardwareMode.SUDO)
 
 
 @contextmanager
@@ -1365,8 +1364,9 @@ class _Call:
             self._power_box = {"data": None, "why": "not collected: trace and hardware off"}
         try:
             if sample_power:
+                vendor = vendor_of(platform)
                 with _power_capture(
-                    vendor_of(platform), _power_scope(spec.env, mode), platform
+                    vendor, _power_scope(vendor, spec.env, mode), platform
                 ) as power:
                     outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
                 self._power_box = power

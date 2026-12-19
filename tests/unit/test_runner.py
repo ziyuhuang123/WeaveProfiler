@@ -182,6 +182,46 @@ def test_a_read_only_source_tree_still_gives_a_writable_copy(tmp_path):
             path.chmod(before[path])
 
 
+def test_top_level_input_symlinks_are_not_followed_and_read_only_targets_keep_their_mode(tmp_path):
+    """An extra input that is itself a symlink is copied as a link, never dereferenced, and
+    the external target it points to (file or directory) is never chmod'ed."""
+    source, inputs = tmp_path / "src", tmp_path / "in"
+    source.mkdir()
+    inputs.mkdir()
+    (source / "kernel.cu").write_text("// kernel\n")
+    (inputs / "run_once.py").write_text(PROGRAM)
+    (inputs / "probe.json").write_text("{}")
+    (inputs / "run.json").write_text("{}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target_file = outside / "read_only.bin"
+    target_file.write_bytes(b"payload")
+    target_dir = outside / "read_only_dir"
+    target_dir.mkdir()
+    nested = target_dir / "nested.bin"
+    nested.write_bytes(b"nested")
+    target_file.chmod(0o444)
+    nested.chmod(0o444)
+    target_dir.chmod(0o555)
+    modes = {
+        p: p.stat().st_mode
+        for p in (target_file, target_dir, nested)
+    }
+    (inputs / "link.bin").symlink_to(target_file)
+    (inputs / "link_dir").symlink_to(target_dir)
+    try:
+        copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
+        assert (copy / "link.bin").is_symlink()
+        assert os.readlink(copy / "link.bin") == str(target_file)
+        assert (copy / "link_dir").is_symlink()
+        assert os.readlink(copy / "link_dir") == str(target_dir)
+        assert {p: p.stat().st_mode for p in modes} == modes
+    finally:
+        target_dir.chmod(0o755)
+        nested.chmod(0o644)
+        target_file.chmod(0o644)
+
+
 def test_a_relative_symlink_that_stays_inside_the_copy_is_accepted(tmp_path):
     """A relative symlink staying inside the copy is allowed even when listed in probe.json."""
     source, inputs = tmp_path / "src", tmp_path / "in"

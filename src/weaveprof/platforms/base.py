@@ -130,6 +130,12 @@ class Vendor(Protocol):
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
         """Visible devices for this run as `(collector_index, uuid)` pairs."""
 
+    def power_scope(
+        self, env: Mapping[str, str] | None = None, *, wide: bool = False
+    ) -> dict[str, str]:
+        """Device scope for board-power sampling: caller's env, or every physical GPU
+        when `wide` (under sudo the target process may run on a different GPU)."""
+
     def read(
         self,
         raw_dir: Path,

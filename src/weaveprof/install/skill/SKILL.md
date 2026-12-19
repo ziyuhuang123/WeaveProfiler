@@ -79,14 +79,14 @@ multi-GPU runs, hardware sampling defaults to the primary GPU at full rate
 - Target **per-tile stage granularity** inside the tile/work-item loop (~6-12
   core regions): split `load` / prefetch, real waits (`"waiting": true` or
   `async`), `mma` / compute, `sched`, and `epilogue` / `store` (`references/inputs.md`).
-- Avoid **both** extremes: never wrap an outer persistent/tile loop into one
-  full-warp monolith (`records` rejects a shell with `code == 1` only when it has
-  no inner probes, runs ~once per warp, and spans >=65% of warp lifetime;
-  `pitfalls.md` 13); never micro-fragment one-shot init. Declare `async` only for
-  repeating hot-loop pipelines, not one-shot setup.
-- Step back on perturbation: if `overhead` fails (`|overhead_pct| > 10` against
-  both original runs) or spills appear, honor exit codes (`code == 2` stops; for
-  `code == 1` split passes first, `pitfalls.md` 12, then coarsen hot probes).
+- Avoid **both** extremes: never wrap an outer persistent/tile loop into one full-warp monolith
+  (`records` rejects a shell with `code == 1` only when it has no inner probes, `epw <= 1.05`,
+  `mean_ns >= 25000` (25 us), and spans >=65% of warp lifetime via `share >= 0.65`;
+  `pitfalls.md` 13); declare `async` only for repeating hot-loop pipelines, never micro-fragment.
+- Step back on perturbation: if `overhead` fails (`|overhead_pct| > 10` against both original runs
+  and `|against_each_run_pct| > 10` against each; original's own runs within 5% drift) or spills
+  appear, honor exit codes (`code == 2` stops; for `code == 1` split passes first, `pitfalls.md` 12,
+  then coarsen hot probes).
 - Preserve the requested workload and output contract: do not silently alter
   shape, input distribution, cache reuse, determinism, or omit validated
   outputs (disclose any required change explicitly).

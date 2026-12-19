@@ -366,6 +366,22 @@ class Nvidia:
             session_mono, session_unix,
         )
 
+    def power_scope(
+        self, env: Mapping[str, str] | None = None, *, wide: bool = False
+    ) -> dict[str, str]:
+        """Environment for board-power sampling.
+
+        Under sudo the collector restores the target's environment, so the GPU that runs
+        need not be the one run.json names: dropping the visibility restriction and asking
+        for every device makes discovery cover all physical GPUs.
+        """
+        scope = dict(env or {})
+        if not wide:
+            return scope
+        scope.pop(self.devices_variable, None)
+        scope[HW_DEVICES_ENV] = "all"
+        return scope
+
     def power_sampler(
         self, env: Mapping[str, str] | None = None, platform: Platform | None = None
     ) -> PowerSampler:

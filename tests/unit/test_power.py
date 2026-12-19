@@ -21,6 +21,17 @@ SESSION_UNIX = 1_797_574_000_000_000_000
 MIN_REF = 90_000_000
 
 
+def _mock_smi(monkeypatch, rows: list[tuple[int, str]]) -> None:
+    """Mock only the low-level `nvidia-smi` enumeration; real filtering still runs."""
+    output = "\n".join(f"{index}, {uuid}" for index, uuid in rows) + "\n"
+
+    def run(cmd, **kwargs):
+        assert cmd[0] == nvidia.SMI and "--query-gpu=index,uuid" in cmd
+        return SimpleNamespace(stdout=output)
+
+    monkeypatch.setattr(nvidia.subprocess, "run", run)
+
+
 def _timeline_ns(duration_ns: int) -> SimpleNamespace:
     warps = np.zeros(1, dtype=[("start", "<f8"), ("end", "<f8")])
     warps["end"] = float(duration_ns)
@@ -261,18 +272,14 @@ def test_power_sampler_stops_before_fallback_or_next_gpu_and_bounds_init_and_sco
 
     # P1-06 + P1-09: respects first vs all, rejects MIG, and scopes refresh to verified platform
     nv = nvidia.Nvidia()
-    monkeypatch.setattr(
-        nv, "hardware_devices",
-        lambda env: [(0, "GPU-AAAA-0000")] if (env.get("WEAVEPROF_HW_DEVICES") != "all")
-        else [(0, "GPU-AAAA-0000"), (1, "GPU-BBBB-1111")],
-    )
+    _mock_smi(monkeypatch, [(0, "GPU-AAAA-0000"), (1, "GPU-BBBB-1111")])
     b300, h20 = load_platform("b300"), load_platform("h20")
     assert b300.power_min_refresh_ns == MIN_REF and h20.power_min_refresh_ns is None
     s_first = nv.power_sampler({"WEAVEPROF_HW_DEVICES": "first"}, b300)
     assert s_first._want_uuids == {"aaaa0000"} and s_first._min_refresh_ns == MIN_REF
     s_h20 = nv.power_sampler({"WEAVEPROF_HW_DEVICES": "all"}, h20)
     assert s_h20._want_uuids == {"aaaa0000", "bbbb1111"} and s_h20._min_refresh_ns is None
-    monkeypatch.setattr(nv, "hardware_devices", lambda _env: [(0, "MIG-1234-5678")])
+    _mock_smi(monkeypatch, [(0, "MIG-1234-5678")])
     s_mig = nv.power_sampler({}, b300)
     assert s_mig.why is not None and "MIG" in s_mig.why
 
@@ -296,16 +303,7 @@ def test_power_sampler_covers_every_visible_gpu_unless_the_caller_pinned_one(mon
     WEAVEPROF_HW_DEVICES or a device variable naming one GPU is respected."""
     nv = nvidia.Nvidia()
     every = [(0, "GPU-AAAA-0000"), (1, "GPU-BBBB-1111"), (2, "GPU-CCCC-2222")]
-
-    def devices(env):
-        pool = every
-        visible = env.get("CUDA_VISIBLE_DEVICES")
-        if visible is not None:
-            want = {int(t) for t in visible.split(",") if t.strip()}
-            pool = [d for d in every if d[0] in want]
-        return pool if (env.get("WEAVEPROF_HW_DEVICES") or "first") == "all" else pool[:1]
-
-    monkeypatch.setattr(nv, "hardware_devices", devices)
+    _mock_smi(monkeypatch, every)
     h20 = load_platform("h20")
     assert nv.power_sampler({}, h20)._want_uuids == {"aaaa0000", "bbbb1111", "cccc2222"}
     assert nv.power_sampler({"CUDA_VISIBLE_DEVICES": "1,2"}, h20)._want_uuids == {
@@ -323,17 +321,16 @@ def test_sudo_power_scope_samples_the_gpu_that_really_ran(monkeypatch):
     from weaveprof.formats.vocab import HardwareMode
 
     nv = nvidia.Nvidia()
-    every = [(0, "GPU-AAAA-0000"), (3, "GPU-DDDD-3333")]
-    monkeypatch.setattr(
-        nv,
-        "hardware_devices",
-        lambda env: every if env.get("WEAVEPROF_HW_DEVICES") == "all" else every[:1],
-    )
-    scope = pipeline._power_scope({"CUDA_VISIBLE_DEVICES": "0"}, HardwareMode.SUDO)
+    _mock_smi(monkeypatch, [(0, "GPU-AAAA-0000"), (3, "GPU-DDDD-3333")])
+    scope = pipeline._power_scope(nv, {"CUDA_VISIBLE_DEVICES": "0"}, HardwareMode.SUDO)
     assert scope["WEAVEPROF_HW_DEVICES"] == "all"
+    assert "CUDA_VISIBLE_DEVICES" not in scope
+    assert nv.hardware_devices(scope) == [(0, "GPU-AAAA-0000"), (3, "GPU-DDDD-3333")]
     assert nv.power_sampler(scope, load_platform("h20"))._want_uuids == {"aaaa0000", "dddd3333"}
-    direct = pipeline._power_scope({"CUDA_VISIBLE_DEVICES": "0"}, HardwareMode.DIRECT)
+    direct = pipeline._power_scope(nv, {"CUDA_VISIBLE_DEVICES": "0"}, HardwareMode.DIRECT)
+    assert direct["CUDA_VISIBLE_DEVICES"] == "0"
     assert "WEAVEPROF_HW_DEVICES" not in direct
+    assert nv.hardware_devices(direct) == [(0, "GPU-AAAA-0000")]
     assert nv.power_sampler(direct, load_platform("h20"))._want_uuids == {"aaaa0000"}
 
 
