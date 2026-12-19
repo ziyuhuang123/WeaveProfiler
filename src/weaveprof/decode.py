@@ -40,7 +40,7 @@ well defined.
 """
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -595,7 +595,12 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
 
 
 def align_hardware(
-    timeline: Timeline, window_ns: tuple[int, int] | None, samples: np.ndarray | None, source: str
+    timeline: Timeline,
+    window_ns: tuple[int, int] | None,
+    samples: np.ndarray | None,
+    source: str,
+    *,
+    reference_columns: Collection[str] = (),
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -656,7 +661,13 @@ def align_hardware(
         block["not_collected"] = True  # treated the same as a GPU with no metrics at all (code 2)
         return None, block
     curve_names = [name for name in (samples.dtype.names or ()) if name != "time"]
-    if not any(np.isfinite(samples[name][inside]).any() for name in curve_names):
+    ref_set = set(reference_columns)
+    sampled_names = [name for name in curve_names if name not in ref_set]
+    if ref_in_curves := tuple(name for name in curve_names if name in ref_set):
+        block["_reference_curves"] = ref_in_curves
+    if not sampled_names or not any(
+        np.isfinite(samples[name][inside]).any() for name in sampled_names
+    ):
         n_in = int(inside.sum())
         block["why"] = (
             f"not collected: {n_in} samples fall in the kernel's window "
@@ -787,9 +798,6 @@ def align_power(
         session_start_mono_ns=int(session_start_mono_ns),
         session_start_unix_ns=int(session_start_unix_ns),
     )
-    if not (error <= lim_pct):
-        why = f"no power curve: window mismatch {error:.2f}% exceeds {lim_pct:g}%"
-        return None, block | {"alignment_confidence": "rejected", "why": why}
     raw_mono = samples["mono_ns"].astype(np.int64)
     has_query, has_scode = "query_ns" in names, "sensor_code" in names
     if capture_window_mono_ns is not None and not has_query:
@@ -839,6 +847,9 @@ def align_power(
         "limit_kind": _limit_kind_of(codes[canon]), "samples": int(len(canon)),
         "first_sample_ns": int(t_ns[canon[0]]), "last_sample_ns": int(t_ns[canon[-1]]),
     }
+    if not (error <= lim_pct):
+        why = f"no power curve: window mismatch {error:.2f}% exceeds {lim_pct:g}%"
+        return None, block | {"alignment_confidence": "rejected", "why": why}
     if raw_scodes == {2}:
         why = "no power curve: averaged sensor spans pre-kernel activity; run_power_w only"
         return None, block | {"why": why}

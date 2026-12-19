@@ -288,3 +288,72 @@ def test_power_sampler_stops_before_fallback_or_next_gpu_and_bounds_init_and_sco
     finally:
         hang.set()
         s_hang.close()
+
+
+def test_sub_ms_kernel_preserves_run_power_and_ref_clock_masks_nan_rows(
+    tmp_path: Path, monkeypatch
+):
+    """Sub-ms kernels with 1% < alignment_error_pct <= 3% still retain `run_power_w`;
+    `_with_effective_tensor` leaves `sm_clock_max_mhz` NaN where `sm_clock_mhz` is NaN;
+    and `_resolve_recorded_windows` maps multi-GPU multi-launch windows consistently."""
+    from weaveprof import pipeline
+    from weaveprof.formats.probe import ProbeSpec
+    from weaveprof.model import CaptureData, HardwareData
+
+    # 1. Sub-ms kernel (400 us collector window vs 410 us timeline -> 2.5% > 1% limit):
+    #    in-window curve is rejected, while verified whole-run `run_power_w` is preserved.
+    tl_sub_ms = _timeline_ns(410_000)
+    pw_rows = _rows([(100_000, 780.0, 1100.0, 1, 1), (20_200_000, 840.0, 1100.0, 1, 1)])
+    aligned_pw, blk_pw = decode.align_power(
+        tl_sub_ms, (0, 400_000), pw_rows, source="NVML instant", interval_s=0.02,
+        session_start_mono_ns=SESSION_MONO, session_start_unix_ns=SESSION_UNIX,
+        min_refresh_ns=MIN_REF,
+        capture_window_mono_ns=(SESSION_MONO - 1_000_000, SESSION_MONO + 30_000_000),
+    )
+    assert aligned_pw is None and blk_pw["alignment_confidence"] == "rejected"
+    assert blk_pw["alignment_error_pct"] == pytest.approx(2.5)
+    assert blk_pw["run_power_w"]["mean_w"] == pytest.approx(810.0)
+    assert blk_pw["run_power_w"]["peak_w"] == pytest.approx(840.0)
+
+    # 2. `_with_effective_tensor` does not broadcast boost clock onto NaN dynamic clock rows,
+    #    and `pipeline._all_curves_empty` treats reference-only blocks as empty.
+    monkeypatch.setattr(nvidia, "_sm_max_clocks_mhz", lambda _uuids: {"aaaa0000": 1980.0})
+    b300 = load_platform("b300")
+    raw_tbl = np.zeros(
+        3, dtype=[("time", "<i8"), ("tensor_active_pct", "<f8"), ("sm_clock_mhz", "<f8")]
+    )
+    raw_tbl["time"] = [0, 5_000, 10_000]
+    raw_tbl["tensor_active_pct"] = [50.0, np.nan, np.nan]
+    raw_tbl["sm_clock_mhz"] = [1800.0, np.nan, np.nan]
+    aug = nvidia._with_effective_tensor({0: raw_tbl}, b300, [(0, "GPU-AAAA-0000")])[0]
+    assert aug["sm_clock_max_mhz"][0] == pytest.approx(1980.0)
+    assert np.isnan(aug["sm_clock_max_mhz"][1]) and np.isnan(aug["sm_clock_max_mhz"][2])
+    assert pipeline._all_curves_empty({
+        "_reference_curves": ("sm_clock_max_mhz",),
+        "curves": {"tensor_active_pct": None, "sm_clock_max_mhz": {"mean": 1980.0, "peak": 1980.0}},
+    })
+
+    # 3. `_resolve_recorded_windows` selects Call 2 Launch 1 per GPU across PIDs/UUIDs.
+    k_dt = [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
+    kerns = np.array([
+        (101, 0, 1_000, 1_500, 0), (101, 0, 2_000, 2_500, 0),
+        (101, 0, 5_000, 5_600, 0), (101, 0, 7_000, 7_800, 0),
+        (102, 0, 1_100, 1_600, 0), (102, 0, 2_200, 2_700, 0),
+        (102, 0, 5_300, 5_900, 0), (102, 0, 7_500, 8_400, 0),
+    ], dtype=k_dt)
+    hw = HardwareData("hw", 200_000, {}, {4: "u0", 7: "u1"}, ())
+    cap = CaptureData("trace", "4,7", kerns, ("k",), ("_Z1kv",), hw)
+    procs = {
+        "0": SimpleNamespace(result={"pid": 101, "device": {"ordinal": 0, "uuid": "u0"}}),
+        "1": SimpleNamespace(result={"pid": 102, "device": {"ordinal": 0, "uuid": "u1"}}),
+    }
+    w_arr = np.zeros(1, dtype=[("start", "<f8"), ("end", "<f8"), ("launches", "<i8")])
+    w_arr[0] = (0.0, 800.0, 2)
+    tls = {"0": SimpleNamespace(warps=w_arr), "1": SimpleNamespace(warps=w_arr)}
+    prb = ProbeSpec.model_validate(
+        {"kernel": "k", "sources": {"a.cu": "sha256:" + "0" * 64}, "launch": 1}
+    )
+    wins = pipeline._resolve_recorded_windows(
+        (procs, cap), "_Z1kv", tls, prb, marked_calls=2, recorded_offset=1
+    )
+    assert wins == {"0": (7_000, 7_800), "1": (7_500, 8_400)}
