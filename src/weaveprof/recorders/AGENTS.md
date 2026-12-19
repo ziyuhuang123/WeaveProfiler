@@ -18,7 +18,7 @@ This package belongs to the **L5 In-Kernel** layer. It holds header-only device 
 
 ## 16-Byte Binary Record ABI
 
-Shared across `wp_recorder.cuh`, `runonce/wp_runonce.c`, `formats/records.py`, and `decode.py`:
+Shared across `wp_recorder.cuh`, `runonce/wp_runonce.c`, `formats/records.py`, and `decode/`:
 
 | Region | Layout | Write Path & Semantics |
 | --- | --- | --- |

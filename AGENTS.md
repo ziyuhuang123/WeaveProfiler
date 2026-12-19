@@ -10,7 +10,7 @@ Every top-level module and package under `src/weaveprof/` belongs to exactly one
 | --- | --- | --- |
 | **L1 Access** | `cli.py`, `mcp_server.py`, `install/` | CLI, optional stdio MCP server, and AI-host registration. Allows same-layer L1 imports plus L2–L4. |
 | **L2 Orchestration** | `pipeline.py`, `doctor.py` | End-to-end profiling workflow (`profile`, `plan_inputs`, `export_trace`, `clean`) and read-only machine probe. Imports ONLY L3 and L4 (never L1 or L5). |
-| **L3 Capabilities** | `inject.py`, `runner.py`, `capture.py`, `decode.py`, `checks/`, `export/`, `seal.py` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
+| **L3 Capabilities** | `inject.py`, `runner.py`, `capture.py`, `decode/`, `checks/`, `export/`, `seal.py` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
 | **L4 Descriptions** | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | Schemas, data models, language frontends, GPU/platform profiles, and host descriptors. Allows same-layer L4 imports plus L5. |
 | **L5 In-Kernel** | `recorders/`, `runonce/` | Device-side recorder templates and target-process runtime helper. Imports NOTHING from `weaveprof`. |
 
