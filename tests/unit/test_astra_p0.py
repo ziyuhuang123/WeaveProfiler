@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import Any
@@ -12,13 +13,13 @@ import numpy as np
 import pytest
 
 from tests.unit.test_checks import CALLS, H20, INST_KERNEL, ORIG_KERNEL
-from tests.unit.test_decode import ISSUE, PLAN, PROBE, WAIT, WAIT_, make, two_warps
+from tests.unit.test_decode import A_, B_, ISSUE, PLAN, PROBE, WAIT, WAIT_, A, B, make, two_warps
 from tests.unit.test_pipeline import call  # noqa: F401 - the profile fixture
 from weaveprof import capture, checks, decode, model, pipeline, platforms
 from weaveprof.checks._output import output_with_recorded
 from weaveprof.checks._output_arrays import _load_once, _Saved
 from weaveprof.checks._output_compare import _size_mismatch
-from weaveprof.export import Selection, figure
+from weaveprof.export import CTA, Selection, figure
 from weaveprof.formats import run as run_format
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
@@ -618,6 +619,7 @@ def test_astra_spanning_cta_keeps_full_core_activity_above_the_serial_chain(tmp_
     # No false "full-duration" promise while core busy time is omitted from the warp rows.
     assert "full-duration" not in pc.x_label and "full-duration" not in pc.title
     assert "top row shows full-core activity" in pc.x_label
+    assert "dominant stage" in pc.x_label and "instantaneous phase" in pc.x_label
     # Panel D still focuses exactly the representative CTA B.
     assert pd.zoom_cta == 1 and pd.cta_count == 1 and len(pd.rows) == 16
 
@@ -642,12 +644,95 @@ def test_astra_spanning_cta_keeps_full_core_activity_above_the_serial_chain(tmp_
         figure._draw(panels, tl, PROBE, None, out)
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
-    assert box["labels"][0] == "Core activity (3 CTAs)"
+    assert box["labels"][0] == "Core activity (3 CTAs) — dominant stage per busy stretch"
     img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
     cy = box["core_y"]
     band = img[cy - 3 : cy + 4, box["x0"] + 6 : box["x1"] - 6]
     painted_frac = float((band.astype(int).sum(axis=2) < 720).any(axis=0).mean())
     assert painted_frac > 0.95, f"core activity row left a blank tail ({painted_frac:.2f} painted)"
+
+
+# --- Astra round-4 P1: _core_activity sweeps once, never rescans every segment per stretch ---
+
+
+def test_core_activity_sweep_matches_the_exact_union_dominant_on_random_ctas():
+    """The monotone-pointer sweep must reproduce the exact union and every stretch's dominant
+    innermost stage against a brute-force O(U*E) reference built from the construction itself,
+    including a busy stretch no probe ever observed (neutral kind -1)."""
+    rng = np.random.default_rng(20261219)
+    n = 4
+    specs = [(int(rng.integers(0, 40_000)), int(rng.integers(2_000, 12_000))) for _ in range(24)]
+    shift = min(t0 for t0, _dur in specs)  # decode anchors time at the earliest entry
+    specs = [(t0 - shift, dur) for t0, dur in specs]
+    specs.append((200_000, 5_000))  # a lone unprobed CTA: busy, but no observed stage
+    segs: dict[int, Any] = {}
+    ctas = []
+    inner_ref: list[tuple[float, float, int]] = []
+    count = 0
+    for cta, (t0, dur) in enumerate(specs):
+        cut = int(rng.integers(1, dur)) if cta < 24 else 0
+        for _w in range(n):
+            recs = [(0, A, 0), (cut, A_, 0), (cut, B, 0), (dur, B_, 0)] if cta < 24 else []
+            segs[count] = {"t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0, "records": recs}
+            count += 1
+            if cta < 24:
+                inner_ref.append((t0 / 1e3, (t0 + cut) / 1e3, 0))
+                inner_ref.append(((t0 + cut) / 1e3, (t0 + dur) / 1e3, 1))
+        ctas.append((cta, 0, float(t0), float(t0 + dur)))
+    tl = decode.timeline_of(make(segs, count, size_log2=6), n, PLAN)
+    on_sm = np.array(ctas, dtype=CTA)
+    activity, busy = figure._core_activity(tl, PROBE, on_sm, n)
+
+    union_ref: list[tuple[float, float]] = []
+    for s, e in sorted((s / 1e3, e / 1e3) for _, _, s, e in ctas):  # ns -> µs, as the renderer
+        if union_ref and s <= union_ref[-1][1]:
+            union_ref[-1] = (union_ref[-1][0], max(union_ref[-1][1], e))
+        else:
+            union_ref.append((s, e))
+    expected = []
+    for s, e in union_ref:
+        acc: dict[int, float] = {}
+        for a, b, k in inner_ref:
+            cs, ce = max(s, a), min(e, b)
+            if ce > cs:
+                acc[k] = acc.get(k, 0.0) + (ce - cs)
+        expected.append((s, e, min(acc, key=lambda k: (-acc[k], k)) if acc else -1))
+    assert activity == tuple(expected)
+    assert any(k == -1 for _, _, k in activity)  # the unprobed stretch stays neutral busy
+    assert busy == pytest.approx(sum(e - s for s, e in union_ref))
+
+
+def test_core_activity_500_batch_separated_ctas_stays_linear_and_exact():
+    """M=500 batch-separated CTAs (250 disjoint busy stretches x 2 concurrent CTAs x 16 warps,
+    two stages per warp): the sweep must finish well under 0.5 s — the old O(U*E) loop rescanned
+    all 16,000 inner segments for each of the 250 stretches — and still return the exact union
+    with each stretch's analytically known dominant stage."""
+    n = 16
+    batches = 250
+    segs: dict[int, Any] = {}
+    ctas = []
+    count = 0
+    for i in range(batches):
+        t0 = i * 1_000_000  # 1 ms between batches: 250 disjoint union stretches
+        for place, a_ns in enumerate((60_000, 30_000)):
+            for _w in range(n):
+                segs[count] = {
+                    "t0": t0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0,
+                    "records": [(0, A, 0), (a_ns, A_, 0), (a_ns, B, 0), (100_000, B_, 0)],
+                }
+                count += 1
+            ctas.append((2 * i + place, 0, float(t0), float(t0 + 100_000)))
+    tl = decode.timeline_of(make(segs, count, size_log2=6), n, PLAN)
+    on_sm = np.array(ctas, dtype=CTA)
+    t_start = time.perf_counter()
+    activity, busy = figure._core_activity(tl, PROBE, on_sm, n)
+    elapsed = time.perf_counter() - t_start
+    assert elapsed < 0.5, f"_core_activity took {elapsed:.3f}s on 500 batch-separated CTAs"
+    # Each stretch merges both concurrent CTAs: stage 0 owns 16*(60+30) µs of self-time,
+    # stage 1 owns 16*(40+70) µs, so stage 1 dominates every stretch exactly.
+    expected = tuple((float(i * 1_000), float(i * 1_000 + 100), 1) for i in range(batches))
+    assert activity == expected
+    assert busy == pytest.approx(batches * 100.0)
 
 
 # --- Astra final P0-B: one physical file is one output, whatever it is called ----

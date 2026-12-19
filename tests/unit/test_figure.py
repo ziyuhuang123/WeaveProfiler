@@ -4703,6 +4703,29 @@ def test_panel_c_serial_chain_labels_use_platform_unit_and_lane_terms():
     assert "on this SM" in pd_default.x_label and "all-SM waterfall" in pd_default.x_label
 
 
+def test_panel_c_folded_rows_use_platform_unit_and_lane_terms():
+    """The folded per-CTA staircase must honour unit_name / lane_group_name like every other
+    Panel C regime (no hardcoded SM / warps), while the defaults stay SM / warp."""
+    wpc = 8
+    segs: dict[int, Any] = {}
+    for cta in range(4):  # 4 genuinely concurrent CTAs x 8 warps = 32 > 24 -> folded
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0,
+                "records": [(0, A, 0), (100_000, A_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 4 * wpc, size_log2=6), wpc, PLAN)
+    sel = Selection((0,), (0,))
+    pc = figure.layout(tl, PROBE, sel, sm_count=1, unit_name="CU", lane_group_name="wavefront")[1]
+    assert pc.folded is True and pc.folded_mode == "per_cta"
+    assert pc.y_label == "CU 0 CTA"
+    assert "CU 0" in pc.title and "SM " not in pc.title
+    assert f"{wpc} wavefronts folded" in pc.title and "warps" not in pc.title
+    pd_default = figure.layout(tl, PROBE, sel, sm_count=1)[1]
+    assert pd_default.y_label == "SM 0 CTA"
+    assert f"{wpc} warps folded" in pd_default.title
+
+
 def test_dense_row_ribbon_conserves_pixels_in_the_exported_png(tmp_path):
     """P2.4: at a non-integer exported row-bar height, a ~1 px minority stage must still be
     visible in the final PNG and every ribbon column must keep all of its pixels (no conservation

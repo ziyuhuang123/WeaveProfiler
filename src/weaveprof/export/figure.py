@@ -392,8 +392,9 @@ def _core_activity(
     A long CTA that spans the short representative chain can never be gap-filled into the
     serial warp rows, so this union row guarantees `0..T_end` core activity is never lost.
     Colouring uses innermost self-time summed across every warp of every CTA (the same basis
-    the dense-row ribbon paints), never a parent credited with its children's time. A stretch
-    with no observed stage keeps a neutral busy colour (`kind = -1`) so coverage stays whole.
+    the dense-row ribbon paints), never a parent credited with its children's time; ties break
+    to the smallest region index. A stretch with no observed stage keeps a neutral busy colour
+    (`kind = -1`) so coverage stays whole.
     """
     intervals = [
         (float(s) / 1e3, float(e) / 1e3)
@@ -415,21 +416,36 @@ def _core_activity(
                 segments, _bin_w = _flatten_and_segment_row_bars(sb[a:b])
                 for seg in segments:
                     inner.extend(seg)
+    # Every innermost self-time segment lies inside its CTA's interval, hence inside exactly
+    # one union stretch: sort by start once, then sweep the ordered, disjoint union with a
+    # monotone pointer so each segment is visited once — O(N log N + E log E + N + E) overall,
+    # never a per-stretch rescan of every segment (O(U * E)).
+    inner.sort(key=lambda seg: (seg[0], seg[1]))
     activity: list[tuple[float, float, int]] = []
+    lo = 0
     for s, e in union:
+        while lo < len(inner) and inner[lo][1] <= s:
+            lo += 1
         acc: dict[int, float] = {}
-        for a, b, k in inner:
+        j = lo
+        while j < len(inner) and inner[j][0] < e:
+            a, b, k = inner[j]
             cs, ce = max(s, a), min(e, b)
             if ce > cs:
                 acc[k] = acc.get(k, 0.0) + (ce - cs)
-        kind = max(acc, key=acc.get) if acc else -1
+            j += 1
+        kind = min(acc, key=lambda k: (-acc[k], k)) if acc else -1
         activity.append((s, e, kind))
     return tuple(activity), core_busy
 
 
 def _core_activity_label(total_ctas: int) -> str:
-    """Y-tick label of the full-core union row drawn above the serial chain's warp rows."""
-    return f"Core activity ({total_ctas} CTAs)"
+    """Y-tick label of the full-core union row drawn above the serial chain's warp rows.
+
+    Each busy stretch's colour is that whole stretch's dominant stage (its innermost
+    self-time leader), never an instantaneous phase at one point of the stretch.
+    """
+    return f"Core activity ({total_ctas} CTAs) — dominant stage per busy stretch"
 
 
 def _measure_plot_width_px(
@@ -947,10 +963,11 @@ def _one_sm(
             )
         ]
         rows = tuple(f"CTA {int(cid)}" for cid in on_sm_use["cta"].tolist())
-        y_label = f"SM {sm} CTA"
+        lane_word_f = lane_group_name if n == 1 else f"{lane_group_name}s"
+        y_label = f"{unit_name} {sm} CTA"
         title = (
-            f"(C) SM {sm} — {len(on_sm_use)} concurrent CTAs "
-            f"({places}×{n} warps folded{detail_note})"
+            f"(C) {unit_name} {sm} — {len(on_sm_use)} concurrent CTAs "
+            f"({places}×{n} {lane_word_f} folded{detail_note})"
         )
         x_label = (
             "Full-kernel time (µs) — 1 row per CTA; highlighted CTA unfolded in Panel (D)"
@@ -1089,7 +1106,8 @@ def _one_sm(
             x_label += (
                 f"; serial CTA chain through {why} {representative} "
                 f"of {n_ctas_on_sm} on this {unit_name}; top row shows full-core activity "
-                f"across all {n_ctas_on_sm} CTAs"
+                f"across all {n_ctas_on_sm} CTAs, each busy stretch coloured by its "
+                f"dominant stage (not an instantaneous phase)"
             )
         else:
             x_label += (
