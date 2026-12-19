@@ -587,6 +587,10 @@ def test_calibrated_offsets_are_measured_once_recorded_and_reused_by_export(call
         ({"timer_domain_offsets_ticks": None}, "no calibrated cross-domain offsets"),
         ({"timer_domain_offsets_ticks": {"0": 0}}, "no calibrated offset"),
         ({"timer_domain_offsets_ticks": {"0": 0, "1": "ten"}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"0": 0, "1": 10.5}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"0": False, "1": 10}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"0": 0, "1": True}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"zero": 0, "1": 10}}, "domain-to-integer map"),
     ],
 )
 def test_export_refuses_invalid_or_uncalibrated_timer_metadata(call, monkeypatch, change, match):

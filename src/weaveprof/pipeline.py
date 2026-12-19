@@ -414,17 +414,38 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
     else:
         timer_hz = 1_000_000_000
     offsets_raw = env.get("timer_domain_offsets_ticks")
-    try:
-        offsets = (
-            {int(d): int(o) for d, o in offsets_raw.items()}
-            if isinstance(offsets_raw, dict) else None
-        )
-    except (TypeError, ValueError):
+    offsets = None
+    valid = offsets_raw is None or isinstance(offsets_raw, dict)
+    if isinstance(offsets_raw, dict):
+        offsets = {}
+        for domain, offset in offsets_raw.items():
+            if isinstance(domain, bool):
+                valid = False
+                break
+            if isinstance(domain, int):
+                index = domain
+            elif isinstance(domain, str):
+                try:
+                    index = int(domain, 10)
+                except ValueError:
+                    valid = False
+                    break
+            else:
+                valid = False
+                break
+            if (
+                index < 0 or index in offsets
+                or not isinstance(offset, int) or isinstance(offset, bool)
+            ):
+                valid = False
+                break
+            offsets[index] = offset
+    if not valid:
         raise _no_trace(
             f"{SUMMARY}'s env.timer_domain_offsets_ticks is not a domain-to-integer map: "
             f"{offsets_raw!r}",
             "Re-export from a call whose cross-domain calibration was recorded.",
-        ) from None
+        )
     try:
         timeline = decode.read_timeline(
             records_file, constants, plan,
