@@ -221,6 +221,137 @@ def test_the_tools_merge_prefers_the_ppu_disassembler():
     assert listed["disassembler"].name in {"hgobjdump", "cuobjdump", "nvdisasm"}
 
 
+def _handshake_rounds(offset: int = 5000, n: int = 16):
+    """(t0_a, t1, t0_b) triples: domain 1's timer reads `offset` ticks late, round i's
+    round trip is 20000 + 1000*i ticks, so round 0 is the minimum-RTT one."""
+    rounds = []
+    for i in range(n):
+        a = 1_000_000 + i * 100_000
+        rtt = 20_000 + 1000 * i
+        rounds.append((a, a + rtt // 2 + offset, a + rtt))
+    return rounds
+
+
+def test_the_pingpong_estimator_takes_the_minimum_rtt_round_exactly():
+    from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS, _pingpong_offset
+
+    assert _CALIBRATION_ROUNDS == 16
+    offset, uncertainty = _pingpong_offset(_handshake_rounds(), 866_666_667)
+    assert offset == 5000
+    # Half of the minimum RTT (10000 ticks), converted to ns and rounded up.
+    assert uncertainty == (10_000 * 1_000_000_000 + 866_666_666) // 866_666_667
+    # A later round with a smaller RTT wins, and its own midpoint asymmetry is used.
+    rounds = _handshake_rounds()
+    rounds[7] = (500, 500 + 9500 + 5003, 500 + 19000)
+    offset, uncertainty = _pingpong_offset(rounds, 1_000_000_000)
+    assert offset == 5003 and uncertainty == 9500
+
+
+@pytest.mark.parametrize(
+    "rounds",
+    [
+        [],
+        [(100, 50, 200)],  # t1 before t0_a: non-causal
+        [(100, 250, 200)],  # t1 after t0_b: non-causal
+        [(100, 150.0, 200)],  # not integer ticks
+    ],
+)
+def test_non_causal_or_empty_handshakes_are_refused_not_averaged(rounds):
+    from weaveprof.platforms.ppu import _pingpong_offset
+
+    assert _pingpong_offset(rounds, 1_000_000_000) is None
+
+
+def _calibration_mocks(monkeypatch, stdout: str, gpus=True, devices=True):
+    """Stub the listing, compiler lookup and tool answers of a calibration attempt."""
+    from weaveprof.platforms import ppu as ppu_module
+
+    asked = []
+
+    def fake_ask(command, timeout=60, env=None):
+        asked.append((list(command), env))
+        if command[0] == "/usr/bin/nvcc":
+            return _Done("")
+        return _Done(stdout)
+
+    monkeypatch.setattr(
+        Ppu, "gpus", lambda self: [_gpu("ZW-M890P")] if gpus else []
+    )
+    monkeypatch.setattr(
+        Ppu, "hardware_devices", lambda self, env: [(2, "GPU-a")] if devices else []
+    )
+    monkeypatch.setattr(
+        ppu_module.shutil, "which", lambda name: "/usr/bin/nvcc" if name == "nvcc" else None
+    )
+    monkeypatch.setattr(ppu_module, "_ask", fake_ask)
+    return asked
+
+
+def test_calibration_measures_the_offset_on_the_device_and_pins_the_probe(monkeypatch):
+    from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS
+
+    lines = ["SM 3 23"] + [
+        f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()
+    ]
+    asked = _calibration_mocks(monkeypatch, "\n".join(lines) + "\n")
+    platform = load("zw_m890p")
+    calibration = Ppu().calibrate_timer_domains(platform, {})
+    assert calibration is not None
+    assert calibration.offsets_ticks == {0: 0, 1: 5000}
+    assert calibration.uncertainty_ns > 0
+    assert "ping-pong" in calibration.source and "16 rounds" in calibration.source
+    # The probe was compiled for the description's architecture and run on the first
+    # visible device, with both domains' unit lists as arguments.
+    compile_cmd, _ = asked[0]
+    assert compile_cmd[0] == "/usr/bin/nvcc" and "-arch=sm_89" in compile_cmd
+    run_cmd, run_env = asked[1]
+    assert run_env["CUDA_VISIBLE_DEVICES"] == "2"
+    assert run_cmd[1] == ",".join(map(str, range(20)))
+    assert run_cmd[2] == ",".join(map(str, range(20, 40)))
+    assert _CALIBRATION_ROUNDS == 16
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["no_device", "no_visible", "no_compiler", "compile_fails", "fault", "short", "noncausal"],
+)
+def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scenario):
+    """P0-1: no multi-domain device, no probe, or bad readings -> None, so the gate
+    refuses a unified timeline instead of the backend guessing an offset."""
+    from weaveprof.platforms import ppu as ppu_module
+
+    good = "\n".join(["SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()])
+    stdout = good
+    if scenario == "fault":
+        stdout = "FAULT no representative on both domains\n"
+    elif scenario == "short":
+        stdout = "\n".join(
+            ["SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds(n=8)]
+        )
+    elif scenario == "noncausal":
+        stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 999999 1020000")
+    asked = _calibration_mocks(
+        monkeypatch, stdout, gpus=scenario != "no_device", devices=scenario != "no_visible"
+    )
+    if scenario == "no_compiler":
+        monkeypatch.setattr(ppu_module.shutil, "which", lambda name: None)
+    if scenario == "compile_fails":
+
+        def failing_ask(command, timeout=60, env=None):
+            asked.append((list(command), env))
+            done = _Done("")
+            done.returncode = 1
+            return done
+
+        monkeypatch.setattr(ppu_module, "_ask", failing_ask)
+    platform = load("zw_m890p")
+    assert Ppu().calibrate_timer_domains(platform, {}) is None
+    if scenario in ("no_device", "no_visible", "no_compiler"):
+        assert asked == []  # refused before any tool was run
+    # A single-domain platform never needs calibration at all.
+    assert Ppu().calibrate_timer_domains(load("h20"), {}) is None
+
+
 def test_traced_device_ids_become_the_ordinals_the_run_reported(tmp_path, monkeypatch):
     """The collector numbers devices physically while the helper reports the ordinal of the
     run's own visible-devices list: launch attribution filters on (pid, device), so the

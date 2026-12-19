@@ -21,7 +21,7 @@ import numpy as np
 
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import CaptureData, HardwareData, Instance, Op
-from weaveprof.platforms.base import Gpu, Platform, Tool
+from weaveprof.platforms.base import Gpu, Platform, TimerCalibration, Tool
 from weaveprof.platforms.nvidia import (
     ASK_TIMEOUT_S,
     HW_DEVICES_ENV,
@@ -74,10 +74,10 @@ def _mnemonic(opcode: str) -> str:
 
 
 def _ask(
-    command: Sequence[str], timeout: int = ASK_TIMEOUT_S
+    command: Sequence[str], timeout: int = ASK_TIMEOUT_S, env: Mapping[str, str] | None = None
 ) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -240,6 +240,70 @@ class Ppu(Nvidia):
                     _tags(body), _code(body, addresses, mnemonics),
                 ))
         return tuple(found)
+
+    def calibrate_timer_domains(
+        self, platform: Platform, env: Mapping[str, str] | None = None
+    ) -> TimerCalibration | None:
+        """Measure the constant offset between this device's two wall-timer domains.
+
+        A small probe kernel elects one representative CTA per domain (by SM id); the
+        two exchange `_CALIBRATION_ROUNDS` atomic ping-pong handshakes, each giving the
+        pair's wall-timer readings `(t0_a, t1, t0_b)`. The minimum-RTT round yields
+        `offset[1] = t1 - (t0_a + t0_b)//2` with error at most half the round trip.
+        Returns None -- honestly uncalibrated, for the gate to refuse -- when this
+        machine has no such device, the probe cannot be built or run, or its readings
+        are not causal. Never a guess from the records.
+        """
+        if len(platform.timer_domains) != 2 or not self.gpus():
+            return None
+        try:
+            devices = self.hardware_devices(dict(env or {}))
+        except Exception:  # noqa: BLE001 - uncalibrated, never guessed
+            return None
+        arch = next((a for a in platform.archs if a.startswith("sm_")), None)
+        compiler = shutil.which("nvcc")
+        if not devices or arch is None or compiler is None:
+            return None
+        units0 = platform.timer_domains[0].units
+        units1 = platform.timer_domains[1].units
+        with tempfile.TemporaryDirectory(prefix="weaveprof-calibrate-") as temp:
+            source, binary = Path(temp) / "probe.cu", Path(temp) / "probe"
+            source.write_text(_CALIBRATION_PROBE, encoding="utf-8")
+            built = _ask(
+                [compiler, "-O2", f"-arch={arch}", str(source), "-o", str(binary)], timeout=300
+            )
+            if built is None or built.returncode != 0:
+                return None
+            run_env = {
+                **os.environ, **(env or {}), self.devices_variable: str(devices[0][0]),
+            }
+            done = _ask(
+                [str(binary), ",".join(map(str, units0)), ",".join(map(str, units1))],
+                timeout=120, env=run_env,
+            )
+            if done is None or done.returncode != 0:
+                return None
+        try:
+            parsed = _parse_probe(done.stdout)
+        except ValueError:
+            return None
+        if parsed is None:
+            return None
+        rounds, smids = parsed
+        if (
+            len(rounds) != _CALIBRATION_ROUNDS
+            or smids[0] not in units0 or smids[1] not in units1
+        ):
+            return None
+        measured = _pingpong_offset(rounds, platform.timer_hz)
+        if measured is None:
+            return None
+        offset, uncertainty_ns = measured
+        return TimerCalibration(
+            {0: 0, 1: offset}, uncertainty_ns,
+            f"atomic ping-pong handshake, {_CALIBRATION_ROUNDS} rounds, minimum RTT "
+            f"(SM {smids[0]} <-> SM {smids[1]})",
+        )
 
 
 def _functions(text: str) -> list[tuple[str, list[str], list[int]]]:
@@ -437,3 +501,182 @@ def _hardware(
         f"asight device metrics {platform.metric_set}, {actual} Hz",
         actual, samples, {i: _uuid(u) for i, u in devices}, missing,
     )
+
+
+_CALIBRATION_ROUNDS = 16
+
+
+def _pingpong_offset(
+    rounds: Sequence[tuple[int, int, int]], timer_hz: int
+) -> tuple[int, int] | None:
+    """`(offset[1], uncertainty_ns)` from the handshake's raw wall-timer tick triples.
+
+    Each round is `(t0_a, t1, t0_b)`: domain 0 reads before sending and after receiving,
+    domain 1 reads in between. Every round must be causal (`t0_a <= t1 <= t0_b`); the
+    minimum-RTT round gives `offset = t1 - (t0_a + t0_b)//2` (integer arithmetic) with
+    error at most half its round trip, converted to ns at the wall timer's tick rate.
+    None when any round is non-causal or none were given -- never a guess.
+    """
+    if not len(rounds):
+        return None
+    best: tuple[int, int, int, int] | None = None
+    for triple in rounds:
+        if len(triple) != 3 or not all(isinstance(v, int) for v in triple):
+            return None
+        a, t, b = triple
+        if not a <= t <= b:
+            return None
+        rtt = b - a
+        if best is None or rtt < best[0]:
+            best = (rtt, a, t, b)
+    rtt, a, t, b = best
+    offset = t - (a + b) // 2
+    half_rtt_ticks = (rtt + 1) // 2
+    uncertainty_ns = (half_rtt_ticks * 1_000_000_000 + timer_hz - 1) // timer_hz
+    return offset, uncertainty_ns
+
+
+def _parse_probe(text: str) -> tuple[list[tuple[int, int, int]], tuple[int, int]] | None:
+    """The probe's `SM a b` and `ROUND t0_a t1 t0_b` lines; None on a FAULT or no SM line."""
+    rounds: list[tuple[int, int, int]] = []
+    smids: tuple[int, int] | None = None
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "FAULT":
+            return None
+        if parts[0] == "SM" and len(parts) == 3:
+            smids = (int(parts[1]), int(parts[2]))
+        elif parts[0] == "ROUND" and len(parts) == 4:
+            rounds.append((int(parts[1]), int(parts[2]), int(parts[3])))
+    if smids is None:
+        return None
+    return rounds, smids
+
+
+# The cross-domain calibration microkernel. One thread per CTA; each CTA reads its SM id
+# and the first CTA of each domain (elected by atomicCAS) becomes that domain's
+# representative. The two exchange ROUNDS handshakes through a global flag: domain 0
+# reads its wall timer before sending and after the reply arrives, domain 1 reads it
+# between. Every spin is bounded so a missing representative faults instead of hanging.
+# The wall timer read is the same one the recorder's anchors use (%globaltimer), so the
+# measured offset is in the anchors' own ticks.
+_CALIBRATION_PROBE = r"""
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cuda_runtime.h>
+
+#define ROUNDS 16
+
+__device__ __forceinline__ uint64_t wall_ticks() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ uint64_t cycles() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%clock64;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ int in_units(uint32_t sm, const uint32_t* units, int n) {
+    for (int i = 0; i < n; ++i) if (units[i] == sm) return 1;
+    return 0;
+}
+
+__device__ __forceinline__ int wait_flag(volatile int* flag, int want, int* fault) {
+    uint64_t start = cycles();
+    while (*flag != want) {
+        if (cycles() - start > (1ULL << 31)) { *fault = 1; return 0; }
+    }
+    return 1;
+}
+
+__global__ void pingpong(const uint32_t* u0, int n0, const uint32_t* u1, int n1,
+                         int* elect, unsigned long long* out, int* fault) {
+    uint32_t sm;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+    int side = in_units(sm, u0, n0) ? 0 : in_units(sm, u1, n1) ? 1 : -1;
+    if (side < 0) return;
+    if (atomicCAS(&elect[side], 0, 1) != 0) return;
+    out[3 * ROUNDS + side] = sm;
+    volatile int* flag = (volatile int*)&elect[2];
+    if (side == 0) {
+        for (int r = 0; r < ROUNDS; ++r) {
+            if (!wait_flag(flag, 0, fault)) return;
+            uint64_t a = wall_ticks();
+            __threadfence();
+            atomicExch(&elect[2], 1);
+            if (!wait_flag(flag, 2, fault)) return;
+            uint64_t b = wall_ticks();
+            out[3 * r] = a;
+            out[3 * r + 2] = b;
+            __threadfence();
+            atomicExch(&elect[2], 0);
+        }
+    } else {
+        for (int r = 0; r < ROUNDS; ++r) {
+            if (!wait_flag(flag, 1, fault)) return;
+            out[3 * r + 1] = wall_ticks();
+            __threadfence();
+            atomicExch(&elect[2], 2);
+            if (r + 1 < ROUNDS && !wait_flag(flag, 0, fault)) return;
+        }
+    }
+}
+
+static int fault(const char* what) { printf("FAULT %s\n", what); return 1; }
+
+#define CK(x) do { cudaError_t e = (x); \
+    if (e != cudaSuccess) return fault(cudaGetErrorString(e)); } while (0)
+
+static int parse_units(const char* text, uint32_t* units, int cap) {
+    int n = 0;
+    while (*text && n < cap) {
+        char* end;
+        long v = strtol(text, &end, 10);
+        if (end == text || v < 0) return -1;
+        units[n++] = (uint32_t)v;
+        text = end;
+        while (*text == ' ') ++text;
+        if (*text == ',') ++text;
+        else if (*text) return -1;
+    }
+    return n;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) return fault("usage: probe <units0-csv> <units1-csv>");
+    uint32_t u0[4096], u1[4096];
+    int n0 = parse_units(argv[1], u0, 4096), n1 = parse_units(argv[2], u1, 4096);
+    if (n0 <= 0 || n1 <= 0) return fault("bad unit lists");
+    int *elect, *fault_d;
+    unsigned long long* out;
+    uint32_t *d0, *d1;
+    CK(cudaMalloc(&elect, 3 * sizeof(int)));
+    CK(cudaMalloc(&fault_d, sizeof(int)));
+    CK(cudaMalloc(&out, (3 * ROUNDS + 2) * sizeof(unsigned long long)));
+    CK(cudaMalloc(&d0, n0 * sizeof(uint32_t)));
+    CK(cudaMalloc(&d1, n1 * sizeof(uint32_t)));
+    CK(cudaMemset(elect, 0, 3 * sizeof(int)));
+    CK(cudaMemset(fault_d, 0, sizeof(int)));
+    CK(cudaMemcpy(d0, u0, n0 * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d1, u1, n1 * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    pingpong<<<8 * (n0 + n1), 1>>>(d0, n0, d1, n1, elect, out, fault_d);
+    CK(cudaDeviceSynchronize());
+    int h_elect[3], h_fault = 0;
+    unsigned long long h_out[3 * ROUNDS + 2];
+    CK(cudaMemcpy(h_elect, elect, sizeof h_elect, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&h_fault, fault_d, sizeof h_fault, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_out, out, sizeof h_out, cudaMemcpyDeviceToHost));
+    if (h_fault || h_elect[0] != 1 || h_elect[1] != 1)
+        return fault("no representative on both domains");
+    printf("SM %llu %llu\n", h_out[3 * ROUNDS], h_out[3 * ROUNDS + 1]);
+    for (int r = 0; r < ROUNDS; ++r)
+        printf("ROUND %llu %llu %llu\n", h_out[3 * r], h_out[3 * r + 1], h_out[3 * r + 2]);
+    return 0;
+}
+"""
