@@ -8,6 +8,7 @@ Not responsible for: vendor-specific collector flags (handled in `platforms`), c
 GPUs, or deciding whether to elevate (the caller passes `HardwareMode` explicitly).
 """
 
+import inspect
 import json
 import os
 import secrets
@@ -554,10 +555,15 @@ def launch(
             collector_env = {**orig_env, "TMPDIR": str(scratch.path)}
         extra_env = getattr(vendor, "collector_environment", None)
         if extra_env is not None:
+            env_kwargs: dict[str, Any] = {"output_dir": scratch.path}
+            parameters = inspect.signature(extra_env).parameters
+            if "freq_override_hz" in parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+            ):
+                env_kwargs["freq_override_hz"] = valid_override
             collector_env.update(
                 extra_env(
-                    mode, trace_only, orig_env, raw_dir, platform, devices,
-                    output_dir=scratch.path,
+                    mode, trace_only, orig_env, raw_dir, platform, devices, **env_kwargs
                 )
             )
         seen = {

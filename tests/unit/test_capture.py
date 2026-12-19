@@ -1988,31 +1988,58 @@ def test_custom_unit_lane_labels_reach_layout_and_figure(tmp_path):
     assert "CUs × 2 waves/CTA" in meta["subtitle"]
 
 
-def test_align_hardware_per_dispatch_is_a_constant_band_and_still_checks_duration():
+def _per_dispatch_samples(rows):
+    """`(start, end, pid, dispatch, correlation, value)` rows as one PMC aggregate table."""
+    dtype = np.dtype(
+        [("time", "<i8"), ("tensor_active_pct", "<f8"), ("pid", "<i8"), ("end_time", "<i8"),
+         ("dispatch_id", "<i8"), ("correlation_id", "<i8")]
+    )
+    table = np.zeros(len(rows), dtype)
+    for i, row in enumerate(rows):
+        table[i] = (row[0], row[5], row[2], row[1], row[3], row[4])
+    return table
+
+
+def test_align_hardware_per_dispatch_binds_one_exact_dispatch_identity():
     from tests.unit.test_decode import PLAN, two_warps
     from weaveprof import decode
 
     timeline = decode.timeline_of(two_warps(), 2, PLAN)
-    samples = np.zeros(6, [("time", "<i8"), ("tensor_active_pct", "<f8")])
-    samples["time"] = np.linspace(0, 200, 6).astype(int)
-    samples["tensor_active_pct"] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+    # Adjacent dispatches [0,200] at 90% and [200,400] at 10%: a right-closed membership
+    # test adopts the neighbour's start and averages both to 50% (P0-4).
+    samples = _per_dispatch_samples(
+        [(0, 200, 4242, 1, 7, 90.0), (200, 400, 4242, 2, 8, 10.0)]
+    )
     aligned, block = decode.align_hardware(
-        timeline, (0, 200), samples, "collector", resolution="per_dispatch"
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=4242
     )
     assert aligned is not None and len(aligned) == 2
     assert list(aligned["time"]) == [0, 200]
-    assert float(aligned["tensor_active_pct"][0]) == pytest.approx(35.0)
-    assert float(aligned["tensor_active_pct"][1]) == pytest.approx(35.0)
+    assert aligned["tensor_active_pct"].tolist() == [90.0, 90.0]
     assert block["resolution"] == "per_dispatch"
     assert block["sample_period_ns"] is None
-    assert block["available"] is True and block["samples_in_window"] == 6
-    rejected, bad = decode.align_hardware(
-        timeline, (0, 400), samples, "collector", resolution="per_dispatch"
+    assert block["available"] is True and block["samples_in_window"] == 1
+    assert block["dispatch_pid"] == 4242
+    assert set(aligned.dtype.names) == {"time", "tensor_active_pct"}  # identity is not a curve
+    second, block2 = decode.align_hardware(
+        timeline, (200, 400), samples, "collector", resolution="per_dispatch", dispatch_pid=4242
     )
-    assert rejected is None and bad["alignment_confidence"] == "rejected"
+    assert second is not None and second["tensor_active_pct"].tolist() == [10.0, 10.0]
+    assert block2["samples_in_window"] == 1
+    # A window that is not exactly one dispatch's identity is refused, never averaged.
+    rejected, bad = decode.align_hardware(
+        timeline, (0, 600), samples, "collector", resolution="per_dispatch", dispatch_pid=4242
+    )
+    assert rejected is None and bad["not_collected"] is True
+    assert "no per-dispatch aggregate exactly matches" in bad["why"]
+    # Another process's aggregate is never adopted for this dispatch (P0-2).
+    other, why = decode.align_hardware(
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=99
+    )
+    assert other is None and why["not_collected"] is True
 
 
-def test_per_dispatch_region_hardware_uses_constant_value_without_time_weighting():
+def test_per_dispatch_region_hardware_is_unavailable_not_the_dispatch_mean():
     from tests.unit.test_decode import PLAN, two_warps
     from weaveprof import decode
 
@@ -2022,7 +2049,9 @@ def test_per_dispatch_region_hardware_uses_constant_value_without_time_weighting
     aligned["tensor_active_pct"] = [42.0, 42.0]
     per_region = decode.region_hardware(timeline, aligned, "per_dispatch")
     assert set(per_region) == set(timeline.refs)
-    assert all(row["tensor_active_pct"] == 42.0 for row in per_region.values())
+    # A whole-dispatch aggregate has no region-level time resolution: it is reported as
+    # unavailable, never copied onto every region as if each had been measured (P0-4).
+    assert all(row["tensor_active_pct"] is None for row in per_region.values())
 
 
 def test_figure_draws_per_dispatch_as_annotated_constant_band_without_khz(tmp_path):
@@ -2072,3 +2101,46 @@ def test_figure_draws_per_dispatch_as_annotated_constant_band_without_khz(tmp_pa
     assert "per-dispatch aggregate" in curve.label
     assert list(curve.times_us) == [0.0, 0.2]
     assert curve.values.tolist() == [75.0, 75.0] and curve.sample_count == 1
+
+
+def test_measured_resolution_outranks_the_platform_default_in_the_figure(tmp_path):
+    pytest.importorskip("matplotlib")
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export
+    from weaveprof.export import Selection, figure
+    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.platforms.base import HardwareCurve
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    samples = np.zeros(2, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    samples["time"] = [0, 200]
+    samples["tensor_active_pct"] = [70.0, 70.0]
+    curves = (
+        HardwareCurve(name="tensor_active_pct", metrics=(), label="MFMA Active %", short="MFMA"),
+    )
+    kernels = np.zeros(
+        0, [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
+    )
+
+    def draw(resolution, default, name):
+        hw = HardwareData(
+            "collector", 200_000, {0: samples}, {0: "GPU-0"}, (), resolution=resolution
+        )
+        capture = CaptureData("collector", "0", kernels, (), (), hw, 0, 0)
+        return figure.write(
+            [timeline], PROBE, capture, shown, tmp_path / name, 4, samples,
+            curves=curves, hw_freq_hz=200_000, unit_name="CU", lane_group_name="wave",
+            hardware_resolution=default,
+        )
+
+    # What this run actually measured wins over the platform's description (P0-3): a
+    # per-dispatch capture is never drawn or labelled as a kHz time series.
+    meta = draw("per_dispatch", "time_series", "measured_per_dispatch.png")
+    assert meta["hardware_resolution"] == "per_dispatch"
+    assert "kHz" not in meta["subtitle"]
+    assert not any("kHz" in text for text in meta["hw_card_texts"])
+    # The reverse direction too: a sampled series stays a series even if the description
+    # defaults to per-dispatch aggregates.
+    sampled = draw("time_series", "per_dispatch", "measured_time_series.png")
+    assert sampled["hardware_resolution"] == "time_series"

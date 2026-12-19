@@ -1363,7 +1363,9 @@ class _Call:
                 same_execution=same_execution,
                 unit_name=platform.unit_name,
                 lane_group_name=platform.lane_group_name,
-                hardware_resolution=platform.hardware_resolution,
+                hardware_resolution=(
+                    hw_obj.resolution if hw_obj is not None else platform.hardware_resolution
+                ),
             )
             os.replace(partial, target)
             if isinstance(meta, Mapping):
@@ -1671,6 +1673,13 @@ class _Call:
             s_names = set(getattr(getattr(s_arr, "dtype", None), "names", None) or ())
             s_refs = ref_cols & s_names
             kw = {"reference_columns": s_refs} if s_refs else {}
+            # Only identity-carrying samples (per-dispatch aggregates) can be bound to a
+            # process; a plain sampled series has no pid column to filter on.
+            if "pid" in s_names:
+                proc = processes.get(gpu)
+                raw_pid = (proc.result if proc is not None else {}).get("pid")
+                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                    kw["dispatch_pid"] = raw_pid
             if getattr(hw, "resolution", "time_series") == "per_dispatch":
                 kw["resolution"] = "per_dispatch"
             aligned, block = decode.align_hardware(timeline, window, s_arr, hw.source, **kw)

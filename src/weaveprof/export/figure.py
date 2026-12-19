@@ -442,10 +442,18 @@ def write(
     )
     lines = notes(timeline) + flag_notes(flags)
     hw_obj = getattr(capture, "hardware", None)
-    eff_res = hardware_resolution or getattr(hw_obj, "resolution", "time_series")
+    # The resolution actually measured this run is the sole authority; the platform default
+    # is only a description for when there is no HardwareData (P0-3). A per_dispatch capture
+    # must never be drawn as a kHz time series just because the platform defaults to one.
+    if hw_obj is not None:
+        eff_res = getattr(hw_obj, "resolution", None) or hardware_resolution or "time_series"
+    else:
+        eff_res = hardware_resolution or "time_series"
     eff_freq = hw_freq_hz
     if eff_freq is None and hw_obj is not None:
         eff_freq = getattr(hw_obj, "frequency_hz", None)
+    if eff_res == "per_dispatch":
+        eff_freq = None
     info = _draw(
         panels, timeline, probe, capture, path, lines, hardware, hardware_why, _flagged(flags),
         curves=curves, device_name=device_name, arch=arch, hw_freq_hz=eff_freq,

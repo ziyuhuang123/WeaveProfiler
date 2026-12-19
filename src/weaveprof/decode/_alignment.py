@@ -31,6 +31,9 @@ ALIGN_ABS_FLOOR_NS = 5_000.0  # minimum absolute boundary slack (ns) for short k
 ALIGN_PERIOD_FACTOR = 1.5  # sample-period multiplier for joint boundary slack
 
 
+_HARDWARE_METADATA = frozenset({"time", "pid", "end_time", "dispatch_id", "correlation_id"})
+
+
 _PAIR_KEY = np.dtype([("cta", "<i8"), ("slot", "<u4"), ("rank", "<i8")])
 
 
@@ -55,6 +58,7 @@ def align_hardware(
     *,
     reference_columns: Collection[str] = (),
     resolution: Literal["time_series", "per_dispatch"] = "time_series",
+    dispatch_pid: int | None = None,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -83,6 +87,21 @@ def align_hardware(
     if window_ns is None:
         block["why"] = "the profiled launch is not in the collector's trace"
         return None, block
+    if "pid" in (samples.dtype.names or ()):
+        pids = np.unique(samples["pid"])
+        if dispatch_pid is None:
+            if len(pids) != 1 or int(pids[0]) <= 0:
+                block["why"] = "hardware samples do not have one unambiguous process identity"
+                block["not_collected"] = True
+                return None, block
+            dispatch_pid = int(pids[0])
+        samples = samples[samples["pid"] == int(dispatch_pid)]
+        block["dispatch_pid"] = int(dispatch_pid)
+        if not len(samples):
+            block["why"] = f"not collected: no hardware samples belong to PID {dispatch_pid}"
+            block["samples_in_window"] = 0
+            block["not_collected"] = True
+            return None, block
     start, end = window_ns
     span = float(end - start)
     last = float(timeline.warps["end"].max()) if len(timeline.warps) else 0.0
@@ -98,27 +117,49 @@ def align_hardware(
 
     t = samples["time"] - start
     end_bound = min(span, last) if last > 0.0 else span
-    inside = (t >= 0) & (t <= end_bound)
-    if not inside.any() and end_bound < span:
-        end_bound = span
-        inside = (t >= 0) & (t <= span)
+    if resolution == "per_dispatch":
+        inside = samples["time"] == start
+        if "end_time" in (samples.dtype.names or ()):
+            inside &= samples["end_time"] == end
+    else:
+        inside = (t >= 0) & (t <= end_bound)
+        if not inside.any() and end_bound < span:
+            end_bound = span
+            inside = (t >= 0) & (t <= span)
     if not inside.any():  # PR 14c, S3: one of four GPUs had none in its window
-        if len(t) and t.min() < 0 < t.max():  # on both sides: the sampling stopped in between
-            where = (
-                f"samples lie both before and after it ({int(t.min())} to {int(t.max())} ns from "
-                "the kernel's start): the sampling had a gap over this stretch"
+        if resolution == "per_dispatch":
+            block["why"] = (
+                "not collected: no per-dispatch aggregate exactly matches the profiled "
+                f"PID/dispatch window [{start}, {end}]"
             )
-        elif len(t):
-            where = f"its {len(t)} samples lie from {int(t.min())} to {int(t.max())} ns from it"
         else:
-            where = "this GPU has no sample at all"
-        block["why"] = (
-            f"not collected: no sample falls in the kernel's window (0 to {int(span)} ns): {where}"
-        )
+            if len(t) and t.min() < 0 < t.max():  # sampling stopped over this stretch
+                where = (
+                    f"samples lie both before and after it ({int(t.min())} to {int(t.max())} ns "
+                    "from the kernel's start): the sampling had a gap over this stretch"
+                )
+            elif len(t):
+                where = f"its {len(t)} samples lie from {int(t.min())} to {int(t.max())} ns from it"
+            else:
+                where = "this GPU has no sample at all"
+            block["why"] = (
+                f"not collected: no sample falls in the kernel's window (0 to {int(span)} ns): "
+                f"{where}"
+            )
         block["samples_in_window"] = 0
         block["not_collected"] = True  # treated the same as a GPU with no metrics at all (code 2)
         return None, block
-    curve_names = [name for name in (samples.dtype.names or ()) if name != "time"]
+    if resolution == "per_dispatch" and int(inside.sum()) != 1:
+        block["why"] = (
+            "per-dispatch hardware identity is ambiguous: "
+            f"{int(inside.sum())} aggregates exactly match PID/window [{start}, {end}]"
+        )
+        block["samples_in_window"] = int(inside.sum())
+        block["not_collected"] = True
+        return None, block
+    curve_names = [
+        name for name in (samples.dtype.names or ()) if name not in _HARDWARE_METADATA
+    ]
     ref_set = set(reference_columns)
     sampled_names = [name for name in curve_names if name not in ref_set]
     if ref_in_curves := tuple(name for name in curve_names if name in ref_set):
@@ -159,16 +200,15 @@ def align_hardware(
     aligned = samples[inside].copy()
     aligned["time"] = t[inside]
     if resolution == "per_dispatch":
-        # A per-dispatch aggregate is one constant value for the whole dispatch. Keep it
-        # as a flat two-endpoint band (never interpolated or resampled as a time series).
-        names = [name for name in (aligned.dtype.names or ()) if name != "time"]
+        # Exactly one dispatch was identified above. Repeat only that dispatch's aggregate
+        # across its interval; never average a neighbour into a synthetic time series.
         band = np.zeros(2, dtype=aligned.dtype)
         band["time"] = [0.0, float(end_bound)]
-        for name in names:
-            vals = np.asarray(aligned[name], dtype=np.float64)
-            finite = vals[np.isfinite(vals)]
-            band[name] = float(np.mean(finite)) if len(finite) else np.nan
+        for name in curve_names:
+            value = float(aligned[name][0])
+            band[name] = value if np.isfinite(value) else np.nan
         aligned = band
+    aligned = aligned[["time", *curve_names]]
     block.update(
         available=True,
         samples_in_window=int(inside.sum()),
@@ -411,18 +451,13 @@ def region_hardware(
     The curves are the whole GPU's; a region runs on some warps at a time. So each
     sample is weighted by the share of the region's warps that are inside it at that
     moment: weight = warps inside now / warps that ever run it. A region that no
-    sample falls in gets None. For a per-dispatch aggregate the constant dispatch
-    value applies to every region (no time weighting is invented)."""
+    sample falls in gets None. A whole-dispatch aggregate has no region-level time
+    resolution, so it is reported as unavailable rather than copied onto every region."""
     found = {}
     times = aligned["time"]
     curves = [name for name in aligned.dtype.names if name != "time"]
     if resolution == "per_dispatch":
-        constant = {}
-        for name in curves:
-            vals = np.asarray(aligned[name], dtype=np.float64)
-            finite = vals[np.isfinite(vals)]
-            constant[name] = float(finite[0]) if len(finite) else None
-        return {ref: dict(constant) for ref in timeline.refs}
+        return {ref: dict.fromkeys(curves) for ref in timeline.refs}
     for ref in timeline.refs:
         span = timeline.spans[ref]
         warps = len(np.unique(span["segment"]))
