@@ -1051,3 +1051,179 @@ def test_dcs_reads_the_current_pp_dpm_sclk_level(dcs_program, tmp_path):
     by_pci = {_dcs_pci(p): _dcs_rows(p)[1] for p in sorted(out.iterdir())}
     assert [row[7] for row in by_pci["0000:a4:00.0"]] == ["1420.000", "1420.000"]
     assert [row[7] for row in by_pci["0000:c8:00.0"]] == ["nan", "nan"]
+
+
+# --- Astra Round-4 precise counterexample regressions (1 P0 + 3 P1) -------------------
+
+
+def test_sealed_cu_map_survives_cross_machine_reexport(tmp_path, monkeypatch):
+    """P0-1: the physical_id -> display_row map is sealed into summary.json per GPU, and a
+    post-hoc re-export reads ONLY that sealed map (by GPU label) — never the engine's mutable
+    cross-run cache and never a position in env.gpus_used. Two machines whose local caches
+    would renumber the units differently must select the identical units from one artifact."""
+    import json
+    import struct
+
+    from weaveprof import decode, pipeline
+    from weaveprof.export import Selection
+    from weaveprof.formats import records
+
+    out = tmp_path / "artifact"
+    (out / "input").mkdir(parents=True)
+    # Two warps on sparse physical CUs 4 and 9, the marker bit set as the HIP recorder writes.
+    physical, log2 = [4, 9], 3
+    seg = 16 << log2
+    buf = bytearray(len(physical) * seg + 40)
+    begin_tag, end_tag = 1, 2 | records.TAG_END
+    for w, phys in enumerate(physical):
+        base = w * seg
+        struct.pack_into("<4I", buf, base, records.STATE_CLOSED, 7, 1, 0)
+        t0, c0 = 1_000_000 + 10 * w, 5000
+        aux = records.AUX_SPARSE_PHYSICAL | phys
+        rows = [(t0, records.TAG_OPEN, aux), (c0, records.TAG_CLOCK, 0),
+                (c0 + 100, begin_tag, 0), (c0 + 600, end_tag, 0),
+                (t0 + 2000, records.TAG_CLOSE, aux), (c0 + 1000, records.TAG_CLOCK, 0)]
+        for i, (clock, tag, a) in enumerate(rows, start=1):
+            struct.pack_into("<QII", buf, base + 16 * i, clock, tag, a)
+    struct.pack_into("<10I", buf, len(physical) * seg, 1, 1, 1, 128, 1, 1, 0, 0, 0, 0)
+    (out / "records.bin").write_bytes(bytes(buf))
+    summary = {
+        "schema": 1, "code": 0,
+        "kernel": {"name": "k", "compiled": "_Z1kPf", "launch": 0, "grid": [1, 1, 1],
+                   "block": [128, 1, 1], "warps_per_cta": 2, "segment_records": 1 << log2},
+        "probes": [{"tag": begin_tag, "kind": "region_begin", "ref": "/regions/0"},
+                   {"tag": end_tag, "kind": "region_end", "ref": "/regions/0"}],
+        # gpus_used[0] is a decoy: a positional cards[gpu] lookup would bind the wrong device.
+        "env": {"device": "MI308X",
+                "gpus_used": [{"uuid": "decoy", "pci_bus": None},
+                              {"uuid": "u-sparse", "pci_bus": None}]},
+        "per_gpu": [{"gpu": 0, "device": {"uuid": "u-sparse", "ordinal": 0},
+                     "cu_rows": {"4": 0, "9": 1}}],
+    }
+    (out / "summary.json").write_text(json.dumps(summary))
+    (out / "input" / "probe.json").write_text(json.dumps({
+        "kernel": "k", "sources": {"k.hip": "sha256:" + "ab" * 32},
+        "regions": [{"name": "work", "file": "k.hip", "lines": [1, 2]}],
+    }))
+
+    def _no_cache(*_a, **_k):
+        raise AssertionError("re-export consulted the engine-global CU cache")
+
+    monkeypatch.setattr(pipeline, "_known_cu_rows", _no_cache)
+    assert pipeline._sealed_cu_rows(summary, 0) == {4: 0, 9: 1}
+    constants = pipeline._layout(out / "records.bin", 1 << log2, 2)
+    plan = pipeline._vocabulary(summary, out)
+    timeline = decode.read_timeline(
+        out / "records.bin", constants, plan, pipeline._sealed_cu_rows(summary, 0)
+    )
+    assert timeline.sparse_physical is True
+    assert timeline.warps["physical_id"].tolist() == [4, 9]
+    assert timeline.warps["sm"].tolist() == [0, 1]
+
+    covers = []
+    for machine in ("A", "B"):
+        cache = tmp_path / f"cache-{machine}"
+        cache.mkdir()
+        monkeypatch.setattr(pipeline.paths, "cu_maps", lambda c=cache: c)
+        target = tmp_path / f"trace-{machine}.perfetto-trace.gz"
+        answer = pipeline.export_trace(out, 0, Selection((0, 1), None), target)
+        assert answer["bytes"] > 0
+        covers.append(answer["covers"]["sms_chosen_for_detail"])
+    assert covers[0] == covers[1] == [0, 1]
+
+
+def test_dcs_joint_pid_device_attribution_rejects_cross_mismatch(tmp_path, monkeypatch):
+    """P1-1: PID 100 ran on GPU A, so its DCS series physically on GPU B must not be adopted
+    just because PID 100 is in the trace and GPU B was requested. Attribution is the JOINT
+    (pid, physical_device) pair, and the merge records the device-level observation scope."""
+    from tests.unit.test_amd import _dcs_window, _mi308x, _two_cards, _write_dcs
+    from weaveprof.platforms import amd
+
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    p = _mi308x()
+    base = 5_000_000_000_000_000
+    windows = [(base + i * 100_000, base + (i + 1) * 100_000, _dcs_window(142_000.0, 50.0, 90.0))
+               for i in range(3)]
+    uuid_a, uuid_b = "9df375f0f4e516de", "56a24ecf03af2238"
+    devices = [(0, uuid_a), (1, uuid_b)]
+    path_b = tmp_path / "dcs_100_0000-80-00.0.csv"
+    _write_dcs(path_b, windows, pci="0000:80:00.0")  # PID 100's series physically on GPU B
+    # The old PID-set-only check would wrongly adopt GPU B's series for a PID seen on GPU A.
+    assert amd._dcs_merge([path_b], p, devices, None, target_pids={100}) is not None
+    # The joint (pid, physical_device) check refuses the cross-mismatch.
+    assert amd._dcs_merge([path_b], p, devices, None, target_pairs={(100, uuid_a)}) is None
+    # The matching pair is adopted, and the observation scope is recorded in metadata.
+    hw = amd._dcs_merge([path_b], p, devices, None, target_pairs={(100, uuid_b)})
+    assert hw is not None and hw.uuids == {1: uuid_b}
+    assert hw.metadata["observation_scope"] == "(pid, physical_device, measurement_window)"
+    assert {"pid": 100, "uuid": uuid_b} in hw.metadata["observed"]
+
+
+def test_processes_seen_requires_every_declared_index(tmp_path, monkeypatch):
+    """P1-2: 'PID 7 is using 2 DRM devices' must return None when only one index line arrives,
+    or a banner closes the log before the second index, or a new PID header interrupts — never
+    a partial count and never a false zero."""
+    from tests.unit.test_amd import _two_cards
+    from weaveprof.platforms import amd
+
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    monkeypatch.setattr(amd.shutil, "which", lambda name: "/usr/bin/rocm-smi")
+    drm = tmp_path / "drm"
+    for minor, pci in ((128, "0000:0a:00.0"), (136, "0000:80:00.0")):
+        (drm / f"renderD{minor}").mkdir(parents=True)
+        (tmp_path / pci).mkdir()
+        (drm / f"renderD{minor}" / "device").symlink_to(tmp_path / pci)
+    # Both declared indices arrive: confirmed counts, one process per GPU.
+    monkeypatch.setattr(amd, "_ask", lambda cmd: "PID 7 is using 2 DRM device(s):\n0 1\n")
+    assert amd._processes_seen(drm_root=drm) == {"9df375f0f4e516de": 1, "56a24ecf03af2238": 1}
+    # Only one of the two declared indices arrives before EOF: None, never a partial count.
+    monkeypatch.setattr(amd, "_ask", lambda cmd: "PID 7 is using 2 DRM device(s):\n0\n")
+    assert amd._processes_seen(drm_root=drm) is None
+    # A banner closes the log before the second index arrives: None, never a false zero.
+    monkeypatch.setattr(amd, "_ask", lambda cmd: (
+        "PID 7 is using 2 DRM device(s):\n0\n"
+        "==== ROCm System Management Interface ====\n"
+    ))
+    assert amd._processes_seen(drm_root=drm) is None
+    # A new PID header before the previous one's indices all arrived: None.
+    monkeypatch.setattr(amd, "_ask", lambda cmd: (
+        "PID 7 is using 2 DRM device(s):\n0\nPID 8 is using 1 DRM device(s):\n1\n"
+    ))
+    assert amd._processes_seen(drm_root=drm) is None
+
+
+def test_half_overlap_counter_windows_flagged_and_excluded_from_pure_mean():
+    """P1-3: a DCS counter window whose bracket straddles the kernel boundary is flagged and
+    kept out of the pure in-kernel mean; every window's bracket, SCLK sample instant and
+    kernel_overlap_ratio are recorded."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from weaveprof.decode import _alignment
+
+    # Kernel window [1000, 2000] on the collector clock; the records' span matches it exactly.
+    timeline = SimpleNamespace(warps=np.array([(1000,)], dtype=[("end", "<f8")]))
+    dtype = np.dtype([("time", "<i8"), ("sm_active_pct", "<f8"),
+                      ("counter_window_begin_ns", "<i8"), ("counter_window_end_ns", "<i8"),
+                      ("sclk_sample_ns", "<i8")])
+    samples = np.array([
+        (1150, 50.0, 1100, 1200, 1190),   # fully inside
+        (2000, 90.0, 1900, 2100, 2090),   # straddles the kernel's end: half overlap
+        (1350, 70.0, 1300, 1400, 1390),   # fully inside
+    ], dtype=dtype)
+    aligned, block = _alignment.align_hardware(
+        timeline, (1000, 2000), samples, "dcs", resolution="time_series"
+    )
+    assert block["available"] is True
+    assert len(aligned) == 3  # the boundary window still rides along for the figure
+    # The pure in-kernel mean excludes the half-overlap window: (50 + 70) / 2, not with 90.
+    assert block["curves"]["sm_active_pct"]["mean"] == 60.0
+    assert block["boundary_windows_excluded"] == 1
+    windows = block["counter_windows"]
+    assert len(windows) == 3
+    assert [w["boundary_crossing"] for w in windows] == [False, True, False]
+    assert [w["kernel_overlap_ratio"] for w in windows] == [1.0, 0.5, 1.0]
+    assert windows[1]["counter_window_begin_ns"] == 1900
+    assert windows[1]["counter_window_end_ns"] == 2100
+    assert windows[1]["sclk_sample_ns"] == 2090

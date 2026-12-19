@@ -799,6 +799,7 @@ def test_capture_data_carries_kernel_facts_only():
         "uuids",
         "missing",
         "resolution",
+        "metadata",
     ]
     assert KERNEL.names == ("pid", "device", "start", "end", "name")
 
