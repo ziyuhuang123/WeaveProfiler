@@ -1541,11 +1541,17 @@ def _aggregate_dense_row_bars(
 
 
 def _proportional_pixel_heights(col: np.ndarray, height_px: int) -> list[int]:
-    """Allocate `height_px` vertical pixels strictly proportional to positive shares in `col`."""
-    tot = float(col.sum())
-    if tot <= 1e-12 or height_px <= 0:
+    """Allocate `height_px` vertical pixels strictly proportional to positive shares in `col`.
+
+    Weights are filtered (non-finite or `<= 1e-12`) *before* summing, so the total always
+    describes exactly the weights that can receive pixels and every allocated column keeps
+    all `height_px` pixels instead of silently dropping sub-threshold ones.
+    """
+    vals = [float(v) if math.isfinite(v) and v > 1e-12 else 0.0 for v in col.tolist()]
+    tot = sum(vals)
+    if tot <= 0.0 or height_px <= 0:
         return [0] * len(col)
-    raw = [height_px * float(v) / tot if v > 1e-12 else 0.0 for v in col.tolist()]
+    raw = [height_px * v / tot for v in vals]
     px = [int(math.floor(r)) for r in raw]
     # Keep any stage holding >= 1 pixel's share visible even under rounding.
     for i, r in enumerate(raw):
@@ -1566,6 +1572,22 @@ def _proportional_pixel_heights(col: np.ndarray, height_px: int) -> list[int]:
     return px
 
 
+def _ribbon_target_height_px(
+    ax: Any, bar_h: float, n_rows: int, *, save_dpi: float | None = None
+) -> int:
+    """Vertical pixel budget one row bar occupies in the exported image.
+
+    Derived from the axes' fractional position (available without a renderer) and the DPI the
+    figure is saved at, so the ribbon is allocated directly at its final pixel resolution
+    instead of being quantized twice by a fixed buffer plus `imshow` rescaling.
+    """
+    fig = ax.figure
+    dpi = float(fig.dpi if save_dpi is None else save_dpi)
+    ax_h_in = float(ax.get_position().height) * float(fig.get_figheight())
+    px = dpi * ax_h_in * (float(bar_h) / float(max(1, n_rows)))
+    return max(1, int(round(px)))
+
+
 def _colour_to_rgb_u8(colour: Any) -> tuple[int, int, int]:
     if isinstance(colour, str):
         return _hex_to_rgb_u8(colour)
@@ -1583,13 +1605,15 @@ def _aggregate_dense_row_ribbon(
     *,
     n_bins: int = PANEL_C_DENSE_BINS,
     gap_tol: float = 0.0,
-    height_px: int = 24,
+    height_px: int,
 ) -> tuple[list[tuple[float, float, int]], list[tuple[float, float, np.ndarray]]]:
     """Summarize an ultra-dense warp row without `argmax` single-color erasure.
 
     Sparse isolated bursts remain exact vector runs `(s, e, kind)`. Dense contiguous
     segments become `(seg_s, seg_e, rgba)` stacked stage-share ribbons where every bin
     column stacks present stages vertically in proportion to their exact self-time share.
+    `height_px` MUST be the row bar's pixel budget at the exported resolution
+    (`_ribbon_target_height_px`), never an arbitrary intermediate buffer height.
     """
     segments, target_bin_w = _flatten_and_segment_row_bars(
         row_bars, n_bins=n_bins, gap_tol=gap_tol
@@ -1630,11 +1654,11 @@ def _aggregate_dense_row_ribbon(
         rgbs = [_colour_to_rgb_u8(region_colours[k]) for k in uniq_k]
         rgba = np.zeros((height_px, seg_bins, 4), dtype=np.uint8)
         for bi in range(seg_bins):
-            col = acc[:, bi]
-            if float(col.sum()) <= 1e-12:
+            heights = _proportional_pixel_heights(acc[:, bi], height_px)
+            if not any(heights):
                 continue
             y = 0
-            for ki, h_k in enumerate(_proportional_pixel_heights(col, height_px)):
+            for ki, h_k in enumerate(heights):
                 if h_k <= 0:
                     continue
                 y_end = min(height_px, y + h_k)

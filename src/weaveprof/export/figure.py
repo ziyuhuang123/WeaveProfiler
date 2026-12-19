@@ -121,12 +121,19 @@ from weaveprof.export._panel_b import _eff_xlim as _eff_xlim
 from weaveprof.export._panel_b import _every_sm as _every_sm
 from weaveprof.export._panel_b import _exclusive_region_grid as _exclusive_region_grid
 from weaveprof.export._panel_b import _executions as _executions
+from weaveprof.export._panel_b import (
+    _flatten_and_segment_row_bars as _flatten_and_segment_row_bars,
+)
 from weaveprof.export._panel_b import _gpu_sort_key as _gpu_sort_key
 from weaveprof.export._panel_b import _matches_kernel_name as _matches_kernel_name
 from weaveprof.export._panel_b import _no_ticks as _no_ticks
 from weaveprof.export._panel_b import _pack_iv_batch as _pack_iv_batch
 from weaveprof.export._panel_b import _panel_b_flicker_rate as _panel_b_flicker_rate
 from weaveprof.export._panel_b import _places as _places
+from weaveprof.export._panel_b import (
+    _proportional_pixel_heights as _proportional_pixel_heights,
+)
+from weaveprof.export._panel_b import _ribbon_target_height_px as _ribbon_target_height_px
 from weaveprof.export._panel_b import _sm_cta_set as _sm_cta_set
 from weaveprof.export._panel_b import _smooth_panel_b_noisy_sms as _smooth_panel_b_noisy_sms
 from weaveprof.export._panel_b import _subtract_sorted_intervals as _subtract_sorted_intervals
@@ -927,7 +934,9 @@ def _select_legend_regions(
     Keeps all regions when `<= LEGEND_FILTER_MIN_REGIONS` are declared. Above that, keeps
     any flagged region and any region occupying `>= LEGEND_MIN_VISIBLE_SHARE` of Panel B
     painted pixels or any displayed Panel C/D row, collapsing >=2 minor executed stages into
-    a single muted summary count (and hiding unexecuted 0-event regions).
+    a single muted summary count (and hiding unexecuted 0-event regions). Panel C/D shares are
+    innermost self-time — the same basis the dense-row ribbon paints — so a parent stage is
+    never credited with the time its children own.
     """
     n_reg = len(probe.regions)
     if n_reg <= LEGEND_FILTER_MIN_REGIONS:
@@ -947,22 +956,24 @@ def _select_legend_regions(
         span_us = t1 - t0
         if span_us <= 0.0 or not len(p.bars):
             continue
-        by_rk: dict[tuple[int, int], list[tuple[float, float]]] = {}
-        for row_i, kind_i, s_us, e_us in zip(
-            p.bars["row"].tolist(),
-            p.bars["kind"].tolist(),
-            p.bars["start"].tolist(),
-            p.bars["end"].tolist(),
-            strict=True,
-        ):
-            if 0 <= kind_i < n_reg:
-                cs, ce = max(t0, float(s_us)), min(t1, float(e_us))
-                if ce > cs:
-                    by_rk.setdefault((int(row_i), int(kind_i)), []).append((cs, ce))
-        for (_row_i, kind_i), ivs in by_rk.items():
-            merged_dur = sum(e - s for s, e in _merged_intervals_us(ivs))
-            if merged_dur > 0.0:
-                row_sh = merged_dur / span_us
+        # Innermost self-time per row, exactly the basis the dense-row ribbon paints: a parent
+        # covering its child for 99% of the window owns 1%, not the merged 100%.
+        order = np.argsort(p.bars["row"], kind="mergesort")
+        sb = p.bars[order]
+        _, row_starts = np.unique(sb["row"], return_index=True)
+        bounds = [*row_starts.tolist(), len(sb)]
+        for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+            segments, _bin_w = _flatten_and_segment_row_bars(sb[a:b])
+            self_us: dict[int, float] = {}
+            for seg in segments:
+                for s_us, e_us, kind_i in seg:
+                    if not 0 <= kind_i < n_reg:
+                        continue
+                    cs, ce = max(t0, float(s_us)), min(t1, float(e_us))
+                    if ce > cs:
+                        self_us[kind_i] = self_us.get(kind_i, 0.0) + (ce - cs)
+            for kind_i, self_dur in self_us.items():
+                row_sh = self_dur / span_us
                 visible_share[kind_i] = max(visible_share.get(kind_i, 0.0), row_sh)
                 share_sum[kind_i] = share_sum.get(kind_i, 0.0) + row_sh
 
@@ -1349,6 +1360,7 @@ def _draw(
             _draw_warp_panel(
                 ax, p_d, probe, colours, is_zoom=(p_d.kind == "zoom"), yt_fs=yt_fs,
                 plot_w_px=plot_w_px, xlim_span=None if p_d.kind == "zoom" else shared_span,
+                save_dpi=DPI,
             )
             warp_axes.append(ax)
             warp_fs_by_ax.append(yt_fs)

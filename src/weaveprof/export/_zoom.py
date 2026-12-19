@@ -43,6 +43,7 @@ from weaveprof.export._panel_b import (
     _eff_xlim,
     _executions,
     _places,
+    _ribbon_target_height_px,
 )
 from weaveprof.export._typography import (
     _build_warp_rows,
@@ -637,6 +638,7 @@ def _draw_warp_panel(
     ax: Any, panel: Panel, probe: ProbeSpec, colours: list[tuple[float, float, float]],
     *, is_zoom: bool, yt_fs: float, plot_w_px: float,
     xlim_span: tuple[float, float] | None = None,
+    save_dpi: float | None = None,
 ) -> None:
     """Shared renderer for Panel C (unfolded warps or folded CTA/lane tracks) and Panel D."""
     from matplotlib.collections import LineCollection
@@ -696,7 +698,8 @@ def _draw_warp_panel(
 
     # 1. Main region bars (zero `///` hatching) + async WAIT sub-bars
     row_tot_dur: dict[int, float] = {}
-    dense_rows: set[int] = set()
+    dense_rows: set[int] = set()  # rows whose raw bars are replaced by aggregated runs
+    ribbon_rows: set[int] = set()  # subset of dense_rows that actually painted a ribbon
     if not is_zoom and not panel.folded and len(bars):
         pos_b = bars[bars["kind"] >= 0]
         for r_i, d_i in zip(
@@ -721,14 +724,17 @@ def _draw_warp_panel(
                 )
                 if med_px >= PANEL_C_DENSE_MAX_MED_PX or wide_share > 0.5:
                     continue
+                has_s = _has_sub_strip(row_id)
+                h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
                 sparse_runs, ribbons = _aggregate_dense_row_ribbon(
-                    sub_r, colours, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol
+                    sub_r, colours, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol,
+                    height_px=_ribbon_target_height_px(ax, h, n_rows, save_dpi=save_dpi),
                 )
                 if not sparse_runs and not ribbons:
                     continue
                 dense_rows.add(row_id)
-                has_s = _has_sub_strip(row_id)
-                h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
+                if ribbons:
+                    ribbon_rows.add(row_id)
                 yrange = (yc - h / 2.0, h)
                 by_kind: dict[int, list[tuple[float, float]]] = {}
                 for a_r, c_r, k_r in sparse_runs:
@@ -1145,8 +1151,8 @@ def _draw_warp_panel(
     ax.tick_params(axis="y", colors="#334155")
     ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
     x_label_text = panel.x_label
-    if not is_zoom and not panel.folded and dense_rows:
-        binned_rng = _format_binned_row_ranges(sorted(dense_rows), panel.rows)
+    if not is_zoom and not panel.folded and ribbon_rows:
+        binned_rng = _format_binned_row_ranges(sorted(ribbon_rows), panel.rows)
         binned_note = f"stage-share ribbon on {binned_rng} (raw events in D)"
         x_label_text = f"{x_label_text} · {binned_note}" if x_label_text else binned_note
     ax.set_xlabel(x_label_text, fontsize=8.8, fontweight="bold", color="#1E293B")
