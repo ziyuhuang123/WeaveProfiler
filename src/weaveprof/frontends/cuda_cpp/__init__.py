@@ -25,6 +25,7 @@ from weaveprof.recorders import cuda_cpp as recorder
 
 class CudaCpp:
     name = "cuda_cpp"
+    recorder = recorder
     # Any C or C++ source or header: kernels pull in headers of every spelling.
     suffixes = (".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx")
     suffixes += (".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp")
@@ -47,7 +48,7 @@ class CudaCpp:
         copy was made (runner.make_copy): this is the call that actually writes, and
         it must not depend on being called after that check.
         """
-        text = recorder.text(**asdict(constants))
+        text = self.recorder.text(**asdict(constants))
         base = copy_dir.resolve()
         for name, data in instrument.files(plan, text).items():
             path = copy_dir / name
@@ -59,7 +60,7 @@ class CudaCpp:
 
     def pasted_header(self) -> str:
         """The recorder, after its constants."""
-        return recorder.header()
+        return self.recorder.header()
 
     def run_env(self, constants: RecorderConstants) -> dict[str, str]:
         """Nothing: the recorder is compiled into the copy."""
