@@ -11,6 +11,7 @@ or choosing GPUs (read from `CUDA_VISIBLE_DEVICES` inside the run).
 
 import contextlib
 import ctypes
+import math
 import os
 import pwd
 import re
@@ -20,6 +21,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -31,8 +33,16 @@ from weaveprof import runonce
 from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check, HardwareMode
-from weaveprof.model import CaptureData, HardwareData, Instance, Op
-from weaveprof.platforms.base import Gpu, HardwareCurve, Platform, Tool, UnitLimits
+from weaveprof.model import CaptureData, HardwareData, Instance, Op, PowerData
+from weaveprof.platforms.base import (
+    Gpu,
+    HardwareCurve,
+    Platform,
+    PowerSampler,
+    Tool,
+    UnitLimits,
+    Vendor,
+)
 
 REPORT = "collect"  # report stem in raw_dir: collect-<hex>.nsys-rep / .sqlite
 SUDO = "/usr/bin/sudo"  # preferred system sudo (avoids wrapper scripts on PATH)
@@ -108,8 +118,15 @@ EFFECTIVE_TENSOR_CURVE = "effective_tensor_pct"
 TENSOR_CURVE = "tensor_active_pct"
 _NVML_LIB = "libnvidia-ml.so.1"
 _NVML_CLOCK_SM = 1
+_NVML_FI_DEV_POWER_INSTANT = 186
 NVML_TIMEOUT_S = 2.0
 _HZ_AS_MHZ_MEDIAN = 1e5  # a "MHz" metric whose median exceeds this is stored in Hz
+POWER_INTERVAL_S = 0.02
+POWER_MAX_ROWS = 30_000
+POWER_DTYPE = np.dtype([
+    ("mono_ns", "<i8"), ("unix_ns", "<i8"), ("query_ns", "<i8"), ("sensor_ts_us", "<i8"),
+    ("power_w", "<f8"), ("power_limit_w", "<f8"), ("limit_code", "<i1"), ("sensor_code", "<i1"),
+])
 
 _AMPERE_MAIN = ("HMMA", "IMMA", "DMMA", "LDGSTS")
 _ADA_MAIN = ("HMMA", "IMMA", "DMMA", "QMMA", "LDGSTS")
@@ -169,7 +186,9 @@ _GENERIC_ARCHS: dict[str, Platform] = {
     ),
     "10.0": _blackwell("SM100", _BW_ARCHS),
     "10.1": _blackwell("SM101", _BW_ARCHS),
-    "10.3": _blackwell("SM103", ("sm_103a", "sm_103", *_BW_ARCHS), metric_set="gb11x"),
+    "10.3": _blackwell("SM103", ("sm_103a", "sm_103", *_BW_ARCHS), metric_set="gb11x").model_copy(
+        update={"power_min_refresh_ns": 90_000_000}
+    ),
 }
 
 
@@ -202,8 +221,16 @@ def _local_tmp_dir() -> str | None:
     return str(local) if local.is_dir() and os.access(local, os.W_OK | os.X_OK) else None
 
 
-class Nvidia:
+class Nvidia(Vendor):
+    """The vendor implementation for this machine's devices.
+
+    Inherits the protocol's default `calibrate_timer_domains` (None): these devices
+    declare one wall timer, so there is no cross-domain offset to measure here.
+    """
+
     name = "nvidia"
+    runonce_backend = "cuda"
+    reference_curves = ("sm_clock_max_mhz",)
     # Passed through the runner's allow-list; secret-like names are still filtered out.
     environment = ("CUDA_", "NVIDIA_", NSYS_ENV, HW_ENV_PREFIX)
     devices_variable = "CUDA_VISIBLE_DEVICES"
@@ -320,7 +347,10 @@ class Nvidia:
         devices: Sequence[tuple[int, str]] = (),
         frequency_hz: int | None = None,
         output_dir: Path | None = None,
+        targets: Sequence[tuple[str, int]] = (),
     ) -> CaptureData:
+        # `targets` (the run's (UUID, pid) processes) needs no dispatch-level alignment
+        # here: this backend's hardware axis is the session clock, not matched dispatches.
         source_dir = output_dir if output_dir is not None else raw_dir
         reports = sorted(source_dir.glob(f"{REPORT}*.nsys-rep"))
         exports = sorted(source_dir.glob(f"{REPORT}*.sqlite"))
@@ -348,7 +378,59 @@ class Nvidia:
                 )
         kernels, names, mangled = _kernels(database)
         hardware = _hardware(database, platform, devices, frequency_hz) if devices else None
-        return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled, hardware)
+        session_mono, session_unix = _session_start(database)
+        return CaptureData(
+            "nsys cuda trace", visible_devices, kernels, names, mangled, hardware,
+            session_mono, session_unix,
+        )
+
+    def power_scope(
+        self, env: Mapping[str, str] | None = None, *, wide: bool = False
+    ) -> dict[str, str]:
+        """Environment for board-power sampling.
+
+        Under sudo the collector restores the target's environment, so the GPU that runs
+        need not be the one run.json names: dropping the visibility restriction and asking
+        for every device makes discovery cover all physical GPUs.
+        """
+        scope = dict(env or {})
+        if not wide:
+            return scope
+        scope.pop(self.devices_variable, None)
+        scope[HW_DEVICES_ENV] = "all"
+        return scope
+
+    def power_sampler(
+        self, env: Mapping[str, str] | None = None, platform: Platform | None = None
+    ) -> PowerSampler:
+        """Board-level NVML power sampler respecting `env` device scope and MIG limits.
+
+        Power is attributed to a run by the physical GPU UUID its helper reports, and this
+        sampler starts before the run has chosen a device: sampling only the first visible
+        GPU would leave a run on any other GPU of the machine unmatched. So every visible
+        GPU is sampled unless the caller pinned the scope itself, by `WEAVEPROF_HW_DEVICES`
+        or by a device variable naming exactly one GPU.
+        """
+        min_ref = platform.power_min_refresh_ns if platform is not None else None
+        scope = dict(env or {})
+        visible = scope.get(self.devices_variable)
+        pinned = visible is not None and len([t for t in visible.split(",") if t.strip()]) == 1
+        if not scope.get(HW_DEVICES_ENV) and not pinned:
+            scope[HW_DEVICES_ENV] = "all"
+        try:
+            devs = self.hardware_devices(scope)
+        except Exception as error:  # noqa: BLE001
+            return _PowerSampler(set(), min_refresh_ns=min_ref, fail_why=f"discovery: {error}")
+        non_mig = [u for _, u in devs if not u.strip().upper().startswith("MIG-")]
+        if devs and not non_mig:
+            return _PowerSampler(
+                set(), min_refresh_ns=min_ref,
+                fail_why="board-level power cannot be attributed to MIG instances",
+            )
+        want = {_uuid(u) for u in non_mig if _uuid(u)}
+        if not want:
+            return _PowerSampler(set(), min_refresh_ns=min_ref, fail_why="no target GPU UUIDs")
+        return _PowerSampler(want, min_refresh_ns=min_ref)
 
     def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
         """Check whether `nsys` (and `sudo`, if needed) can run in `mode`. Never calls `sudo`."""
@@ -1128,10 +1210,11 @@ def _with_effective_tensor(
         for name in table.dtype.names or ():
             extra[name] = table[name]
         f_max = boost.get(_uuid(uuid), float("nan"))
-        extra[CLOCK_MAX_CURVE] = f_max
+        clk = table[CLOCK_CURVE]
+        extra[CLOCK_MAX_CURVE] = np.where(~np.isnan(clk), f_max, np.nan)
         eff = np.full(len(table), np.nan, dtype=np.float64)
         if np.isfinite(f_max) and f_max > 0:
-            clk, ten = table[CLOCK_CURVE], table[TENSOR_CURVE]
+            ten = table[TENSOR_CURVE]
             ok = np.isfinite(clk) & (clk > 0) & np.isfinite(ten) & (ten >= 0)
             eff[ok] = ten[ok] * clk[ok] / f_max
         extra[EFFECTIVE_TENSOR_CURVE] = eff
@@ -1286,3 +1369,253 @@ def _kernels(database: Path) -> tuple[np.ndarray, tuple[str, ...], tuple[str, ..
     for i, (gpid, device, start, end, name, _) in enumerate(rows):
         kernels[i] = ((gpid >> 24) & 0xFFFFFF, device, start, end, index[name])
     return kernels, tuple(demangled[m] for m in mangled), mangled
+
+
+def _session_start(database: Path) -> tuple[int | None, int | None]:
+    """Collector session `(monotonic_ns, utc_ns)` anchor from nsys metadata, or `(None, None)`."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
+            found = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='TARGET_INFO_SESSION_START_TIME'"
+            ).fetchone()
+            row = found and db.execute(
+                "SELECT systemClockNs, utcEpochNs FROM TARGET_INFO_SESSION_START_TIME LIMIT 1"
+            ).fetchone()
+        if not row or row[0] is None or row[1] is None:
+            return None, None
+        return int(row[0]), int(row[1])
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        return None, None
+
+
+class _NvmlValue(ctypes.Union):
+    _fields_ = [
+        ("dVal", ctypes.c_double), ("uiVal", ctypes.c_uint), ("ulVal", ctypes.c_ulong),
+        ("ullVal", ctypes.c_ulonglong), ("sllVal", ctypes.c_longlong), ("siVal", ctypes.c_int),
+    ]
+
+
+class _NvmlFieldValue(ctypes.Structure):
+    _fields_ = [
+        ("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
+        ("latencyUsec", ctypes.c_longlong), ("valueType", ctypes.c_int),
+        ("nvmlReturn", ctypes.c_int), ("value", _NvmlValue),
+    ]
+
+
+def _mw_query(fn: Any, handle: ctypes.c_void_p) -> float:
+    mw = ctypes.c_uint()
+    ok = fn is not None and fn(handle, ctypes.byref(mw)) == 0 and mw.value > 0
+    return float(mw.value) / 1000.0 if ok else float("nan")
+
+
+def _bind_cint(lib: Any, sym: str, argtypes: list[Any]) -> Any:
+    if (fn := getattr(lib, sym, None)) is not None:
+        fn.argtypes, fn.restype = argtypes, ctypes.c_int
+    return fn
+
+
+class _PowerSampler:
+    """Poll NVML instant (field 186) or averaged board power inside a bounded daemon thread."""
+
+    def __init__(
+        self, want_uuids: set[str], *, min_refresh_ns: int | None = None,
+        fail_why: str | None = None, driver_timeout_s: float = NVML_TIMEOUT_S,
+    ) -> None:
+        self.interval_s, self.driver_timeout_s = POWER_INTERVAL_S, driver_timeout_s
+        self.why: str | None = f"not available: {fail_why}" if fail_why else None
+        self._want_uuids, self._min_refresh_ns = set(want_uuids), min_refresh_ns
+        self._lib, self._thread, self._thread_error = None, None, None
+        self._fns, self._devices, self._rows, self._truncated = {}, [], {}, set()
+        self._ready, self._stop = threading.Event(), threading.Event()
+        self._began_mono_ns = self._ended_mono_ns = None
+
+    def _open(self, want_uuids: set[str]) -> None:
+        if not want_uuids:
+            raise RuntimeError("target GPU UUID set is empty")
+        lib = ctypes.CDLL(_NVML_LIB)
+        init = _bind_cint(lib, "nvmlInit_v2", []) or _bind_cint(lib, "nvmlInit", [])
+        if init is None or (rc := init()) != 0:
+            raise RuntimeError("nvmlInit missing" if init is None else f"nvmlInit returned {rc}")
+        self._lib = lib
+        _bind_cint(lib, "nvmlShutdown", [])
+        u_ptr = ctypes.POINTER(ctypes.c_uint)
+        get_count = (
+            _bind_cint(lib, "nvmlDeviceGetCount_v2", [u_ptr])
+            or _bind_cint(lib, "nvmlDeviceGetCount", [u_ptr])
+        )
+        h_args = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        by_idx = (
+            _bind_cint(lib, "nvmlDeviceGetHandleByIndex_v2", h_args)
+            or _bind_cint(lib, "nvmlDeviceGetHandleByIndex", h_args)
+        )
+        for sym in ("nvmlDeviceGetUUID", "nvmlDeviceGetName"):
+            if (fn := _bind_cint(lib, sym, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint])):
+                self._fns[sym] = fn
+        for sym in (
+            "nvmlDeviceGetPowerUsage", "nvmlDeviceGetEnforcedPowerLimit",
+            "nvmlDeviceGetPowerManagementLimit",
+        ):
+            if (fn := _bind_cint(lib, sym, [ctypes.c_void_p, u_ptr])) is not None:
+                self._fns[sym] = fn
+        fv_args = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_NvmlFieldValue)]
+        if (fv_fn := _bind_cint(lib, "nvmlDeviceGetFieldValues", fv_args)) is not None:
+            self._fns["fields"] = fv_fn
+        count = ctypes.c_uint()
+        if get_count is None or (rc := get_count(ctypes.byref(count))) != 0 or count.value == 0:
+            raise RuntimeError(f"no readable devices (count={count.value})")
+        get_uuid, get_name = self._fns.get("nvmlDeviceGetUUID"), self._fns.get("nvmlDeviceGetName")
+        if get_uuid is None or by_idx is None:
+            raise RuntimeError("nvmlDeviceGetUUID symbol missing")
+        for idx in range(count.value):
+            if self._stop.is_set() or {_uuid(d["uuid"]) for d in self._devices} >= want_uuids:
+                break
+            handle = ctypes.c_void_p()
+            ubuf, nbuf = ctypes.create_string_buffer(96), ctypes.create_string_buffer(96)
+            if by_idx(ctypes.c_uint(idx), ctypes.byref(handle)) != 0 or not handle.value:
+                continue
+            if get_uuid(handle, ubuf, ctypes.c_uint(96)) != 0:
+                continue
+            uuid = ubuf.value.decode("utf-8", "replace").strip()
+            if _uuid(uuid) not in want_uuids:
+                continue
+            has_n = get_name and get_name(handle, nbuf, ctypes.c_uint(96)) == 0
+            name = (nbuf.value if has_n else b"GPU").decode("utf-8", "replace").strip()
+            self._devices.append({"uuid": uuid, "name": name, "handle": handle})
+            self._rows[uuid] = []
+        if not self._devices:
+            raise RuntimeError("no target GPU matched NVML devices")
+
+    def start(self) -> None:
+        if self.why is not None or self._thread is not None or self._stop.is_set():
+            return
+        self._thread = threading.Thread(target=self._run, name="weaveprof-power", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=max(0.01, float(self.driver_timeout_s))):
+            self._stop.set()
+            self.why = "not available: power sensor initialization timed out"
+
+    def _read_power(self, handle: ctypes.c_void_p, fv: _NvmlFieldValue) -> tuple[float, int, int]:
+        if (fv_fn := self._fns.get("fields")) is not None:
+            fv.fieldId, fv.scopeId, fv.timestamp = _NVML_FI_DEV_POWER_INSTANT, 0, 0
+            ok = fv_fn(handle, 1, ctypes.byref(fv)) == 0 and fv.nvmlReturn == 0
+            if ok and fv.valueType == 1 and fv.value.uiVal > 0:
+                return float(fv.value.uiVal) / 1000.0, 1, int(fv.timestamp)
+        if self._stop.is_set():
+            return float("nan"), 0, 0
+        w = _mw_query(self._fns.get("nvmlDeviceGetPowerUsage"), handle)
+        return (w, 2, 0) if math.isfinite(w) else (float("nan"), 0, 0)
+
+    def _run(self) -> None:
+        fv = _NvmlFieldValue()
+        try:
+            try:
+                self._open(self._want_uuids)
+                self._began_mono_ns = time.monotonic_ns()
+            except Exception as error:  # noqa: BLE001
+                if self.why is None:
+                    self.why = f"not available: {type(error).__name__}: {error}"
+                return
+            finally:
+                self._ready.set()
+            while not self._stop.is_set():
+                began = time.monotonic_ns()
+                for dev in self._devices:
+                    if self._stop.is_set():
+                        break
+                    rows = self._rows[dev["uuid"]]
+                    if len(rows) >= POWER_MAX_ROWS:
+                        self._truncated.add(dev["uuid"])
+                        continue
+                    m0, u0 = time.monotonic_ns(), time.time_ns()
+                    power, scode, sts_us = self._read_power(dev["handle"], fv)
+                    m1, u1 = time.monotonic_ns(), time.time_ns()
+                    if self._stop.is_set():
+                        break
+                    enf_fn = self._fns.get("nvmlDeviceGetEnforcedPowerLimit")
+                    limit = _mw_query(enf_fn, dev["handle"])
+                    lcode = 1 if math.isfinite(limit) else 0
+                    if lcode == 0 and not self._stop.is_set():
+                        mgmt_fn = self._fns.get("nvmlDeviceGetPowerManagementLimit")
+                        limit = _mw_query(mgmt_fn, dev["handle"])
+                        lcode = 2 if math.isfinite(limit) else 0
+                    if self._stop.is_set():
+                        break
+                    rows.append((
+                        (m0 + m1) // 2, (u0 + u1) // 2, max(0, m1 - m0),
+                        sts_us, power, limit, lcode, scode,
+                    ))
+                self._stop.wait(max(0.0, self.interval_s - (time.monotonic_ns() - began) / 1e9))
+        except Exception as error:  # noqa: BLE001
+            self._thread_error = error
+        finally:
+            self._ready.set()
+            lib, self._lib = self._lib, None
+            if lib is not None:
+                with contextlib.suppress(Exception):
+                    lib.nvmlShutdown()
+
+    def stop(self) -> PowerData | None:
+        if self._ended_mono_ns is None:
+            self._ended_mono_ns = time.monotonic_ns()
+        self._stop.set()
+        if self._thread is not None:
+            wait_s = max(0.01, float(self.driver_timeout_s), self.interval_s * 10)
+            self._thread.join(timeout=wait_s)
+            if self._thread.is_alive():
+                self.why = "not available: power sampler thread did not stop in time"
+                return None
+            self._thread = None
+        err = self._thread_error
+        err_msg = f"{type(err).__name__}: {err}" if err is not None else None
+        if err_msg and self.why is None:
+            self.why = f"not available: {err_msg}"
+        samples, names, sources, kinds, refresh = {}, {}, {}, {}, {}
+        min_ref = self._min_refresh_ns if (self._min_refresh_ns or 0) > 0 else None
+        for dev in self._devices:
+            u, rows = dev["uuid"], self._rows.get(dev["uuid"], [])
+            if not rows:
+                continue
+            arr = np.array(rows, dtype=POWER_DTYPE)
+            ok = np.isfinite(arr["power_w"]) & (arr["power_w"] > 0)
+            if not ok.any():
+                continue
+            samples[u], names[u] = arr, dev["name"]
+            codes = {int(c) for c in arr["sensor_code"][ok].tolist() if int(c) in (1, 2)}
+            if codes == {1}:
+                kinds[u] = "instant"
+                if min_ref is not None:
+                    refresh[u] = int(min_ref)
+                    sources[u] = (
+                        f"NVML instant board power (field 186, >={min_ref / 1e6:.0f} ms refresh)"
+                    )
+                else:
+                    sources[u] = "NVML instant board power (field 186, refresh period unverified)"
+            elif codes == {2}:
+                kinds[u] = "average"
+                sources[u] = "NVML board power average (nvmlDeviceGetPowerUsage)"
+            else:
+                kinds[u] = "mixed"
+                sources[u] = "NVML mixed instant/average board power"
+        if not samples:
+            if self.why is None:
+                self.why = "not available: the power sensor returned no readable samples"
+            return None
+        uniq_src = set(sources.values())
+        top_src = next(iter(uniq_src)) if len(uniq_src) == 1 else "NVML per-GPU board power"
+        cap_win = (
+            (self._began_mono_ns, self._ended_mono_ns)
+            if self._began_mono_ns is not None and self._ended_mono_ns is not None else None
+        )
+        note = "board sensor readings without interpolation; curves require verified refresh period"
+        return PowerData(
+            top_src, self.interval_s, samples, names, sources, kinds, refresh,
+            capture_window_mono_ns=cap_win, complete=(err is None),
+            truncated_uuids=frozenset(self._truncated), error=err_msg, note=note,
+        )
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(0.01, float(self.driver_timeout_s)))
