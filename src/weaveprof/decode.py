@@ -131,6 +131,21 @@ region_hardware = _alignment.region_hardware
 _statistics = import_module("weaveprof.decode._statistics")
 _async_op_name = _statistics._async_op_name
 _groups = _statistics._groups
+_kernel_window = _statistics._kernel_window
+_partial = _statistics._partial
+_rate_rows = _statistics._rate_rows
+_time_of = _statistics._time_of
+_us = _statistics._us
+_warp_list = _statistics._warp_list
+_call_sites = _statistics._call_sites
+_echo = _statistics._echo
+_longest_each = _statistics._longest_each
+_pct = _statistics._pct
+_phase_flags = _statistics._phase_flags
+_phase_rows = _statistics._phase_rows
+_region = _statistics._region
+_site = _statistics._site
+_union_length = _statistics._union_length
 
 
 def summarize(
@@ -160,70 +175,6 @@ def summarize(
         tuple(flags),
     )
     return {name: metric(facts) for name, metric in METRICS.items()}
-
-
-def _warp_list(warps) -> str:
-    """[0, 1, 2, 5] -> "0-2,5"."""
-    warps, parts, i = sorted(int(w) for w in warps), [], 0
-    while i < len(warps):
-        j = i
-        while j + 1 < len(warps) and warps[j + 1] == warps[j] + 1:
-            j += 1
-        parts.append(str(warps[i]) if i == j else f"{warps[i]}-{warps[j]}")
-        i = j + 1
-    return ",".join(parts)
-
-
-def _us(values: np.ndarray, q: float) -> float | None:
-    return round(float(np.percentile(values, q)) / 1e3, 3) if len(values) else None
-
-
-def _time_of(facts: _Facts, segments: np.ndarray) -> float:
-    rows = np.isin(facts.timeline.warps["segment"], segments)
-    return float(facts.warp_time[rows].sum())
-
-
-def _kernel_window(facts: _Facts) -> list[float]:
-    """From the earliest entry anchor to the latest exit, on the global timer."""
-    end = facts.timeline.warps["end"]
-    return [0.0, round(float(end.max()) / 1e3, 3) if len(end) else 0.0]
-
-
-def _partial(facts: _Facts) -> dict | None:
-    """When warps filled their segments: what the other numbers cover. A full warp's records
-    stop where its segment filled, so the window, the regions' counts and times, the groups'
-    shares and the SMs' busy time count only what came before: they are lower bounds."""
-    w = facts.timeline.warps
-    full = w["lost"] > 0
-    if not full.any():
-        return None
-    _at_most(int(full.sum()), len(w), "more warps filled their segments than there are warps")
-    _at_least(int(w["lost"].sum()), 0, "a negative number of records was lost")
-    return {
-        "full_warps": int(full.sum()),
-        "lost_records": int(w["lost"].sum()),
-        "covers": "only what each full warp recorded before its segment filled: the window, "
-        "counts, times and shares here are lower bounds",
-    }
-
-
-def _rate_rows(facts: _Facts) -> dict:
-    """How each warp's cycles became ns: the median rate, and how many warps got their
-    rate from each source. Warps of the last two sources have an unreliable time line."""
-    w = facts.timeline.warps
-    measured = w["rate_from"] <= RATE_OTHERS
-    names = ("own_anchors", "sm_fit", "other_warps", "none")
-    by_source = {n: int((w["rate_from"] == i).sum()) for i, n in enumerate(names)}
-    unreliable = int((w["rate_from"] >= RATE_OTHERS).sum())
-    # Every warp got its rate from exactly one of the four, and the unreliable ones
-    # are two of those four.
-    _exactly(sum(by_source.values()), len(w), "the warps counted by rate source do not add up")
-    _at_most(unreliable, len(w), "more warps have an unreliable rate than there are warps")
-    return {
-        "ns_per_cycle": round(float(np.median(w["rate"][measured])), 4) if measured.any() else None,
-        "warps_by_source": by_source,
-        "unreliable_warps": unreliable,
-    }
 
 
 def _group_rows(facts: _Facts) -> list[dict]:
@@ -295,223 +246,6 @@ def _group_rows(facts: _Facts) -> list[dict]:
             }
         )
     return rows
-
-
-def _pct(part: float, whole: float) -> float | None:
-    """`part` as a percentage of `whole`, or None when there is no whole to divide by.
-
-    None, not 0.0: "nothing of it was covered" and "there is nothing to measure
-    it against" are different facts, and a reader cannot tell a 0.0 apart from
-    either. `waiting_pct` already said None for "there was no waiting"; the rest
-    of the summary now says it the same way.
-    """
-    return round(100 * float(part) / float(whole), 1) if whole else None
-
-
-def _union_length(spans: np.ndarray) -> float:
-    """Total length of the union of intervals, taken per warp (segment).
-
-    Per warp: sort by start, sweep once keeping the furthest end reached. One
-    running maximum serves every warp at once -- lift each warp's ends above the
-    one before, take the running maximum, put it back down -- so the sweep is a
-    handful of array operations rather than a loop over warps.
-
-    The step that holds the warps apart spans the data: `max(end) - min(start) + 1`.
-    `max(end) + 1` is only wider than the data when nothing starts before zero,
-    which was an unwritten precondition of this function. Breaking it made the
-    answer up to 97% short, and ceiling-only bounds could not catch an error
-    that comes out too small. Warp boundaries are reset explicitly as well, so
-    the answer rests on the sort order and nothing else -- in particular not on
-    that step being wider than the data by any particular margin.
-    """
-    if not len(spans):
-        return 0.0
-    order = np.lexsort((spans["start"], spans["segment"]))
-    seg = spans["segment"][order]
-    first, last = spans["start"][order], spans["end"][order]
-    opens = np.concatenate([[True], seg[1:] != seg[:-1]])  # where each warp's run starts
-    step = float(last.max()) - float(first.min()) + 1.0
-    lift = np.cumsum(opens) * step
-    # `np.add`, not `last + lift`, and that is the whole reason it is written this
-    # way. The `+` operator goes through numpy's temporary-elision hook, which on an
-    # affected interpreter writes the sum into `last` -- and `last` is read again on
-    # the last line, which is exactly the shape that made this function answer the
-    # correct union plus its own internal offsets. A ufunc call does not go through
-    # that hook: `np.maximum(a, b)` was measured clean at every dtype on both sides
-    # of the threshold while `a + b` was not. Keeping `last` out of an operator WHILE
-    # IT IS STILL NEEDED costs nothing and needs no bound on how large the arrays get.
-    # Not "out of operators": the last line below still subtracts from `last`, and
-    # still writes into it on an affected numpy -- harmlessly, because that is the
-    # last read. The rule is about the order, not about the operator.
-    reach = np.maximum.accumulate(np.add(last, lift)) - lift  # furthest end in this warp
-    # What this warp reached before this interval; a warp's first interval reaches
-    # back to nothing. Explicit, rather than relying on the lift to separate them.
-    before = np.concatenate([[-np.inf], reach[:-1]])
-    before[opens] = -np.inf
-    return float(np.maximum(0.0, last - np.maximum(first, before)).sum())
-
-
-def _longest_each(spans: np.ndarray) -> float:
-    """Per warp, its longest single interval, added up over the warps.
-
-    A union contains any one of the intervals that went into it, so this is a floor
-    under `_union_length`. Ceiling-only bounds let a result that comes out too small
-    walk past; this floor catches under-counting directly.
-    """
-    if not len(spans):
-        return 0.0
-    order = np.argsort(spans["segment"], kind="stable")
-    seg = spans["segment"][order]
-    length = np.maximum(0.0, spans["end"][order] - spans["start"][order])
-    starts = np.nonzero(np.concatenate([[True], seg[1:] != seg[:-1]]))[0]
-    return float(np.maximum.reduceat(length, starts).sum())
-
-
-def _region(facts: _Facts, ref: str):
-    return facts.probe.regions[int(ref.rsplit("/", 1)[1])]
-
-
-def _phase_rows(facts: _Facts) -> list[dict]:
-    t, rows = facts.timeline, []
-    hardware_by_region = region_hardware(t, facts.hardware) if facts.hardware is not None else {}
-    table = t.nested
-    length = table["end"] - table["start"]
-    inner = np.zeros(len(table))
-    has_parent = table["parent"] >= 0
-    np.add.at(inner, table["parent"][has_parent], length[has_parent])
-    total_ctas = int(len(np.unique(t.warps["cta"]))) if len(t.warps) else 0
-    for index, ref in enumerate(t.refs):
-        region, span = _region(facts, ref), t.spans[ref]
-        mine = table["ref"] == index
-        warps = span["segment"] % t.warps_per_cta
-        executed_by = np.unique(warps)
-        scope_segments = t.warps["segment"][np.isin(t.warps["warp"], executed_by)]
-        total = _time_of(facts, scope_segments)
-        durations = length[mine]
-        inclusive_ns = float(durations.sum())
-        exclusive_ns = float((durations - inner[mine]).sum())
-        where = f"{region.name}/{region.role}" if region.role else region.name
-        where = f"{where}, {_many(len(span), 'execution')} by warps {_warp_list(executed_by)}"
-        # One region's executions do not overlap inside one warp, and what nests inside
-        # an execution lies within it, so neither can outgrow the warps that ran them.
-        _at_most(inclusive_ns, total, "a phase ran longer than the warps that ran it", where)
-        _at_most(
-            inner[mine].sum(),
-            inclusive_ns,
-            "the phases nested inside a phase last longer than it does",
-            where,
-        )
-        ctas = int(len(np.unique(span["segment"] // t.warps_per_cta)))
-        _at_most(
-            ctas,
-            total_ctas,
-            "a phase ran on more CTAs than ever started",
-            where,
-        )
-        exec_segs, inv_seg = np.unique(span["segment"], return_inverse=True)
-        n_exec_segs = int(len(exec_segs))
-        n_scope_segs = int(len(scope_segments))
-        _at_most(
-            n_exec_segs,
-            n_scope_segs,
-            "a phase ran on more warp segments than started on its lanes",
-            where,
-        )
-        effective_segs = n_exec_segs
-        if n_exec_segs >= 2:
-            seg_totals = np.bincount(inv_seg.ravel(), weights=durations)
-            empty_info = bimodal_empty_stats(seg_totals)
-            if empty_info is not None:
-                effective_segs = int((seg_totals > float(empty_info["threshold_ns"])).sum())
-        _at_most(
-            effective_segs,
-            n_scope_segs,
-            "effective warp segments exceed lane segment count",
-            where,
-        )
-        active_path_fraction = round(effective_segs / n_scope_segs, 4) if n_scope_segs else 0.0
-        denominator_scope = (
-            f"all {_many(n_scope_segs, 'recorded warp segment')} on lanes "
-            f"{_warp_list(executed_by)} across {_many(total_ctas, 'started CTA')} "
-            f"({_many(n_exec_segs, 'segment')} executed this phase)"
-            if len(executed_by)
-            else "no executing warp segments"
-        )
-        by_warp = {str(int(w)): int((warps == w).sum()) for w in executed_by}
-        _exactly(sum(by_warp.values()), len(span), "a phase's counts per warp do not add up", where)
-        begin, end = (
-            _site(facts, ref, kind) for kind in (SiteKind.REGION_BEGIN, SiteKind.REGION_END)
-        )
-        rows.append(
-            {
-                "name": region.name,
-                "role": region.role,
-                "category": region.category,
-                "waiting": region.waiting,
-                "warps": _warp_list(executed_by),
-                "ctas": ctas,
-                "executing_ctas": ctas,
-                "total_ctas": total_ctas,
-                "executing_warps": n_exec_segs,
-                "active_path_fraction": active_path_fraction,
-                "call_sites": _call_sites(facts, begin),
-                "first_line": _echo(begin, SiteKind.REGION_BEGIN, ref),
-                "last_line": _echo(end, SiteKind.REGION_END, ref),
-                "count": int(len(span)),
-                "count_by_warp": by_warp,
-                "inclusive_ns": round(inclusive_ns, 3),
-                "exclusive_ns": round(exclusive_ns, 3),
-                "denominator_ns": round(total, 3),
-                "denominator_scope": denominator_scope,
-                "total_pct": _pct(inclusive_ns, total),
-                "self_pct": _pct(exclusive_ns, total),
-                "mean_us": round(float(durations.mean()) / 1e3, 3) if len(durations) else None,
-                "p50_us": _us(durations, 50),
-                "p99_us": _us(durations, 99),
-                "unpaired": t.unpaired[ref],
-                "flags": _phase_flags(facts.flags, ref, region.name),
-            }
-        )
-        if facts.hardware is not None:  # the whole GPU's curves, weighted by this region
-            rows[-1]["hardware"] = hardware_by_region[ref]
-    return rows
-
-
-def _phase_flags(
-    flags: Sequence[Mapping[str, Any]], ref: str, name: str
-) -> list[dict[str, Any]]:
-    """Select spill flags belonging to a phase by declaration pointer or phase name."""
-    matched: list[dict[str, Any]] = []
-    qualified = f"probe.json:{ref}"
-    for flag in flags:
-        decl = flag.get("declaration")
-        if decl in (qualified, ref):
-            matched.append(dict(flag))
-        elif decl is None and flag.get("phase") == name:
-            matched.append(dict(flag))
-        elif isinstance(decl, str) and not decl.startswith(("probe.json:/", "/")) and decl == name:
-            matched.append(dict(flag))
-    return matched
-
-
-def _site(facts: _Facts, ref: str, kind: SiteKind):
-    return next(
-        s for s in facts.plan.sites if any(m.ref == ref and m.kind == kind for m in s.marks)
-    )
-
-
-def _echo(site, kind: SiteKind, ref: str) -> str:
-    text = next(m.text for m in site.marks if m.ref == ref and m.kind == kind)
-    return f"{site.line}: {text}"
-
-
-def _call_sites(facts: _Facts, site) -> int:
-    """How many call sites the function holding the region has; the kernel's
-    entry is launched, which counts as one."""
-    for scope in facts.plan.scopes:
-        if scope.file == site.file and scope.lines[0] <= site.line <= scope.lines[1]:
-            return 1 if scope.is_kernel_entry else scope.called_from
-    return 0
 
 
 def _async_rows(facts: _Facts) -> list[dict]:
