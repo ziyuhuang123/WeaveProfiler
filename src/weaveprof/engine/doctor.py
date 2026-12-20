@@ -20,11 +20,13 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from weaveprof import capture, hosts, platforms
-from weaveprof.formats import declared, paths
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.hosts.base import NAME, SKILL, Host
-from weaveprof.platforms.base import Detection, Tool
+from weaveprof import backends
+from weaveprof.backends.base import Detection, Tool
+from weaveprof.engine import capture
+from weaveprof.engine.formats import declared, paths
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.integrations import hosts
+from weaveprof.integrations.hosts.base import NAME, SKILL, Host
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -49,8 +51,8 @@ ACCESS_NOTE = (
 
 def doctor() -> dict[str, Any]:
     """Collect objective environment facts. Never runs sudo or modifies files."""
-    detection = platforms.detect()
-    by_role = {tool.role: tool for tool in platforms.tools()}
+    detection = backends.detect()
+    by_role = {tool.role: tool for tool in backends.tools()}
     return {
         "schema": SCHEMA,
         "host": socket.gethostname(),

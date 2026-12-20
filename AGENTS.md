@@ -95,7 +95,7 @@ CLI subcommands (`weaveprof --version`):
 
 ### Probe Granularity & Diagnostic Quality Guidance
 
-- **Per-tile stage granularity (`load` / `mma` / `store` / `sched` / key `wait`)**: place probes **inside** the tile or persistent work-item loop so each tile records discrete stages (~6-12 core hot-loop regions plus 1-3 repeating hot-loop `async` ops; see `src/weaveprof/install/skill/SKILL.md` and `src/weaveprof/install/skill/references/inputs.md`).
+- **Per-tile stage granularity (`load` / `mma` / `store` / `sched` / key `wait`)**: place probes **inside** the tile or persistent work-item loop so each tile records discrete stages (~6-12 core hot-loop regions plus 1-3 repeating hot-loop `async` ops; see `src/weaveprof/integrations/install/skill/SKILL.md` and `src/weaveprof/integrations/install/skill/references/inputs.md`).
 - **Avoid both outer-loop monolith shells and micro-fragmentation**:
   - NEVER wrap an entire persistent or tile loop from outside into a single full-warp monolith span with no inner probes (`weaveprof plan` warns on outer-loop shells and `Check.RECORDS` rejects full-warp outer-loop shells with `code == 1`, `who="agent"`). When inner K-loop probing exceeds the 10% overhead gate, move probes to the per-output-tile level inside the persistent tile loop rather than outside the tile loop.
   - Do NOT micro-fragment 1-line boilerplate: skip one-shot setup/init (`setup_init_*`, descriptor prefetch, startup waits) and trivial pointer/state updates (`tile_advance`, `state_update`, `release_lock`) that flood the legend without adding bottleneck insight.
@@ -114,4 +114,4 @@ Read the matching subdirectory `AGENTS.md` before modifying any subsystem:
 | Add or adjust a scientific gate, binary matcher, or spill flag | `src/weaveprof/engine/checks/` | [`src/weaveprof/engine/checks/AGENTS.md`](src/weaveprof/engine/checks/AGENTS.md) |
 | Change `overview.png` panels, `summary.json` view metadata, or Perfetto export | `src/weaveprof/engine/export/` | [`src/weaveprof/engine/export/AGENTS.md`](src/weaveprof/engine/export/AGENTS.md) |
 | Change the target-process runtime helper (`wp_runonce.c` / `runonce`) | `src/weaveprof/runonce.py` | [`src/weaveprof/backends/runtimes/RUNONCE.md`](src/weaveprof/backends/runtimes/RUNONCE.md) |
-| Add an AI coding host or update the bundled skill | `src/weaveprof/integrations/hosts/`, `src/weaveprof/install/` | [`src/weaveprof/install/AGENTS.md`](src/weaveprof/install/AGENTS.md) |
+| Add an AI coding host or update the bundled skill | `src/weaveprof/integrations/hosts/`, `src/weaveprof/integrations/install/` | [`src/weaveprof/integrations/install/AGENTS.md`](src/weaveprof/integrations/install/AGENTS.md) |
