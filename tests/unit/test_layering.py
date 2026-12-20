@@ -20,7 +20,7 @@ from weaveprof.engine.formats import artifacts
 
 ROOT = Path(weaveprof.__file__).parent
 
-DESCRIPTIONS = {"_moved", "formats", "model", "frontends", "backends", "hosts"}
+DESCRIPTIONS = {"formats", "model", "frontends", "backends", "hosts"}
 CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal"}
 ORCHESTRATION = {"pipeline", "doctor"}
 ACCESS = {"cli", "mcp_server", "install"}
@@ -42,7 +42,7 @@ def _component(parts: list[str]) -> str:
         return parts[1] if len(parts) > 1 else parts[0]
     if parts[:2] == ["backends", "runtimes"]:
         return "runtimes"
-    return {"platforms": "backends", "recorders": "runtimes"}.get(parts[0], parts[0])
+    return parts[0]
 
 
 def _imported(path: Path) -> set[str]:
@@ -71,8 +71,26 @@ def _files(layer: set[str]) -> list[Path]:
 
 
 def test_every_module_belongs_to_a_layer():
-    present = {_owner(p) for p in ROOT.rglob("*.py") if not _owner(p).startswith("__")}
-    assert present == DESCRIPTIONS | CAPABILITIES | ORCHESTRATION | ACCESS | IN_KERNEL
+    def public(directory):
+        # Switching branches can leave a cache in a directory Git no longer tracks.
+        return {
+            p.stem for p in directory.iterdir()
+            if not p.name.startswith("_") and p.name != "AGENTS.md"
+            and not (p.is_dir() and {c.name for c in p.iterdir()} == {"__pycache__"})
+        }
+
+    assert public(ROOT) == {"engine", "integrations", "backends", "runonce"}
+    assert public(ROOT / "integrations") == ACCESS | {"hosts"}
+    assert public(ROOT / "engine") == ORCHESTRATION | CAPABILITIES | {
+        "model", "frontends", "formats"
+    }
+    backends = ROOT / "backends"
+    vendors = {p.parent.name for p in backends.glob("*/backend.py")}
+    assert public(backends) == {"base", "runtimes"} | vendors
+    owners = {_owner(p) for p in ROOT.rglob("*.py") if p.parent != ROOT or p.stem == "runonce"}
+    assert owners == (
+        DESCRIPTIONS | CAPABILITIES | ORCHESTRATION | ACCESS | IN_KERNEL | {"__init__"}
+    )
 
 
 @pytest.mark.parametrize("path", _files(DESCRIPTIONS), ids=lambda p: str(p.relative_to(ROOT)))
