@@ -42,6 +42,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from weaveprof import capture, checks, decode, inject, runner, seal
 from weaveprof.checks._output import output_with_recorded
 from weaveprof.checks._stack import spill_summary
@@ -68,7 +70,7 @@ from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.frontends import get as frontend_of
 from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
-from weaveprof.model import CaptureData, RunPlan, Timeline, cu_display_rows
+from weaveprof.model import CaptureData, Instance, RunPlan, Timeline, cu_display_rows
 from weaveprof.platforms import detect as detect_platform
 from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
@@ -127,7 +129,7 @@ def profile(
     `paths.runs()`. Never raises: unexpected engine errors return `ExitCode.INTERNAL`.
     """
     host = socket.gethostname()
-    artifacts = work = None
+    artifacts = work = call = None
     try:
         # Take the per-machine lock before creating artifacts so `clean` cannot race with it.
         with OneCall() as lock:
@@ -166,6 +168,15 @@ def profile(
             )
             _keep_secrets_out(artifacts, ExitCode.INTERNAL)
         return _internal_result(error, artifacts, host)
+    except decode.Uncalibrated as error:
+        if artifacts is None:
+            return refused([error.problem()], error.next, input_dir, out_dir)
+        code = _write_feedback(artifacts, [error.problem()], error.next)
+        _keep_secrets_out(artifacts, code)
+        notices = tuple(
+            runner.mask_text(note, os.environ) for note in getattr(call, "notices", ())
+        )
+        return _result(code, host, artifacts, (), notices=notices)
     except Exception as error:
         if artifacts is not None:
             feedback = _unexpected(error, artifacts)
@@ -293,6 +304,28 @@ def plan_inputs(
             for sc in plan.scopes
         ],
     }
+    if plan.enclosed_loops:
+        shell_warnings = []
+        for ref, (ls, le) in sorted(plan.enclosed_loops.items()):
+            idx = int(ref.rsplit("/", 1)[1])
+            reg = probe.regions[idx]
+            has_inner = any(
+                s.file == reg.file
+                and (ls, le) in s.loops
+                and any(m.ref != ref for m in s.marks)
+                for s in plan.sites
+            ) or any(
+                sc.file == reg.file and any(ls <= ca <= le for ca, _ in sc.call_sites)
+                for sc in plan.scopes
+            )
+            if not has_inner:
+                shell_warnings.append(
+                    f"probe.json:{ref} ({reg.name!r}) wraps loop {reg.file}:{ls}-{le} from "
+                    "outside with no inner probes; move probes inside the loop for per-tile "
+                    "granularity (full-warp outer shells fail Check.RECORDS with code 1)"
+                )
+        if shell_warnings:
+            payload["warnings"] = shell_warnings
     if include_diff:
         safe_parent = _safe_plan_temp_parent(source, inputs)
         with tempfile.TemporaryDirectory(prefix="weaveprof-plan-", dir=safe_parent) as tmp:
@@ -373,7 +406,48 @@ def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -
     constants = _layout(records_file, per_segment, warps_per_cta)
     plan = _vocabulary(summary, out_dir)
     probe = read_input(ProbeSpec, out_dir / INPUT / probe_format.FILE_NAME)
-    timeline = decode.read_timeline(records_file, constants, plan)
+    # The same display rows the call itself used: a post-hoc export must not renumber a
+    # physical unit just because it decodes the buffer again. The map is read ONLY from this
+    # artifact's own sealed summary (by GPU label), never from the engine's mutable cache,
+    # so re-exporting on another machine selects the identical physical units.
+    rows = _sealed_cu_rows(summary, gpu)
+    env = summary.get("env") if isinstance(summary, dict) else {}
+    env = env if isinstance(env, dict) else {}
+    # Only a legacy artifact that truly lacks the key defaults to 1 GHz; an explicit
+    # non-positive or non-integer rate is refused, never silently recovered.
+    if "timer_hz" in env:
+        timer_hz = env["timer_hz"]
+        if not isinstance(timer_hz, int) or isinstance(timer_hz, bool) or timer_hz <= 0:
+            raise _no_trace(
+                f"{SUMMARY}'s env.timer_hz is not a positive integer: {timer_hz!r}",
+                "Re-export from a call whose device description declares a valid tick rate.",
+            )
+    else:
+        timer_hz = 1_000_000_000
+    offsets_raw = env.get("timer_domain_offsets_ticks")
+    offsets = None
+    if offsets_raw is not None:
+        try:
+            offsets = _domain_offset_map(offsets_raw)
+        except ValueError as error:
+            raise _no_trace(
+                f"{SUMMARY}'s env.timer_domain_offsets_ticks is not a domain-to-integer map: "
+                f"{offsets_raw!r}",
+                "Re-export from a call whose cross-domain calibration was recorded.",
+            ) from error
+    domains = env.get("timer_domains") or ()
+    try:
+        # The calibration of THIS GPU's own card, looked up by its UUID: a card without
+        # one refuses the export instead of borrowing another card's offsets.
+        offsets, uncertainty = _export_calibration(summary, env, offsets, gpu, domains)
+        timeline = decode.read_timeline(
+            records_file, constants, plan, cu_rows=rows or None,
+            timer_hz=timer_hz, timer_domains=domains,
+            timer_domain_offsets_ticks=offsets,
+            timer_domain_uncertainty_ns=uncertainty,
+        )
+    except decode.Uncalibrated as error:
+        raise _no_trace(str(error), error.next) from error
     asked, whole = trace.cost(timeline, shown)
     if asked > trace.BUDGET:
         raise _no_trace(
@@ -978,6 +1052,250 @@ def _commit_power_artifact(
             "gpus": {g: {"available": False, "why": why} for g in timelines},
         }
         return retracted_rows, retracted_summary
+
+
+def _proves_one_card(uuids: Collection[Any]) -> bool:
+    """Positive proof that these rows describe ONE physical card: every row names a
+    non-empty UUID and they all normalize to the same one. A missing UUID or a
+    normalized conflict proves nothing of the kind -- an unnamed row is never assumed
+    to be a named one, so it can never shrink the set toward a single-card attribution."""
+    keys = {_norm_uuid(u) for u in uuids}
+    return len(keys) == 1 and "" not in keys
+
+
+def _bound_calibration(calibration: Any, uuid: Any, *, single_card: bool) -> Any:
+    """The calibration measured on the card whose UUID this is, or None (uncalibrated).
+
+    A per-UUID measurement is looked up strictly by that card's UUID: the vendor's listing
+    and the target process spell the same UUID differently, so both are normalized before
+    they are compared. A card missing from the measurement is NEVER answered with another
+    card's offsets -- one device's cross-domain zeros are not another's, and borrowing them
+    turns real serial scheduling into fabricated concurrency at the same total span.
+
+    A legacy single-card measurement (no `by_uuid`) can only be attributed when the call
+    POSITIVELY proved one physical card (`single_card`): every GPU row named the same
+    non-empty normalized UUID. A row that lost its UUID, or two rows whose UUIDs conflict,
+    leave the legacy measurement unattributable -- it is refused, never broadcast.
+    """
+    if calibration is None:
+        return None
+    by_uuid = getattr(calibration, "by_uuid", None) or {}
+    if by_uuid:
+        key = _norm_uuid(uuid)
+        if not key:
+            return None
+        for raw, card in by_uuid.items():
+            if _norm_uuid(raw) == key:
+                return card
+        return None
+    return calibration if single_card else None
+
+
+def _calibration_single_view(
+    calibration: Any, targets: Collection[Any],
+) -> tuple[dict[int, int] | None, int | None, str | None]:
+    """The one measurement that is true of every card of the call, for the legacy
+    single-card metadata.
+
+    The successfully calibrated cards must COVER the call's own target cards: when a
+    target card is missing from the measurement, or a target row never named its card,
+    no offset is true of all of them and nothing is broadcast. Among the covered cards
+    the offsets and error bounds must also agree; disagreement answers nothing. A legacy
+    measurement names no card, so it is only attributed when the targets positively prove
+    one physical card."""
+    if calibration is None:
+        return None, None, None
+    wanted = {_norm_uuid(u) for u in targets}
+    if not wanted or "" in wanted:
+        return None, None, None
+    by_uuid = getattr(calibration, "by_uuid", None) or {}
+    if by_uuid:
+        covered = {_norm_uuid(u): card for u, card in by_uuid.items()}
+        if not wanted <= set(covered):
+            return None, None, None
+        cards = [covered[u] for u in sorted(wanted)]
+    else:
+        if not _proves_one_card(targets):
+            return None, None, None
+        cards = [calibration]
+    first = cards[0]
+    if all(
+        c.offsets_ticks == first.offsets_ticks and c.uncertainty_ns == first.uncertainty_ns
+        for c in cards
+    ):
+        return dict(first.offsets_ticks), first.uncertainty_ns, first.source
+    return None, None, None
+
+
+def _domain_offset_map(raw: Any) -> dict[int, int]:
+    """A domain-to-integer-tick map as JSON holds it (keys are ints or their strings).
+    ValueError on anything else: a bool, a fractional tick, a negative or repeated domain."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"not a domain-to-integer map: {raw!r}")
+    found: dict[int, int] = {}
+    for domain, offset in raw.items():
+        if isinstance(domain, bool):
+            raise ValueError(f"domain {domain!r} is not a domain number")
+        if isinstance(domain, int):
+            index = domain
+        elif isinstance(domain, str):
+            try:
+                index = int(domain, 10)
+            except ValueError:
+                raise ValueError(f"domain {domain!r} is not a domain number") from None
+        else:
+            raise ValueError(f"domain {domain!r} is not a domain number")
+        if (
+            index < 0 or index in found
+            or not isinstance(offset, int) or isinstance(offset, bool)
+        ):
+            raise ValueError(f"domain {index!r} offset {offset!r} is not an integer tick")
+        found[index] = offset
+    return found
+
+
+def _artifact_cards(summary: Any) -> int:
+    """How many physical GPUs the artifact's own per-GPU rows describe.
+
+    Rows naming the same normalized UUID are one card. A row that does not name its card
+    is counted as a card of its own: it is not proved to be any named one, so it can never
+    shrink the count toward a single-card attribution (the old `len(uuids - {""}) or
+    len(rows)` collapsed a named row plus an unnamed row to 1 and let a legacy broadcast
+    offset answer for the unnamed GPU)."""
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    named: set[str] = set()
+    unnamed = 0
+    for r in rows:
+        key = (
+            _norm_uuid((r.get("device") or {}).get("uuid"))
+            if isinstance(r, dict) and isinstance(r.get("device"), dict) else ""
+        )
+        if key:
+            named.add(key)
+        else:
+            unnamed += 1
+    return len(named) + unnamed
+
+
+def _artifact_proves_one_card(summary: Any) -> bool:
+    """Whether the artifact's per-GPU rows positively prove ONE physical card: every row
+    names a non-empty UUID and they all normalize to the same one. A missing or conflicting
+    UUID proves nothing, so a legacy single-card offset is never attributed through it."""
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return False
+    uuids = []
+    for r in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("device"), dict):
+            return False
+        uuids.append(r["device"].get("uuid"))
+    return _proves_one_card(uuids)
+
+
+def _gpu_uuid(summary: Any, gpu: int) -> str | None:
+    """The physical UUID of GPU `gpu` as the artifact's own per-GPU row recorded it.
+
+    None when that row does not name its card: `env.gpus_used` is NEVER substituted for a
+    missing row UUID -- the call's other card is not proof this row ran on it, and borrowing
+    its identity would bind another card's calibration. An unbindable calibration is refused."""
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if isinstance(row, dict) and row.get("gpu") == gpu:
+            device = row.get("device")
+            if isinstance(device, dict) and device.get("uuid"):
+                return str(device["uuid"])
+            return None
+    return None
+
+
+def _calibration_by_uuid(summary: Any) -> dict[str, dict[str, Any]] | None:
+    """The artifact's per-card calibration, validated; None when it holds none at all."""
+    raw = summary.get("calibration_by_uuid") if isinstance(summary, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        raise decode.Uncalibrated(
+            f"{SUMMARY}'s calibration_by_uuid is not a per-UUID calibration map: {raw!r}",
+            {"calibration_by_uuid": str(raw)},
+        )
+    found: dict[str, dict[str, Any]] = {}
+    for uuid, card in raw.items():
+        if not isinstance(uuid, str) or not uuid or not isinstance(card, dict):
+            raise decode.Uncalibrated(
+                f"{SUMMARY}'s calibration_by_uuid holds a broken entry for {uuid!r}",
+                {"uuid": str(uuid)},
+            )
+        try:
+            offsets = _domain_offset_map(card.get("offsets_ticks"))
+        except ValueError as error:
+            raise decode.Uncalibrated(
+                f"{SUMMARY}'s calibration of GPU {uuid} is not a domain-to-integer map: "
+                f"{card.get('offsets_ticks')!r}",
+                {"uuid": uuid},
+            ) from error
+        uncertainty = card.get("uncertainty_ns")
+        source = card.get("source")
+        if (
+            not isinstance(uncertainty, int) or isinstance(uncertainty, bool) or uncertainty < 0
+            or not isinstance(source, str) or not source
+        ):
+            raise decode.Uncalibrated(
+                f"{SUMMARY}'s calibration of GPU {uuid} lacks a non-negative integer "
+                f"uncertainty_ns and a source: {card!r}",
+                {"uuid": uuid},
+            )
+        found[uuid] = {
+            "offsets_ticks": offsets,
+            "uncertainty_ns": uncertainty,
+            "source": source,
+            "representative_units": card.get("representative_units"),
+        }
+    return found
+
+
+def _export_calibration(
+    summary: Any, env: Mapping[str, Any], offsets: dict[int, int] | None, gpu: int,
+    domains: Sequence[Any],
+) -> tuple[dict[int, int] | None, Any]:
+    """The offsets and error bound of GPU `gpu`'s OWN card, for the post-hoc trace.
+
+    The per-card record is authoritative; the legacy single-card env view must agree with
+    the card it is read for. A card with no calibration of its own refuses the export
+    (`Uncalibrated`) instead of borrowing another card's, and an artifact that holds one
+    broadcast offset for several GPUs cannot answer for any of them.
+    """
+    uncertainty = env.get("timer_domain_uncertainty_ns")
+    by_uuid = _calibration_by_uuid(summary)
+    if by_uuid is None:
+        if offsets is not None and len(domains) > 1 and not _artifact_proves_one_card(summary):
+            raise decode.Uncalibrated(
+                f"{SUMMARY} holds one cross-domain offset for {_artifact_cards(summary)} GPU(s) "
+                "and no per-UUID calibration, and its per-GPU rows do not prove one physical "
+                "card (a UUID is missing or conflicting): which card it was measured on is "
+                "not recorded, so it cannot be used for any of them",
+                {"gpus": _artifact_cards(summary)},
+            )
+        return offsets, uncertainty
+    uuid = _gpu_uuid(summary, gpu)
+    key = _norm_uuid(uuid)
+    card = next(
+        (c for u, c in by_uuid.items() if _norm_uuid(u) == key), None
+    ) if key else None
+    if card is None:
+        raise decode.Uncalibrated(
+            f"GPU {gpu} ({uuid or 'UUID not recorded'}) has no cross-domain calibration in "
+            f"{SUMMARY}: another card's offsets are never borrowed for it",
+            {"gpu": gpu, "uuid": uuid, "calibrated_uuids": sorted(by_uuid)},
+        )
+    if offsets is not None and offsets != card["offsets_ticks"]:
+        raise decode.Uncalibrated(
+            f"{SUMMARY}'s env.timer_domain_offsets_ticks {offsets} is not GPU {gpu}'s own "
+            f"calibration {card['offsets_ticks']}: the artifact's timer metadata disagrees "
+            "with itself",
+            {"gpu": gpu, "env": offsets, "by_uuid": card["offsets_ticks"]},
+        )
+    return dict(card["offsets_ticks"]), card["uncertainty_ns"]
 
 
 class _Call:
@@ -1992,6 +2310,14 @@ _HARDWARE_NEXT = (
     "Hardware data was asked for and not collected: everything else is in the artifacts. "
     "Tell the user what is missing (see the problem); do not change the input for it."
 )
+# Extra problems that are not about the trace's launches fitting the traced calls.
+_NON_LAUNCH_CHECKS = (Check.ENVIRONMENT, Check.HARDWARE, Check.POWER)
+_CURVES_NEXT = (
+    "Curves were asked for and are missing or unplaceable: the software timeline is in the "
+    "artifacts, but the call did not pass. Tell the user what is missing (see the problems); "
+    "fix the collector, its alignment or the power sensor, or call again with --hardware off "
+    "for a software-only measurement."
+)
 # Recoverable collector export/read failures during hardware capture (not engine bugs).
 _CAPTURE_READ_ERRORS = (subprocess.SubprocessError, OSError, sqlite3.Error, ValueError)
 _LAUNCHES_NEXT = (
@@ -2039,6 +2365,58 @@ def _final_constants(
     return RecorderConstants(False, segments, probe.launch or 0, log2, warps_per_cta), most
 
 
+def _binary_matches(file: Path, declared: str, copy: Path) -> bool:
+    """Whether a scanned binary is the one run.json's `binary` names: a bare file name, a
+    path inside the copy (or its run home), or an absolute path.
+
+    Bareness is decided on the declaration as written, before any normalisation: `k.so`
+    names that file anywhere in the copy, while `./k.so` names exactly the copy's own
+    `k.so` and never `extra/k.so`. A declared path with separators is compared whole as a
+    `Path`, so neither a directory whose tail spells the same words nor a `..` that climbs
+    out of the copy can match.
+    """
+    bare = "/" not in declared and "\\" not in declared and os.path.basename(declared) == declared
+    if bare:
+        return file.name == declared
+    want = Path(os.path.normpath(declared))
+    if want.is_absolute():
+        return file == want or file.resolve() == want.resolve()
+    if ".." in want.parts:
+        return False
+    return any(
+        file.is_relative_to(root) and file.relative_to(root) == want
+        for root in (copy, _home(copy))
+    )
+
+
+def _declared_binary(
+    instances: Sequence[Instance], declared: str, copy: Path, build: str
+) -> list[Instance]:
+    """Constrain the scanned binaries to run.json's `binary`; never silently ignore it."""
+    kept = [i for i in instances if _binary_matches(i.file, declared, copy)]
+    if kept:
+        return kept
+    raise Rejected(
+        [
+            Problem(
+                check=Check.INPUT,
+                what=f"run.json's binary {declared!r} matched none of the {len(instances)} "
+                f"compiled binaries scanned in the {build} build",
+                measured={
+                    "binary": declared,
+                    "build": build,
+                    "scanned": sorted({str(i.file) for i in instances}),
+                },
+                where="run.json:/binary",
+                action=Action.NONE,
+                who="agent",
+            )
+        ],
+        "Point run.json's `binary` at a file the build really produces (its file name, or a "
+        "path inside the copy), then call again.",
+    )
+
+
 _TIMED_RUN_NAMES = ("run1-orig", "run3-inst", "run4-inst", "run5-orig")
 
 
@@ -2059,11 +2437,28 @@ def _with_kernel_times(
         if data is None:
             out.append((processes, data))
             continue
-        pids = {int(p.result["pid"]): gpu for gpu, p in processes.items()}
-        durations = capture.profiled_launches(data, name, list(pids))
-        diag = capture.launch_diagnostics(data, name, list(pids))
+        hw_indices = _match_hardware_indices(processes, processes, data.hardware)
+        pids = {gpu: int(p.result["pid"]) for gpu, p in processes.items()}
+        # A PID two GPUs share is not a unique key: those entries are labelled by GPU.
+        shared = {pid for pid in pids.values() if list(pids.values()).count(pid) > 1}
+        keys = {gpu: (gpu if pid in shared else pid) for gpu, pid in pids.items()}
+        attribution = _timed_device_attribution(processes, hw_indices, pids, data, name)
+        durations = {}
+        for gpu in processes:
+            cands = attribution[gpu]
+            if not cands:  # refused: this GPU may not read another GPU's launch evidence
+                durations[keys[gpu]] = np.zeros(0, dtype=np.int64)
+                continue
+            ns = capture.process_durations(data, name, pids[gpu], device=cands[0])
+            for device in cands[1:]:
+                if len(ns):
+                    break
+                ns = capture.process_durations(data, name, pids[gpu], device=device)
+            durations[keys[gpu]] = ns
+        raw_diag = capture.launch_diagnostics(data, name, sorted(set(pids.values())))
+        diag = {keys[gpu]: raw_diag[pid] for gpu, pid in pids.items() if pid in raw_diag}
         _, found = checks.launches_per_call(
-            {pid: len(d) for pid, d in durations.items()},
+            {key: len(d) for key, d in durations.items()},
             TIMED,
             probe.launch,
             diagnostics=diag,
@@ -2074,11 +2469,10 @@ def _with_kernel_times(
             out.append((processes, data))
             continue
         launch = probe.launch or 0
-        per_call = {pid: len(d) // TIMED for pid, d in durations.items()}
-        timed = {
-            gpu: _replace(processes[gpu], durations[pid][launch :: per_call[pid]])
-            for pid, gpu in pids.items()
-        }
+        timed = {}
+        for gpu, process in processes.items():
+            key = keys[gpu]
+            timed[gpu] = _replace(process, durations[key][launch :: len(durations[key]) // TIMED])
         out.append((timed, data))
     unique = list({(p.what, json.dumps(p.measured, sort_keys=True)): p for p in problems}.values())
     return out, unique
@@ -2498,10 +2892,16 @@ def _observed_mangled(data: CaptureData | None) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _all_curves_empty(block: Mapping[str, Any]) -> bool:
-    """True when `block['curves']` is present and every curve aggregated to None (all-NaN)."""
+def _all_curves_empty(
+    block: Mapping[str, Any], reference_columns: Collection[str] = ()
+) -> bool:
+    """True when `block['curves']` is present and every non-reference curve is None."""
     curves = block.get("curves")
-    return isinstance(curves, Mapping) and bool(curves) and all(v is None for v in curves.values())
+    if not isinstance(curves, Mapping) or not curves:
+        return False
+    refs = set(reference_columns) | set(block.get("_reference_curves") or ())
+    sampled = [v for k, v in curves.items() if k not in refs]
+    return not sampled or all(v is None for v in sampled)
 
 
 def _retryable_hardware_missing(
