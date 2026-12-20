@@ -132,7 +132,8 @@ def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
     assert result.code == ExitCode.PASS and result.read == "summary.json"
     assert result.flagged == 0
     summary = json.loads((out / "summary.json").read_text())
-    assert set(summary["checks"]) == {c.value for c in list(Check)[3:]}
+    # The five blocking checks; hardware/power are request-scoped gates, not checks entries.
+    assert set(summary["checks"]) == {"output", "records", "overhead", "structure", "occupancy"}
     assert all(c["pass"] for c in summary["checks"].values()), summary["checks"]
     assert summary["time"]["overhead_pct"] == {"kernel": None, "call": 2.0, "basis": "call"}
     assert summary["kernel"]["grid"] == [1, 1, 1] and summary["kernel"]["warps_per_cta"] == 2

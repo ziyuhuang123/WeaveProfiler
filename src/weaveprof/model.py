@@ -10,11 +10,15 @@ Each record gets its fields from the change that first produces one.
 """
 
 import math
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal
 
 import numpy as np
+
+from weaveprof.formats.vocab import HardwareMode
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,7 @@ class RunPlan:
     # The collector's markers: before call `first` and after call `last` (counted from 1).
     mark_calls: tuple[int, int] | None = None
     buffer_bytes: int | None = None  # size of the record buffer; None for the original build
+    backend: str | None = None  # target-process runtime backend; None selects the default
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,35 @@ class HardwareData:
     samples: dict[int, Any]
     uuids: dict[int, str]  # physical index -> the device's UUID, to match a process's device
     missing: tuple[str, ...]  # curves of the description that the collection did not have
+    resolution: Literal["time_series", "per_dispatch"] = "time_series"
+    # Objective collection metadata (e.g. the device-level observation scope of a merged
+    # multi-process series). Never a place for guessed defaults.
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CapturePlan:
+    """One collection decision, made once and never re-derived (Spec 4.1 item 4).
+
+    The collector command and the collector environment are two halves of ONE decision:
+    a vendor that arms an in-process sampling tool must drop its own counter flag exactly
+    when that tool is armed, and a fresh random output name must be the same in both. So
+    the vendor answers once with this object, and the launcher execs `command` with
+    `environment` from it. Nothing downstream asks the vendor again, and neither half can
+    be mutated afterwards: the sequences are tuples and the mapping is read-only.
+    """
+
+    command: tuple[str, ...]
+    environment: Mapping[str, str]
+    devices: tuple[tuple[int, str], ...]
+    mode: HardwareMode
+    freq_hz: int | None
+    output_id: str  # the one output directory this plan's command and environment name
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "command", tuple(self.command))
+        object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+        object.__setattr__(self, "devices", tuple(tuple(d) for d in self.devices))
 
 
 @dataclass(frozen=True)
@@ -92,6 +126,32 @@ class CaptureData:
     # Hardware curves when requested and collected; None otherwise (both the figure
     # and the summary report "not collected" when this field is None).
     hardware: HardwareData | None = None
+    # Collector session clock anchor (monotonic and wall epoch in ns): origin of kernel times.
+    session_start_mono_ns: int | None = None
+    session_start_unix_ns: int | None = None
+    # The kernel trace's own dispatch identity, one row per launch of `kernels`:
+    # pid, start, end, dispatch_id, correlation_id. A per-dispatch counter aggregate is
+    # only adopted for the launch whose identity it carries, so alignment verifies these
+    # instead of trusting a time window alone. None when the collector reports no ids.
+    dispatch_ids: Any = None
+
+
+@dataclass(frozen=True)
+class PowerData:
+    """Board-level power readouts from the platform sensor around run 6."""
+
+    source: str  # summary sensor label
+    interval_s: float  # requested polling interval (not hardware sensor refresh period)
+    samples: dict[str, Any]  # physical UUID -> structured rows of power and limit samples
+    names: dict[str, str] = field(default_factory=dict)
+    sources: dict[str, str] = field(default_factory=dict)  # uuid -> per-device sensor label
+    sensor_kinds: dict[str, str] = field(default_factory=dict)  # uuid -> instant/average/mixed
+    min_refresh_by_uuid: dict[str, int] = field(default_factory=dict)  # uuid -> min refresh ns
+    capture_window_mono_ns: tuple[int, int] | None = None  # [start_mono_ns, stop_mono_ns]
+    complete: bool = True  # False when worker thread raised an exception
+    truncated_uuids: frozenset[str] = frozenset()  # UUIDs that hit row capacity
+    error: str | None = None
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -104,7 +164,8 @@ class Timeline:
     """
 
     warps_per_cta: int
-    # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
+    # One row per warp that opened: segment, cta, warp, sm (the stable display row),
+    # physical_id (the hardware identity the anchor carried, never re-ranked), start, end (ns),
     # closed (it wrote its exit anchor), lost (records that did not fit),
     # records (its probes' records), launches (of the kernel it saw), and the
     # header's flags unwrapped and stale (runtime wrap/stale detection),
@@ -139,12 +200,48 @@ class Timeline:
     # Bytes of shared memory the recorded launch added per CTA (dynamic), as the recorder
     # read it on the device; None if no warp opened (the grid is zeros).
     dynamic_shared: int | None
+    # Two overlapping launches won different segments of this one buffer, so its records
+    # are spliced out of two dispatches. The recorder flags it and the records check refuses
+    # it: a mixed timeline must never pass as one launch's.
+    mixed_launch: bool = False
+    # Whether the entry anchors carried the sparse physical-unit encoding (the recorder set
+    # AUX_SPARSE_PHYSICAL). Only such platforms get a persisted physical_id -> display-row
+    # map; a natively dense platform keeps its hardware numbering as the display row.
+    sparse_physical: bool = False
+    # When the cross-domain offsets carry an error bound and activity spans domains:
+    # which cross-domain orderings that bound cannot decide (`cross_domain_ordering_
+    # uncertainty_ns`, the counts of ambiguous warp-entry and async pairs, and a few
+    # named examples). None when there is no cross-domain ordering to be unsure about.
+    # A gap inside the window is not a proven ordering, so it is not evidence of causality.
+    cross_domain_ordering: dict[str, Any] | None = None
 
 
 # Where a warp's rate (ns per cycle, `Timeline.warps["rate_from"]`) came from: its own
 # two anchors, a fit over the warps on its SM, the median of other warps, or nowhere.
 # From RATE_OTHERS on, the warp's times are not measured: readers count those as unsure.
 RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE = 0, 1, 2, 3
+
+
+def cu_display_rows(known: Mapping[int, int], physical_ids: Any) -> dict[int, int]:
+    """Display rows for physical compute units, the same in every subset a run observes.
+
+    Ranking the units a run happened to see (`searchsorted(unique(observed), observed)`)
+    gives one physical unit a different row every time: CU 9 is row 1 of {4, 9}, row 0 of
+    {9}, row 2 of {2, 4, 9}. So a unit keeps the row it was first given -- `known`, the
+    persisted physical_id -> row map of this device -- and a unit seen for the first time
+    takes the next free row. The physical id is never re-ranked: it is the hardware identity.
+    """
+    rows = {int(k): int(v) for k, v in known.items()}
+    taken = set(rows.values())
+    nxt = max(taken, default=-1) + 1
+    for pid in sorted({int(p) for p in physical_ids}):
+        if pid in rows:
+            continue
+        while nxt in taken:
+            nxt += 1
+        rows[pid], nxt = nxt, nxt + 1
+        taken.add(rows[pid])
+    return rows
 
 
 @dataclass(frozen=True)
@@ -255,6 +352,39 @@ def warp_anchor_sets(warps: Any) -> tuple[set[int], set[int]]:
     return observed, observed - reliable
 
 
+# Two warps calibrate independently against a 32 ns quantized global timer, so their
+# decoded timestamps can sit up to two timer steps apart around a tick boundary.
+CROSS_WARP_JITTER_NS = 2.0 * 32.0
+
+
+def async_pair_causal(
+    issue_time: Any,
+    wait_start: Any,
+    wait_end: Any,
+    same_warp: Any,
+    *,
+    jitter_ns: float = CROSS_WARP_JITTER_NS,
+) -> Any:
+    """Whether one paired `(issue, wait)` obeys the one causality rule of async pairing.
+
+    Same warp: strict (`issue <= wait_start` and `wait_end > issue`), because one warp's
+    timestamps share one calibration. Cross warp: the global timer's quantization slack
+    (`wait_end + jitter_ns >= issue`). Scalars or numpy arrays, elementwise.
+
+    Decode's summary statistics and the figure's async strips both call this, so the two
+    can never disagree about the same pair of events.
+    """
+    if isinstance(same_warp, np.ndarray):
+        return np.where(
+            same_warp,
+            (issue_time <= wait_start) & (wait_end > issue_time),
+            (wait_end + jitter_ns) >= issue_time,
+        )
+    if same_warp:
+        return issue_time <= wait_start and wait_end > issue_time
+    return wait_end + jitter_ns >= issue_time
+
+
 def local_async_ctas(waits: Any, issue: Any, warps_per_cta: int) -> frozenset[int]:
     """Return CTAs whose async op uses per-warp private queues (2+ issuing warps/CTA).
 
@@ -307,7 +437,8 @@ def local_async_ctas(waits: Any, issue: Any, warps_per_cta: int) -> frozenset[in
             continue
         ilist = i_times.get((c_i, s_i, sl_i), ())
         if len(ilist) != len(wlist) or any(
-            it > ws or we <= it for it, (ws, we) in zip(ilist, wlist, strict=True)
+            not async_pair_causal(it, ws, we, True)
+            for it, (ws, we) in zip(ilist, wlist, strict=True)
         ):
             bad.add(c_i)
     return frozenset(cands - bad)

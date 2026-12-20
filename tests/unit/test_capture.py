@@ -560,6 +560,9 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     monkeypatch.setattr(nvidia_module, "_user", lambda: "me")
     monkeypatch.setattr(nvidia_module.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(capture.os, "geteuid", lambda: 1000)
+    # The assertion below is that the engine adds no sudo identity of its own: a host
+    # that already exports SUDO_USER must not leak it into the run's own environment.
+    monkeypatch.delenv("SUDO_USER", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setenv("RUN_VARIABLE", "from run.json")
     monkeypatch.setenv("LD_PRELOAD", "mine.so")
@@ -742,6 +745,9 @@ def test_capture_data_carries_kernel_facts_only():
         "names",
         "mangled",
         "hardware",
+        "session_start_mono_ns",
+        "session_start_unix_ns",
+        "dispatch_ids",
     ]
     assert [f.name for f in dataclasses.fields(HardwareData)] == [
         "source",
@@ -749,6 +755,8 @@ def test_capture_data_carries_kernel_facts_only():
         "samples",
         "uuids",
         "missing",
+        "resolution",
+        "metadata",
     ]
     assert KERNEL.names == ("pid", "device", "start", "end", "name")
 

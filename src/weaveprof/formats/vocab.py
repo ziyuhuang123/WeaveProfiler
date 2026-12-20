@@ -64,6 +64,9 @@ class Check(StrEnum):
     OVERHEAD = "overhead"
     STRUCTURE = "structure"
     OCCUPANCY = "occupancy"
+    # Request-scoped gates: curves the caller asked for with --hardware sudo|direct.
+    HARDWARE = "hardware"  # hardware metrics not collected, or omitted beyond alignment tolerance
+    POWER = "power"  # board power the platform can sample missing or unplaceable
 
 
 class Action(StrEnum):
