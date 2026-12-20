@@ -6,15 +6,26 @@ Not responsible for: aligning collector samples, or computing summary metrics.
 """
 
 import math
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from weaveprof.formats import records
 from weaveprof.formats.feedback import Problem
+from weaveprof.formats.probe import (
+    ProbeSpec,
+)
 from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import SiteKind
+from weaveprof.frontends.base import InjectionPlan, SiteKind
 from weaveprof.model import (
     CROSS_WARP_JITTER_NS,
+    RATE_NONE,
+    RATE_OTHERS,
+    RATE_OWN,
+    RATE_SM_FIT,
+    Timeline,
 )
 
 END = 0x8000_0000
@@ -134,6 +145,50 @@ class Impossible(Exception):
         )
 
 
+class Uncalibrated(Exception):
+    """The wall-timer inputs cannot support one honest timeline across domains.
+
+    Raised when an explicit timer rate or domain declaration is invalid, an observed
+    unit belongs to no declared domain, or activity spans domains whose constant clock
+    offsets were never calibrated. The decoder then refuses the unified timeline
+    instead of zeroing each domain at its own earliest entry: that subtraction assumes
+    every domain started work together, and turns real serial scheduling (domain A
+    [0,100], domain B [200,300]) into fabricated concurrency.
+
+    Carries its own `Problem` with `who="user"`: calibration is a capability of the
+    machine and its platform backend, not something an agent's input can fix.
+    `pipeline.profile` routes it to exit code 2 (STOP), and `export_trace` to a
+    refusal of the post-hoc trace.
+    """
+
+    def __init__(self, what: str, measured: dict[str, Any] | None = None) -> None:
+        super().__init__(what)
+        self.measured = measured or {}
+
+    def problem(self) -> Problem:
+        """The one problem this failure is reported as."""
+        return Problem(
+            check=Check.ENVIRONMENT,
+            what=f"the wall timer cannot support a unified timeline: {self}",
+            measured=self.measured,
+            action=Action.NONE,
+            who="user",
+        )
+
+    @property
+    def next(self) -> str:
+        """What to do about it: the one sentence feedback.json ends with."""
+        return (
+            "Tell the user the wall-timer declaration or cross-domain calibration is "
+            "insufficient for a unified timeline, so none of this decode is used. "
+            "Calibrate the domain offsets on this machine, fix the device description, "
+            "or profile a device whose activity stays in one timer domain."
+        )
+
+
+# How much slack the bounds below allow. Their sums run over millions of records, so
+# the last bits differ; the one break of these bounds we have seen was four orders of
+# magnitude (a group reporting 1640617.6% waiting), not one part in a million.
 _SLACK = 1e-6
 
 
@@ -215,3 +270,184 @@ def _exactly(got: int, want: int, what: str, where: str = "") -> None:
         f"{what}{f' ({where})' if where else ''}: {got} instead of {want} (off by {got - want})",
         measured,
     )
+
+
+def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
+    """All waits on one async operation, from all its wait points, in time order in each warp."""
+    found = [span for ref, span in spans.items() if ref.startswith(op + "/wait/")]
+    waits = np.concatenate(found) if found else np.zeros(0, SPAN)
+    return waits[np.lexsort((waits["start"], waits["segment"]))]
+
+
+def _async_scope(
+    segments: np.ndarray, warps_per_cta: int, local_ctas: frozenset[int]
+) -> np.ndarray:
+    """Encode pairing scope: odd `(seg << 1) | 1` for warp-local CTAs, even `cta << 1` for CTA."""
+    ctas = segments // warps_per_cta
+    if not local_ctas:
+        return ctas << 1
+    is_loc = np.isin(ctas, list(local_ctas))
+    return np.where(is_loc, (segments << 1) | 1, ctas << 1)
+
+
+def _beyond_issues(
+    waits: np.ndarray,
+    issue: np.ndarray,
+    warps_per_cta: int,
+    local_ctas: frozenset[int] = frozenset(),
+) -> np.ndarray:
+    """Which waits have no issue to pair with: a warp's k-th wait on slot s, when its
+    pairing scope issued fewer than k on s. `waits` in time order within each warp."""
+    issued = _counts(
+        _key(_async_scope(issue["segment"], warps_per_cta, local_ctas), issue["slot"]),
+        _key(_async_scope(waits["segment"], warps_per_cta, local_ctas), waits["slot"]),
+    )
+    return _rank_within(_key(waits["segment"], waits["slot"])) >= issued
+
+
+def _back_to_back(issue: np.ndarray, waits: np.ndarray, warps_per_cta: int) -> int:
+    """Issues on a slot of a CTA that come right after another issue on that slot, with
+    no wait on it ending in between. A slot is refilled only once it was waited for, so
+    with a declared `slot` this is an issue point that runs more often than the slot is
+    filled. Issue and wait times are on different warps' lines: a wait ending at the
+    very time of the issue counts as before it."""
+    cta = np.concatenate([issue["segment"], waits["segment"]]) // warps_per_cta
+    slot = np.concatenate([issue["slot"], waits["slot"]]).astype(np.int64)
+    time = np.concatenate([issue["time"], waits["end"]])
+    is_issue = np.concatenate([np.ones(len(issue), bool), np.zeros(len(waits), bool)])
+    order = np.lexsort((is_issue, time, slot, cta))
+    kind, cta, slot = is_issue[order], cta[order], slot[order]
+    same = (cta[1:] == cta[:-1]) & (slot[1:] == slot[:-1])
+    return int((kind[1:] & kind[:-1] & same).sum())
+
+
+def _rates(closed, t0, t1, c0, c1, sm) -> tuple[np.ndarray, np.ndarray]:
+    """Each warp's ns per cycle and where it came from (see the module's description)."""
+    rate = np.full(len(t0), 1.0)
+    rate_from = np.full(len(t0), RATE_NONE, np.int8)
+    own = closed & (c1 > c0)
+    rate[own] = (t1 - t0)[own] / (c1 - c0)[own]
+    rate_from[own] = RATE_OWN
+    fit, reliable = _sm_rates(sm, t0, c0)
+    use = ~own & reliable
+    rate[use], rate_from[use] = fit[use], RATE_SM_FIT
+    known = rate_from <= RATE_SM_FIT
+    if known.any() and (~known).any():
+        rate[~known], rate_from[~known] = np.median(rate[known]), RATE_OTHERS
+    return rate, rate_from
+
+
+def _sm_rates(sm: np.ndarray, t: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per warp: the slope of its SM's line through the entry anchors of all warps that
+    started there (global time in ns against cycles), and whether there were enough of
+    them, far enough apart, to trust it."""
+    if not len(sm):
+        return np.zeros(0), np.zeros(0, bool)
+    ids, at = np.unique(sm, return_inverse=True)
+    at = at.ravel()
+    n = np.bincount(at).astype(float)
+    c = c.astype(float)
+    dc = c - (np.bincount(at, c) / n)[at]
+    dt = t - (np.bincount(at, t) / n)[at]
+    sxx, sxy = np.bincount(at, dc * dc), np.bincount(at, dc * dt)
+    slope = np.divide(sxy, sxx, out=np.full(len(ids), np.nan), where=sxx > 0)
+    low, high = np.full(len(ids), np.inf), np.full(len(ids), -np.inf)
+    np.minimum.at(low, at, t)
+    np.maximum.at(high, at, t)
+    reliable = (n >= _FIT_MIN_WARPS) & (high - low >= _FIT_MIN_SPAN_NS) & (slope > 0)
+    return slope[at], reliable[at]
+
+
+def _record_count(buffer: records.Buffer, opened: np.ndarray) -> np.ndarray:
+    """Where each opened warp's records end. A closed segment's header says so. A
+    segment left open (the kernel stopped by trap or exit) still holds the count
+    of its last hand-over or opening; the buffer was cleared before the call, so
+    its records end at the first all-zero one (probe ids start at 1)."""
+    count = buffer.count[opened].astype(np.int64)
+    for i in np.nonzero(buffer.state[opened] == records.STATE_OPEN)[0]:
+        rows = buffer.records[opened[i]]
+        empty = np.nonzero((rows["tag"][count[i] :] == 0) & (rows["clock"][count[i] :] == 0))[0]
+        count[i] += empty[0] if len(empty) else len(rows) - count[i]
+    return count
+
+
+def _pair(tags: np.ndarray, begin: int, end: int, row: np.ndarray) -> tuple[np.ndarray, int]:
+    """Positions of (begin, end) records that make an execution, and how many were left over."""
+    at = np.nonzero((tags == begin) | (tags == end))[0]
+    is_end = tags[at] == end
+    ok = ~is_end[:-1] & is_end[1:] & (row[at[:-1]] == row[at[1:]])
+    first = np.nonzero(ok)[0]
+    return np.stack([at[first], at[first + 1]], axis=1), int(len(at) - 2 * len(first))
+
+
+def _nest(nested: list[tuple[int, np.ndarray, np.ndarray]]) -> np.ndarray:
+    """All region executions in one table, each with the row of the execution
+    it is directly inside. Several may share a begin or an end record (UI 2.5):
+    then the longer one is the outer one."""
+    if not nested:
+        return np.zeros(0, NEST)
+    table = np.concatenate([np.zeros(len(span), NEST) for _, _, span in nested])
+    table["ref"] = np.concatenate([np.full(len(span), ref) for ref, _, span in nested])
+    for field in ("segment", "start", "end"):
+        table[field] = np.concatenate([span[field] for _, _, span in nested])
+    opens = np.concatenate([pairs[:, 0] for _, pairs, _ in nested])
+    closes = np.concatenate([pairs[:, 1] for _, pairs, _ in nested])
+    n = len(table)
+    # Events in record order; at one record, outer begins first and inner ends first.
+    # Two executions meet at one record only when they share a probe (UI 2.5): on a
+    # shared begin the one that closes later is outer, so begins sort by -close; on a
+    # shared end the one that opened later is inner, so ends sort by -open.
+    position = np.concatenate([opens, closes])
+    kind = np.concatenate([np.zeros(n), np.ones(n)])
+    tie = np.concatenate([-closes, -opens])
+    order = np.lexsort((tie, kind, position))
+    step = np.where(order < n, 1, -1)
+    depth_before = np.cumsum(step) - step
+    rank = np.empty(2 * n, np.int64)
+    rank[order] = np.arange(2 * n)
+    depth = depth_before[rank[:n]]
+    table["parent"] = -1
+    for level in range(1, int(depth.max(initial=0)) + 1):
+        inner, outer = np.nonzero(depth == level)[0], np.nonzero(depth == level - 1)[0]
+        outer = outer[np.argsort(rank[outer])]
+        found = np.searchsorted(rank[outer], rank[inner]) - 1
+        table["parent"][inner] = np.where(found >= 0, outer[np.maximum(found, 0)], -1)
+    return table
+
+
+@dataclass
+class _Facts:
+    """What every metric works from: the timeline, the inputs, and the groups."""
+
+    timeline: Timeline
+    plan: InjectionPlan
+    probe: ProbeSpec
+    group_of_warp: dict[int, str]
+    warp_time: np.ndarray  # per row of timeline.warps: end - start
+    hardware: np.ndarray | None = None  # aligned samples (`align_hardware`), or None
+    hardware_resolution: str = "time_series"
+    flags: tuple[Mapping[str, Any], ...] = ()  # register-spill flags attributed to phases
+
+
+def _key(major: np.ndarray, slot: np.ndarray) -> np.ndarray:
+    """One integer for a (segment or CTA, slot) pair."""
+    return major.astype(np.int64) * (1 << 32) + slot.astype(np.int64)
+
+
+def _rank_within(keys: np.ndarray) -> np.ndarray:
+    """For keys whose equal values come in time order: 0, 1, 2 … within each value."""
+    order = np.argsort(keys, kind="stable")
+    ordered = keys[order]
+    starts = (
+        np.concatenate([[0], np.nonzero(ordered[1:] != ordered[:-1])[0] + 1]) if len(keys) else []
+    )
+    sizes = np.diff(np.append(starts, len(keys))).astype(np.int64)
+    rank = np.empty(len(keys), np.int64)
+    rank[order] = np.arange(len(keys)) - np.repeat(np.asarray(starts, np.int64), sizes)
+    return rank
+
+
+def _counts(pool: np.ndarray, keys: np.ndarray) -> np.ndarray:
+    """How many values of `pool` equal each value of `keys`."""
+    ordered = np.sort(pool)
+    return np.searchsorted(ordered, keys, "right") - np.searchsorted(ordered, keys, "left")
