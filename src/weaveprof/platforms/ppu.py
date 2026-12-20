@@ -6,21 +6,31 @@ whose management library and listing command this machine also exposes.
 import csv
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from weaveprof.model import HardwareData, Op
-from weaveprof.platforms.base import Platform, TimerCalibration
+from weaveprof.formats.vocab import HardwareMode
+from weaveprof.model import CaptureData, HardwareData, Instance, Op
+from weaveprof.platforms.base import Gpu, Platform, TimerCalibration, Tool
 from weaveprof.platforms.nvidia import (
     ASK_TIMEOUT_S,
+    HW_DEVICES_ENV,
     NSYS_ENV,
+    REPORT,
+    Nvidia,
+    _select_hardware_devices,
     _uuid,
+    _version,
 )
 
 MODEL = "ZW-M890P"
@@ -87,6 +97,317 @@ def _counter_list(platform: Platform) -> str:
     if not metrics:
         raise ValueError("PPU sampling needs an explicit hardware metric list")
     return ",".join(metrics)
+
+
+class Ppu(Nvidia):
+    name = "ppu"
+    environment = (*Nvidia.environment, "ASIGHT_")
+    collector_variables = (*Nvidia.collector_variables, "HGGC_INJECTION64_PATH", "ASIGHT_")
+
+    def gpus(self) -> list[Gpu]:
+        """Only this vendor's devices, so a machine of another vendor falls through."""
+        return [g for g in super().gpus() if _norm(g.name) == _norm(MODEL)]
+
+    def platform_name(
+        self, gpus: Sequence[Gpu], descriptions: Sequence[Platform]
+    ) -> tuple[str | None, str]:
+        if not gpus:
+            return None, f"no {MODEL} device is listed"
+        models = sorted({g.name for g in gpus})
+        keys = {_norm(m) for m in models}
+        matched = [d.name for d in descriptions if _norm(d.name) in keys]
+        if len(matched) == 1:
+            return matched[0], f"the only description whose name is in {models}"
+        if not matched:
+            return None, f"no description's name is in {models}"
+        return None, f"the names of {matched} are all in {models}"
+
+    def fallback_platform(self, gpus: Sequence[Gpu]) -> tuple[Platform | None, str]:
+        return None, f"no generic architecture fallback for {MODEL}"
+
+    def tools(self) -> list[Tool]:
+        found = []
+        for tool in super().tools():
+            if tool.role not in ("disassembler", "collector"):
+                found.append(tool)
+                continue
+            name = DISASSEMBLER if tool.role == "disassembler" else COLLECTOR
+            path = shutil.which(name) if tool.role == "disassembler" else _collector()
+            # The collector lookup can resolve to the fallback executable: name what was
+            # found, so a machine without this vendor's collector is not said to hold it.
+            if path and tool.role == "collector":
+                name = Path(path).name
+            found.append(Tool(role=tool.role, name=name, path=path,
+                              version=_version(path) if path else None))
+        return found
+
+    def power_scope(
+        self, env: Mapping[str, str] | None = None, *, wide: bool = False
+    ) -> dict[str, str]:
+        """Inherit the caller's device scope for a direct run, never for a wide one.
+
+        A wide scope must stay wide after it reaches the NVML sampler: merging the
+        parent environment there would put its visible-devices restriction back.
+        """
+        scope = dict(env or {}) if wide else {**os.environ, **(env or {})}
+        return super().power_scope(scope, wide=wide)
+
+    def power_sampler(self, env: Mapping[str, str] | None = None,
+                      platform: Platform | None = None) -> Any:
+        return super().power_sampler(env, platform)
+
+    def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
+        found = _collector()
+        if not found:
+            return False, f"{COLLECTOR} is not on PATH"
+        if mode == HardwareMode.OFF:
+            return True, f"{COLLECTOR} at {found}"
+        listed = _ask([found, "profile", "--ppu-metrics-device=help"])
+        if listed is None:
+            return False, f"{found} did not answer when asked which devices it can sample"
+        if listed.returncode != 0:
+            output = ((listed.stdout or "") + (listed.stderr or "")).strip()[:200]
+            return False, f"{found} exited with status {listed.returncode}: {output}"
+        return True, f"{COLLECTOR} at {found} can sample device metrics as this user"
+
+    def check_metric_set(self, platform: Platform) -> dict[str, Any]:
+        name = platform.metric_set
+        found = _collector()
+        if not found:
+            return {"name": name, "supported": None, "why": f"{COLLECTOR} is not on PATH"}
+        if name == "none":
+            metrics = _counter_list(platform)
+            check = _ask([found, "profile", "--check-ppu-metrics-list=" + metrics])
+            if check is None:
+                return {"name": name, "supported": None, "why": "counter list check unavailable"}
+            ok = check.returncode == 0 and bool(re.search(r"\bPASS\b", check.stdout or ""))
+            return {"name": name, "supported": ok,
+                    "why": "counter list accepted" if ok else "counter list was not confirmed"}
+        listed = _ask([found, "profile", "--ppu-metrics-set=help"])
+        if listed is None or listed.returncode != 0:
+            return {"name": name, "supported": None, "why": f"{found} did not list metric sets"}
+        sets = tuple(m.group(1) for line in (listed.stdout or "").splitlines()
+                     if (m := _SET_HELP.match(line)))
+        if not sets:
+            return {"name": name, "supported": None, "why": f"no metric sets parsed from {found}"}
+        if name in sets:
+            return {"name": name, "supported": True, "why": f"metric set {name!r} is supported"}
+        return {"name": name, "supported": False,
+                "why": f"metric set {name!r} is not supported (available: {', '.join(sets)})"}
+
+    def collector_command(
+        self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path,
+        platform: Platform, devices: Sequence[tuple[int, str]] = (),
+        freq_override_hz: int | None = None, output_dir: Path | None = None,
+    ) -> list[str]:
+        found = _collector()
+        if not found:
+            raise FileNotFoundError(f"{COLLECTOR} is not on PATH")
+        command = [found, "profile"]
+        if mode != HardwareMode.OFF:
+            # The device service keeps the metric configuration of the session that started
+            # it, so every collection of a hardware call must ask for the same metrics: a
+            # trace-only collection without them would leave the recording one with none.
+            target = _select_hardware_devices(devices or self.hardware_devices(env), env)
+            if target:
+                freq = self.effective_frequency_hz(platform, target, env, freq_override_hz)
+                command += [
+                    f"--ppu-metrics-device={','.join(str(i) for i, _ in target)}",
+                    f"--ppu-metrics-set={platform.metric_set}",
+                    f"--ppu-metrics-frequency={freq}",
+                ]
+                if platform.metric_set == "none":
+                    command.append("--ppu-metrics-list=" + _counter_list(platform))
+        dest = output_dir if output_dir is not None else raw_dir
+        return [
+            *command, "--trace=hggc", "--sample=none", "--capture-range=hggcProfilerApi",
+            "--capture-range-end=stop", "--wait=primary",
+            f"--output={dest / f'{REPORT}-{secrets.token_hex(8)}'}",
+        ]
+
+    def read(
+        self, raw_dir: Path, platform: Platform, visible_devices: str | None,
+        devices: Sequence[tuple[int, str]] = (), frequency_hz: int | None = None,
+        output_dir: Path | None = None, targets: Sequence[tuple[str, int]] = (),
+    ) -> CaptureData:
+        # process-* helper directories make this a production capture: without verified
+        # (device, pid) identities the alignment would degrade to a device intersection.
+        require_targets = any(raw_dir.parent.glob("process-*"))
+        if require_targets and not targets:
+            raise ValueError(
+                f"{raw_dir.parent}: the run's target processes left no verified (device, pid) "
+                "identity, so a device-only intersection cannot prove the capture is this run's"
+            )
+        source_dir = output_dir if output_dir is not None else raw_dir
+        reports = sorted(source_dir.glob(f"{REPORT}*.asysrep"))
+        exports = sorted(source_dir.glob(f"{REPORT}*.sqlite"))
+        if len(reports) > 1 or len(exports) > 1:
+            raise ValueError(f"more than one collection in {source_dir}")
+        if not reports and not exports:
+            raise FileNotFoundError(f"no collection in {source_dir}")
+        if reports and exports and reports[0].stem != exports[0].stem:
+            raise ValueError(
+                f"{source_dir}: {reports[0].name} and {exports[0].name} are not the same "
+                "collection: the report and its export must share one stem"
+            )
+        database = exports[0] if exports else reports[0].with_suffix(".sqlite")
+        if not exports:
+            done = _ask([_collector(), "export", f"--output={database}", str(reports[0])])
+            if done is None or done.returncode != 0:
+                raise RuntimeError(f"collector export failed: {done and done.stderr[-300:]}")
+        kernels, names, mangled = _kernels(database)
+        if visible_devices is not None:  # asys IDs are physical; the run reports ordinals
+            scope = {**os.environ, HW_DEVICES_ENV: "all", self.devices_variable: visible_devices}
+            order = {d: i for i, (d, _) in enumerate(self.hardware_devices(scope))}
+            # A physical ID outside the run's visible map is isolated as -1: it can never
+            # collide with a reported ordinal (>= 0) in launch attribution. Falling back
+            # to the raw ID would map an unseen device onto ordinal 0's work.
+            kernels["device"] = [order.get(int(d), -1) for d in kernels["device"]]
+        hardware = (
+            _hardware(
+                reports[0], database, platform, devices, frequency_hz,
+                self._target_dispatch_groups(devices, targets),
+                require_targets,
+            )
+            if devices and reports else None
+        )
+        return CaptureData(
+            "asight hggc trace", visible_devices, kernels, names, mangled, hardware,
+            # Kernel activity timestamps are CLOCK_MONOTONIC ns, the board-power sampler's
+            # own clock; the wall anchor is that clock's epoch offset.
+            0, time.time_ns() - time.monotonic_ns(),
+        )
+
+    def _target_dispatch_groups(
+        self, devices: Sequence[tuple[int, str]], targets: Sequence[tuple[str, int]],
+    ) -> tuple[tuple[int, int], ...]:
+        """The run's own `(physical device, pid)` pairs for dispatch-level verification.
+
+        Each target `(UUID, pid)` is resolved to the collector's physical device index by
+        normalized UUID -- first among the sampled `devices`, then against the machine's
+        full listing (a `WEAVEPROF_HW_DEVICES=first` call samples one card but may run on
+        several). A target whose card cannot be resolved is refused, never dropped: an
+        unverifiable process identity must not silently weaken the same-capture check.
+        """
+        if not targets:
+            return ()
+        index_of = {_uuid(u): i for i, u in devices}
+        if any(_uuid(u) not in index_of for u, _ in targets):
+            scope = {**os.environ, HW_DEVICES_ENV: "all"}
+            scope.pop(self.devices_variable, None)
+            for i, u in self.hardware_devices(scope):
+                index_of.setdefault(_uuid(u), i)
+        pairs = []
+        for u, pid in targets:
+            key = _uuid(u)
+            if key not in index_of:
+                raise ValueError(
+                    f"the run's process {pid} reports GPU {u!r}, which is not a device of "
+                    "this machine: its dispatch identity cannot be verified against the capture"
+                )
+            pairs.append((index_of[key], int(pid)))
+        return tuple(pairs)
+
+    def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
+        found = []
+        for file in files:
+            isa = _ask([DISASSEMBLER, "--dump-isa", str(file)])
+            if isa is None or isa.returncode != 0:
+                continue
+            resources = _resources(_ask([DISASSEMBLER, "--dump-resource-usage=all", str(file)]))
+            sections, label_maps = _functions(isa.stdout), _branch_labels(isa.stdout)
+            for (name, body, addresses), labels in zip(sections, label_maps, strict=True):
+                usage = resources.get(name)
+                if usage is None:
+                    raise ValueError(f"{file}: {DISASSEMBLER} does not list resources of {name}")
+                registers, shared = usage
+                mnemonics = [_mnemonic(text.split("\t", 1)[0]) for text in body]
+                found.append(Instance(
+                    file, name, None, registers, shared, dict(Counter(mnemonics)),
+                    _tags(body), _code(body, addresses, mnemonics, labels),
+                ))
+        return tuple(found)
+
+    def calibrate_timer_domains(
+        self,
+        platform: Platform,
+        env: Mapping[str, str] | None = None,
+        *,
+        work_dir: Path | None = None,
+    ) -> TimerCalibration | None:
+        """Measure the constant offset between the two wall-timer domains of EACH card.
+
+        The zeros of a device's dies belong to that device: two cards of the same model
+        need not share them, so the probe is run once per target device, restricted to
+        that physical device, and every answer is kept under its GPU UUID. A small probe
+        kernel elects one representative CTA per domain (by SM id); the two exchange
+        `_CALIBRATION_ROUNDS` atomic ping-pong handshakes, each giving the pair's
+        wall-timer readings `(t0_a, t1, t0_b)`. The intersection of the rounds' feasible
+        offset intervals gives `offset[1]`, with error at most half its width.
+
+        Returns None -- honestly uncalibrated, for the gate to refuse -- when this
+        machine has no such device or the probe cannot be built. A card whose own run
+        fails, whose readings are not causal, or whose probe does not self-report the
+        SAME physical UUID it was restricted to (the runtime-API identity loop) is left
+        OUT of `by_uuid`: the gate then refuses that card's cross-domain timeline, and no
+        other card's offsets are borrowed for it. Never a guess from the records.
+
+        The probe is built and run inside `work_dir` (the caller's isolated working
+        directory) when given, never in a shared system temporary directory.
+        """
+        if len(platform.timer_domains) != 2 or not self.gpus():
+            return None
+        try:
+            # The caller's own visible-devices restriction names the card the run uses.
+            # `env` is run.json's overlay alone: reading it without the parent environment
+            # falls back to the machine's FIRST card whenever run.json sets no env, so the
+            # probe would measure another card's zeros and key them under another UUID.
+            devices = self.hardware_devices({**os.environ, **(env or {})})
+        except Exception:  # noqa: BLE001 - uncalibrated, never guessed
+            return None
+        arch = next((a for a in platform.archs if a.startswith("sm_")), None)
+        compiler = shutil.which("nvcc")
+        if not devices or arch is None or compiler is None:
+            return None
+        units0 = platform.timer_domains[0].units
+        units1 = platform.timer_domains[1].units
+        parent = Path(work_dir) if work_dir is not None else None
+        with tempfile.TemporaryDirectory(prefix="weaveprof-calibrate-", dir=parent) as temp:
+            source, binary = Path(temp) / "probe.cu", Path(temp) / "probe"
+            source.write_text(_CALIBRATION_PROBE, encoding="utf-8")
+            built = _ask(
+                [compiler, "-O2", f"-arch={arch}", str(source), "-o", str(binary)], timeout=300
+            )
+            if built is None or built.returncode != 0:
+                return None
+            by_uuid: dict[str, TimerCalibration] = {}
+            for index, uuid in devices:
+                run_env = {**os.environ, **(env or {}), self.devices_variable: str(index)}
+                done = _ask(
+                    [str(binary), ",".join(map(str, units0)), ",".join(map(str, units1))],
+                    timeout=120, env=run_env,
+                )
+                if done is None or done.returncode != 0:
+                    continue
+                card = _card_calibration(done.stdout, platform, units0, units1, uuid)
+                if card is not None:
+                    by_uuid[uuid] = card
+        if not by_uuid:
+            return None
+        if len(by_uuid) == 1:
+            only = next(iter(by_uuid.values()))
+            return TimerCalibration(
+                dict(only.offsets_ticks), only.uncertainty_ns, only.source,
+                representative_units=only.representative_units, by_uuid=by_uuid,
+            )
+        # Several cards: no single offset is true of all of them, so the single-card view
+        # stays empty and every reader must go through `by_uuid`.
+        return TimerCalibration(
+            {}, 0,
+            f"atomic ping-pong handshake on {len(by_uuid)} devices, one measurement per GPU "
+            "UUID: see by_uuid (the cards' offsets are their own, never shared)",
+            by_uuid=by_uuid,
+        )
 
 
 def _functions(text: str) -> list[tuple[str, list[str], list[int]]]:
