@@ -1,12 +1,20 @@
-"""The output check (UI 1.6)."""
+"""The output check (UI 1.6).
+
+The array plumbing lives in `_output_arrays` and the comparison arithmetic in
+`_output_compare`; this module keeps the gate, its problems, and the stateful-call
+agreement check, and re-exports every name the two siblings own.
+"""
 
 import math
-from collections.abc import Mapping
+import stat
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from weaveprof.checks._common import (
     CheckResult,
     Evidence,
+    Process,
     Run,
     _absent,
     _blocking,
@@ -14,6 +22,8 @@ from weaveprof.checks._common import (
     _problem,
 )
 from weaveprof.checks._output_arrays import _TORCH as _TORCH
+
+# Re-exported so every existing `module.<name>` reference keeps working.
 from weaveprof.checks._output_arrays import _Array as _Array
 from weaveprof.checks._output_arrays import _dtype_of as _dtype_of
 from weaveprof.checks._output_arrays import _index as _index
@@ -188,22 +198,55 @@ def _evaluate_output(
                 }
             )
 
+    def _read_output(
+        gpu_id: str,
+        run_number: int,
+        call: int,
+        name: str,
+        one: _Saved,
+        seen: dict[Path, bytes] | None = None,
+    ) -> _Array | None:
+        nonlocal recorded_ok
+        if (gpu_id, run_number, call, name) in unusable:
+            return None
+        try:
+            return _load(one) if seen is None else _load_once(one, seen)
+        except (OSError, RuntimeError, ValueError) as error:
+            unusable.add((gpu_id, run_number, call, name))
+            recorded_ok = False
+            problems.append(
+                _unusable_output_problem(
+                    gpu_id,
+                    run_number,
+                    call,
+                    name,
+                    one,
+                    f"cannot be read ({type(error).__name__}: {error})",
+                )
+            )
+            return None
+
     def _compare_runs(
-        saved_runs: list[dict[int, dict[str, _Saved]]],
+        saved_runs: list[tuple[int, dict[int, dict[str, _Saved]]]],
         name: str,
         gpu_id: str,
         a_arrs: dict[int, _Array],
         a1: _Array,
         check_diff: bool,
+        seen: dict[Path, bytes],
+        loaded_arrs: dict[tuple[str, int, int, str], _Array],
     ) -> tuple[tuple[int, dict[str, Any]] | None, set[int]]:
         first_hit: tuple[int, dict[str, Any]] | None = None
         calls_seen: set[int] = set()
-        for saved in saved_runs:
+        for run_number, saved in saved_runs:
             for call in sorted(saved):
                 if name not in saved[call] or call not in a_arrs:
                     continue
+                cand = _read_output(gpu_id, run_number, call, name, saved[call][name], seen)
+                if cand is None:
+                    continue
+                loaded_arrs[(gpu_id, run_number, call, name)] = cand
                 calls_seen.add(call)
-                cand = _load(saved[call][name])
                 ref = a_arrs[call]
                 bw = _difference(ref, cand, None)
                 inst_stats.record(ref, bw, gpu_id, name)
@@ -226,6 +269,18 @@ def _evaluate_output(
         return first_hit, calls_seen
 
     first, second = evidence.original
+    all_numbered: list[tuple[str, int, Process]] = []
+    for gpu in sorted(first):
+        all_numbered.append((gpu, 1, first[gpu]))
+        for i, run in enumerate(evidence.instrumented):
+            all_numbered.append((gpu, 3 + i, run[gpu]))
+        all_numbered.append((gpu, 5, second[gpu]))
+        if recorded is not None:
+            all_numbered.append((gpu, 6, recorded[gpu]))
+    file_problems, unusable = _validate_output_files(all_numbered)
+    if file_problems:
+        problems.extend(file_problems)
+        recorded_ok = False
     for gpu in sorted(first):
         a, b = _saved(first[gpu]), _saved(second[gpu])
         inst_saved_runs = [_saved(run[gpu]) for run in evidence.instrumented]
@@ -338,8 +393,25 @@ def _evaluate_output(
             name for name in a[early] if all(name in a[c] and name in b[c] for c in a_calls)
         ]
         for name in common_names:
-            a_arrs = {c: _load(a[c][name]) for c in a_calls}
-            b_arrs = {c: _load(b[c][name]) for c in a_calls}
+            seen: dict[Path, bytes] = {}
+            a_arrs: dict[int, _Array] = {}
+            b_arrs: dict[int, _Array] = {}
+            orig_unreadable = False
+            for c in a_calls:
+                arr_a = _read_output(gpu, 1, c, name, a[c][name])
+                arr_b = _read_output(gpu, 5, c, name, b[c][name])
+                if arr_a is None or arr_b is None:
+                    orig_unreadable = True
+                else:
+                    a_arrs[c] = arr_a
+                    b_arrs[c] = arr_b
+            if orig_unreadable:
+                rerun_identical = False
+                repeat_identical = False
+                rerun_within_tol = False
+                repeat_within_tol = False
+                recorded_ok = False
+                continue
             a1, b1 = a_arrs[early], b_arrs[early]
             across_bw = [
                 (a_arrs[c], b_arrs[c], _difference(a_arrs[c], b_arrs[c], None)) for c in a_calls
@@ -393,13 +465,28 @@ def _evaluate_output(
             within = within_hit[1] if within_hit is not None else None
             diff_call = within_hit[0] if within_hit is not None else late
 
+            loaded_arrs: dict[tuple[str, int, int, str], _Array] = {}
             inst_problem_found, _ = _compare_runs(
-                inst_saved_runs, name, gpu, a_arrs, a1, not (across or within)
+                [(3 + i, saved) for i, saved in enumerate(inst_saved_runs)],
+                name,
+                gpu,
+                a_arrs,
+                a1,
+                not (across or within),
+                seen,
+                loaded_arrs,
             )
             rec_problem_found: tuple[int, dict[str, Any]] | None = None
             if rec_target is not None:
                 rec_problem_found, rec_calls_seen = _compare_runs(
-                    [rec_target], name, gpu, a_arrs, a1, not (across or within)
+                    [(6, rec_target)],
+                    name,
+                    gpu,
+                    a_arrs,
+                    a1,
+                    not (across or within),
+                    seen,
+                    loaded_arrs,
                 )
                 if expected_rec_call in rec_calls_seen:
                     recorded_tensors_checked += 1
@@ -407,13 +494,17 @@ def _evaluate_output(
                     recorded_ok = False
 
             measured = {"gpu": gpu, "output": name}
-            again = _instrumented_agrees(
+            again = bool(within and not across) and _instrumented_agrees(
                 evidence,
                 gpu,
                 name,
                 *((c, a_arrs[c]) for c in a_calls),
                 recorded=recorded,
                 recorded_call=expected_rec_call if rec_saved is not None else None,
+                seen=seen,
+                unusable=unusable,
+                loaded_arrs=loaded_arrs,
+                reader=_read_output,
             )
             if within and not across and again:
                 recorded_ok = False
@@ -430,21 +521,35 @@ def _evaluate_output(
                         measured={**measured, "calls": [early, diff_call], **within},
                     )
                 )
-            elif across or within:
+            elif (hit := across or within) is not None:
                 recorded_ok = False
-                beyond = " beyond the declared tolerance" if tolerance else ""
-                problems.append(
-                    _problem(
-                        Check.OUTPUT,
-                        f"the original kernel's output {name!r} differs{beyond} between runs "
-                        "given the same input, or holds memory the kernel never writes "
-                        "(allocated with `empty`)",
-                        Action.DECLARE_TOLERANCE,
-                        "user",
-                        where="run.json:/tolerance",
-                        measured={**measured, **(across or within)},
+                if (size := hit.get("size_mismatch")) is not None:
+                    problems.append(
+                        _problem(
+                            Check.OUTPUT,
+                            f"output {name!r} is truncated or mis-sized: {size['bytes_actual']} "
+                            f"bytes on disk, {size['bytes_expected']} implied by {size['dtype']}"
+                            f"{size['shape']}, {size['bytes_declared']} declared by the helper",
+                            Action.NONE,
+                            "user",
+                            where="run_once.py",
+                            measured={**measured, **hit},
+                        )
                     )
-                )
+                else:
+                    beyond = " beyond the declared tolerance" if tolerance else ""
+                    problems.append(
+                        _problem(
+                            Check.OUTPUT,
+                            f"the original kernel's output {name!r} differs{beyond} between runs "
+                            "given the same input, or holds memory the kernel never writes "
+                            "(allocated with `empty`)",
+                            Action.DECLARE_TOLERANCE,
+                            "user",
+                            where="run.json:/tolerance",
+                            measured={**measured, **hit},
+                        )
+                    )
             else:
                 if inst_problem_found is not None:
                     problems.append(
@@ -503,6 +608,165 @@ def _evaluate_output(
 
 
 _ENDED_EARLY = "A run ended early or lost a GPU: read that run's run.log before calling again."
+
+
+def _unusable_output_problem(
+    gpu: str, run_number: int, call: int, name: str, one: _Saved, why: str, **extra: Any
+):
+    return _problem(
+        Check.OUTPUT,
+        f"run {run_number} on GPU {gpu} saves output {name!r} of call {call} to "
+        f"{one.path.name}, which {why}",
+        Action.NONE,
+        "user",
+        where="run_once.py",
+        measured={
+            "gpu": gpu,
+            "run": run_number,
+            "call": call,
+            "output": name,
+            "file": one.path.name,
+            **extra,
+        },
+    )
+
+
+def _validate_output_files(
+    numbered: Sequence[tuple[str, int, Process]],
+) -> tuple[list, set[tuple[str, int, int, str]]]:
+    """One physical file holds one output of one call across every GPU and every run.
+
+    Identity is the physical file `(st_dev, st_ino)`, not the spelling of a path: a hard
+    link across calls, across runs, or across GPUs is that same file under another name.
+    A symbolic link, a non-regular file (directory, FIFO, device), and a path resolving
+    outside its process directory are refused too, and any directory or file that cannot
+    be inspected becomes a stated problem rather than an exception. Every rejected entry
+    is returned in `unusable` so later comparison code never opens or reads it.
+    """
+    found: list = []
+    unusable: set[tuple[str, int, int, str]] = set()
+    owner: dict[tuple[int, int], tuple[str, int, int, str, str]] = {}
+    for gpu, run_number, process in numbered:
+        saved_calls = _saved(process)
+        root: Path | None
+        try:
+            root = process.directory.resolve()
+        except (OSError, RuntimeError, ValueError) as error:
+            root = None
+            found.append(
+                _problem(
+                    Check.OUTPUT,
+                    f"run {run_number} on GPU {gpu} output directory {process.directory} "
+                    f"cannot be inspected ({type(error).__name__}: {error})",
+                    Action.NONE,
+                    "user",
+                    where="run_once.py",
+                    measured={"gpu": gpu, "run": run_number, "directory": str(process.directory)},
+                )
+            )
+            for call, outputs in sorted(saved_calls.items()):
+                for name in outputs:
+                    unusable.add((gpu, run_number, call, name))
+        for call, outputs in sorted(saved_calls.items()):
+            for name, one in sorted(outputs.items()):
+                entry_id = (gpu, run_number, call, name)
+                try:
+                    st = one.path.lstat()
+                except (OSError, RuntimeError, ValueError) as error:
+                    unusable.add(entry_id)
+                    if root is not None:
+                        found.append(
+                            _unusable_output_problem(
+                                gpu, run_number, call, name, one,
+                                f"cannot be inspected ({type(error).__name__}: {error})",
+                            )
+                        )
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    unusable.add(entry_id)
+                    if root is not None:
+                        found.append(
+                            _unusable_output_problem(
+                                gpu, run_number, call, name, one,
+                                "is a symbolic link, not a saved file of its own",
+                            )
+                        )
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    unusable.add(entry_id)
+                    if root is not None:
+                        found.append(
+                            _unusable_output_problem(
+                                gpu, run_number, call, name, one, "is not a regular file"
+                            )
+                        )
+                    continue
+                # Register physical identity for every regular file even if its process
+                # directory failed to resolve or its path escapes `root`, so any cross-run
+                # reference to another run's valid file blocks both ends from being read.
+                key = (st.st_dev, st.st_ino)
+                first = owner.get(key)
+                if first is None:
+                    owner[key] = (gpu, run_number, call, name, one.path.name)
+                else:
+                    first_gpu, first_run, first_call, first_name, first_file = first
+                    unusable.add(entry_id)
+                    unusable.add((first_gpu, first_run, first_call, first_name))
+                    first_where = (
+                        f"call {first_call}"
+                        if first_gpu == gpu and first_run == run_number
+                        else f"run {first_run} on GPU {first_gpu} call {first_call}"
+                    )
+                    found.append(
+                        _problem(
+                            Check.OUTPUT,
+                            f"run {run_number} on GPU {gpu} saves output {name!r} of call {call} "
+                            f"to {one.path.name}, which {first_where} output {first_name!r} "
+                            f"already saved to {first_file}: "
+                            "one file cannot hold two saved outputs",
+                            Action.NONE,
+                            "user",
+                            where="run_once.py",
+                            measured={
+                                "gpu": gpu,
+                                "run": run_number,
+                                "call": call,
+                                "output": name,
+                                "file": one.path.name,
+                                "first_gpu": first_gpu,
+                                "first_run": first_run,
+                                "first_call": first_call,
+                                "first_output": first_name,
+                                "first_file": first_file,
+                                "device": key[0],
+                                "inode": key[1],
+                            },
+                        )
+                    )
+                if root is None:
+                    continue
+                try:
+                    resolved = one.path.resolve(strict=True)
+                except (OSError, RuntimeError, ValueError) as error:
+                    unusable.add(entry_id)
+                    found.append(
+                        _unusable_output_problem(
+                            gpu, run_number, call, name, one,
+                            f"cannot be inspected ({type(error).__name__}: {error})",
+                        )
+                    )
+                    continue
+                if not resolved.is_relative_to(root):
+                    unusable.add(entry_id)
+                    found.append(
+                        _unusable_output_problem(
+                            gpu, run_number, call, name, one,
+                            f"resolves to {resolved}, outside the process directory {root}",
+                            resolved=str(resolved),
+                        )
+                    )
+                    continue
+    return found, unusable
 
 
 def _extra_calls_problem(
@@ -654,10 +918,31 @@ def _instrumented_agrees(
     *calls,
     recorded: Run | None = None,
     recorded_call: int | None = None,
+    seen: dict[Path, bytes] | None = None,
+    unusable: set[tuple[str, int, int, str]] | None = None,
+    loaded_arrs: Mapping[tuple[str, int, int, str], _Array] | None = None,
+    reader: Any,
 ) -> bool:
     """Whether every instrumented run (and planned call of recorded run 6) agrees with the
-    original's outputs for `name` on every call that the run saved: what a stateful call does."""
-    for run in evidence.instrumented:
+    original's outputs for `name` on every call that the run saved: what a stateful call does.
+
+    `loaded_arrs` reuses arrays `_compare_runs` already read so a second `resolve()` or
+    `read_bytes()` is never issued; any remaining entry goes through `reader` (`_read_output`)
+    so read failures always record a `Check.OUTPUT` problem instead of failing silently.
+    """
+    loaded = {} if seen is None else seen
+    blocked = unusable or set()
+
+    def _fetch(run_number: int, call: int, one: _Saved) -> _Array | None:
+        key = (gpu, run_number, call, name)
+        if key in blocked:
+            return None
+        if loaded_arrs is not None and key in loaded_arrs:
+            return loaded_arrs[key]
+        return reader(gpu, run_number, call, name, one, loaded)
+
+    for idx, run in enumerate(evidence.instrumented):
+        run_number = 3 + idx
         if gpu not in run:
             return False
         saved = _saved(run[gpu])
@@ -666,7 +951,8 @@ def _instrumented_agrees(
                 continue
             if name not in saved[call]:
                 return False
-            if _difference(original, _load(saved[call][name]), evidence.tolerance):
+            cand = _fetch(run_number, call, saved[call][name])
+            if cand is None or _difference(original, cand, evidence.tolerance):
                 return False
     if recorded is not None and recorded_call is not None:
         if gpu not in recorded:
@@ -674,10 +960,9 @@ def _instrumented_agrees(
         saved = _saved(recorded[gpu])
         if recorded_call in saved:
             orig_ref = next((orig for c, orig in calls if c == recorded_call), None)
-            if (
-                orig_ref is None
-                or name not in saved[recorded_call]
-                or _difference(orig_ref, _load(saved[recorded_call][name]), evidence.tolerance)
-            ):
+            if orig_ref is None or name not in saved[recorded_call]:
+                return False
+            cand = _fetch(6, recorded_call, saved[recorded_call][name])
+            if cand is None or _difference(orig_ref, cand, evidence.tolerance):
                 return False
     return True
