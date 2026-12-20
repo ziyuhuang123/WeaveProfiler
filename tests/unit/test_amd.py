@@ -1,7 +1,9 @@
 # ruff: noqa: E501
 """AMD MI308X platform plugin: rocm-smi JSON, rocprofv3 CSV curves, disassembly, power."""
 
+import inspect
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -438,3 +440,333 @@ def test_read_prefers_the_sampled_series_over_per_dispatch_aggregates(tmp_path, 
     assert np.median(np.diff(hw.samples[1]["time"])) == 90_000
     assert hw.samples[1]["tensor_active_pct"].max() == pytest.approx(99.0)
     assert hw.samples[1]["memory_bw_pct"].min() > 0.0
+
+
+def test_metadata_disasm_tags_and_register_representation(monkeypatch):
+    notes = """\
+amdhsa.kernels:
+  - .agpr_count:     8
+    .group_segment_fixed_size: 20480
+    .name:           _Z5probePKDF16_S0_Pfiii
+    .sgpr_count:     40
+    .symbol:         _Z5probePKDF16_S0_Pfiii.kd
+    .vgpr_count:     60
+    .wavefront_size: 64
+...
+"""
+    meta = amd._metadata(notes)
+    assert meta == [{
+        "agpr_count": 8, "group_segment_fixed_size": 20480,
+        "name": "_Z5probePKDF16_S0_Pfiii", "symbol": "_Z5probePKDF16_S0_Pfiii.kd",
+        "vgpr_count": 60,
+    }]
+    disasm = """\
+0000000000001800 <_Z5probePKDF16_S0_Pfiii>:
+\tv_mov_b32_e32 v8, 0x80000002                              // 000000001800: 7E7EFF02
+\tv_mov_b32_e32 v7, 3                                       // 000000001808: 7E0E0403
+\ts_memtime s[0:1]                                           // 000000001810: C0900000 00000000
+\tglobal_load_dwordx4 v[4:7], v[0:1], off                    // 000000001820: DC508000 047F0000
+\tglobal_store_dwordx4 v[2:3], v[6:9], off nt                // 000000001830: DC604000 067F0000
+\tv_mov_b32_e32 v0, 0x40000000                              // 000000001840: 7E00FF00
+\tv_mov_b32_e32 v1, 0x10000000                              // 000000001848: 7E01FF00
+\ts_cbranch_scc1 40                                          // 000000001850: BF850028 <_Z5probePKDF16_S0_Pfiii+0x10>
+\tv_mfma_f32_16x16x16_f16 v[0:3], v[0:1], v[2:3], 0         // 000000001860: D3CD0000 02020500
+\tv_mfma_f32_16x16x16_f16 v[0:3], v[0:1], v[2:3], 0         // 000000001868: D3CD0000 02020500
+"""
+    funcs = amd._disasm(disasm)
+    ins = funcs["_Z5probePKDF16_S0_Pfiii"]
+    bodies = [b for _, b, _ in ins]
+    assert amd._tags(bodies) == frozenset({0x80000002, 0x40000000})
+    addrs = [a for a, _, _ in ins]
+    mns = [amd._mnemonic(b) for b in bodies]
+    assert "scratch_load" not in mns and mns.count("v_mfma_f32_16x16x16_f16") == 2
+    code = amd._code(bodies, addrs, mns, [r for _, _, r in ins], "_Z5probePKDF16_S0_Pfiii")
+    tagged = {op.probe for op in code if op.probe is not None}
+    assert tagged == {0x80000002}
+    assert any(op.in_loop for op in code)
+    assert amd._mnemonic("scratch_store_dword off, v4, off") == "scratch_store"
+
+    monkeypatch.setattr(amd, "_hip_functions", lambda file: [(
+        dict(meta[0], arch="gfx942"), funcs
+    )])
+    (inst,) = amd.Amd().read_binaries([Path("/tmp/fake.bin")])
+    assert inst.name == "_Z5probePKDF16_S0_Pfiii.kd" and inst.arch == "gfx942"
+    assert inst.registers == 60 and inst.shared == 20480
+    assert inst.instructions["v_mfma"] == 2 and inst.instructions["global_load"] == 1
+    assert inst.instructions.get("buffer_load", 0) == 0
+    assert inst.probes == frozenset({0x80000002, 0x40000000})
+
+
+def test_power_sampler_reads_hwmon_with_instant_codes(tmp_path, monkeypatch):
+    power = tmp_path / "power1_input"
+    cap = tmp_path / "power1_cap"
+    power.write_text("425000000\n")
+    cap.write_text("650000000\n")
+    monkeypatch.setattr(amd, "_hwmon_path", lambda card: (power, cap))
+    sampler = amd._PowerSampler(
+        {"56a24ecf03af2238": {"name": "AMD Instinct MI308X"}}, min_refresh_ns=1_000_000
+    )
+    assert sampler.why is None
+    sampler.start()
+    time.sleep(0.05)
+    data = sampler.stop()
+    sampler.close()
+    assert data is not None and data.complete
+    arr = data.samples["56a24ecf03af2238"]
+    assert len(arr) >= 2 and data.sensor_kinds["56a24ecf03af2238"] == "instant"
+    assert arr["power_w"][0] == pytest.approx(425.0)
+    assert arr["power_limit_w"][0] == pytest.approx(650.0)
+    assert arr["sensor_code"][0] == 1 and arr["limit_code"][0] == 1
+    assert (arr["query_ns"] >= 0).all()
+    assert data.min_refresh_by_uuid["56a24ecf03af2238"] == 1_000_000
+    assert data.capture_window_mono_ns is not None
+    missing = amd._PowerSampler({"x": {}}, fail_why="sensor gone")
+    assert missing.why and "sensor gone" in missing.why
+
+
+def test_power_scope_keeps_the_callers_env_and_widens_only_under_sudo():
+    vendor = amd.Amd()
+    env = {"HIP_VISIBLE_DEVICES": "2", "PATH": "/usr/bin"}
+    assert vendor.power_scope(env) == env
+    wide = vendor.power_scope(env, wide=True)
+    assert "HIP_VISIBLE_DEVICES" not in wide
+    assert wide[amd.HW_DEVICES_ENV] == "all" and wide["PATH"] == "/usr/bin"
+    assert env["HIP_VISIBLE_DEVICES"] == "2"
+
+
+def _two_cards():
+    return [
+        {"index": 0, "name": "AMD Instinct MI308X", "uuid": "9df375f0f4e516de",
+         "pci": "0000:0A:00.0", "node": 2},
+        {"index": 1, "name": "AMD Instinct MI308X", "uuid": "56a24ecf03af2238",
+         "pci": "0000:80:00.0", "node": 3},
+    ]
+
+
+def _write_trace(root: Path, agents: list[str], pid: int = 123):
+    out = root / "host" / str(pid)
+    out.mkdir(parents=True, exist_ok=True)
+    start = 5_000_000_000_000_000
+    rows = []
+    for i, agent in enumerate(agents):
+        ts = start + i * 1000
+        # Thread_Id (7000+i) is never the pid; the filename carries the real pid.
+        rows.append(
+            f'"KERNEL_DISPATCH","{agent}",1,0,{7000 + i},{i + 1},1,"_Z2ksPf.kd",{i + 1},'
+            f'{ts},{ts + 500},0,0,4,4,16,64,1,1,256,1,1\n'
+        )
+    (out / f"{pid}_kernel_trace.csv").write_text(TRACE_HEADER + "".join(rows))
+
+
+def test_kernel_pid_is_the_filename_pid_and_unknown_agents_are_isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    # Agent 3 -> card1 (visible), Agent 2 -> card0 (not requested), Agent 99 -> unknown.
+    _write_trace(tmp_path, ["Agent 3", "Agent 2", "Agent 99"])
+    data = amd.Amd().read(tmp_path, _mi308x(), "1", [(1, "56a24ecf03af2238")])
+    assert data.kernels["pid"].tolist() == [123, 123, 123]  # filename pid, never Thread_Id
+    # card1 maps to visible ordinal 0; the non-requested card0 and the unknown agent are
+    # isolated to -1 rather than blindly folded onto ordinal 0 (P0-2).
+    assert data.kernels["device"].tolist() == [0, -1, -1]
+
+
+def test_kernel_ordinal_follows_the_visible_order_for_multiple_devices(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    _write_trace(tmp_path, ["Agent 2", "Agent 3"])
+    data = amd.Amd().read(
+        tmp_path, _mi308x(), "0,1",
+        [(0, "9df375f0f4e516de"), (1, "56a24ecf03af2238")],
+    )
+    assert data.kernels["device"].tolist() == [0, 1]
+
+
+def test_pmc_dispatch_key_is_isolated_by_process_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    _write_trace(tmp_path, ["Agent 3"])  # pid 123, dispatch 1, correlation 1
+    out = tmp_path / "host" / "123"
+    start = 5_000_000_000_000_000
+    # Two processes reuse (Agent 3, dispatch 1, correlation 1); only pid 123 was traced.
+    counter_rows = []
+    for pid, value in ((123, 40000.0), (456, 99999.0)):
+        counter_rows.append(
+            f'1,1,"Agent 3",1,{pid},123,256,1,"_Z2ksPf.kd",64,0,0,4,4,16,'
+            f'"SQ_VALU_MFMA_BUSY_CYCLES",{value:.6f},{start},{start + 1000}\n'
+        )
+        counter_rows.append(
+            f'1,1,"Agent 3",1,{pid},123,256,1,"_Z2ksPf.kd",64,0,0,4,4,16,'
+            f'"GRBM_GUI_ACTIVE",4000.000000,{start},{start + 1000}\n'
+        )
+    (out / "123_counter_collection.csv").write_text(COUNTER_HEADER + "".join(counter_rows))
+    data = amd.Amd().read(tmp_path, _mi308x(), "1", [(1, "56a24ecf03af2238")])
+    hw = data.hardware
+    assert hw is not None and hw.resolution == "per_dispatch"
+    table = hw.samples[1]
+    assert len(table) == 1
+    # Only pid 123's MFMA (40000) is attributed; pid 456's 99999 must not leak in (P0-2).
+    assert table["tensor_active_pct"][0] == pytest.approx(40000.0 / (1000.0 * 80 * 4) * 100.0)
+
+
+def test_dcs_rejects_an_unconfirmable_pci_even_for_a_single_device(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    p = _mi308x()
+    base = 5_000_000_000_000_000
+    windows = [(base + i * 100_000, base + (i + 1) * 100_000, _dcs_window(142_000.0, 50.0, 90.0))
+               for i in range(3)]
+    path = tmp_path / "dcs_123_0000-ff-00.0.csv"
+    _write_dcs(path, windows, pci="0000:ff:00.0")  # not a known card
+    # Single requested device must NOT adopt the unknown PCI's series (P0-2 case 4).
+    assert amd._dcs_hardware(path, p, [(1, "56a24ecf03af2238")], None) is None
+    assert amd._dcs_merge([path], p, [(1, "56a24ecf03af2238")], None) is None
+    # A confirmable PCI binds strictly to the matching requested device.
+    good = tmp_path / "dcs_123_0000-80-00.0.csv"
+    _write_dcs(good, windows, pci="0000:80:00.0")
+    hw = amd._dcs_merge([good], p, [(1, "56a24ecf03af2238")], None)
+    assert hw is not None and hw.uuids == {1: "56a24ecf03af2238"}
+
+
+def test_clock_prefers_the_real_sclk_sensor_over_idle_deflated_grbm(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    p, base = _mi308x(), 5_000_000_000_000_000
+    # A nearly-idle window: GRBM activity is tiny (1000 CU-cycles / 100 us = 10 MHz), but
+    # the SCLK the tool sampled inside the window is the real working clock, 1500 MHz.
+    windows = [(base + i * 100_000, base + (i + 1) * 100_000, _dcs_window(1_000.0, 50.0, 90.0))
+               for i in range(3)]
+    path = _dcs_path(tmp_path)
+    _write_dcs(path, windows, sclk=1500.0)
+    hw = amd._dcs_hardware(path, p, [(1, "56a24ecf03af2238")], None)
+    table = hw.samples[1]
+    # The clock curve is the in-window SCLK, never the idle-deflated GRBM activity rate (P1).
+    assert table["sm_clock_mhz"].tolist() == pytest.approx([1500.0] * 3)
+    assert table["effective_mfma_pct"].tolist() == pytest.approx(
+        [v * 1500.0 / 1850.0 for v in table["tensor_active_pct"]]
+    )
+    # With no sensor answering inside the window, the clock and Effective MFMA are
+    # unavailable (NaN); the GRBM activity rate is never substituted for a clock.
+    _write_dcs(path, windows, sclk=None)
+    blind = amd._dcs_hardware(path, p, [(1, "56a24ecf03af2238")], None)
+    btable = blind.samples[1]
+    assert np.isnan(btable["sm_clock_mhz"]).all()
+    assert np.isnan(btable["effective_mfma_pct"]).all()
+    assert np.isfinite(btable["tensor_active_pct"]).all()
+    rates = amd._rates({"GRBM_GUI_ACTIVE": 4 * 1000.0}, 100_000, 80, 4, 1850.0)
+    assert np.isnan(rates[amd.CLOCK_CURVE])  # the 10 MHz activity rate is not a clock
+
+
+def test_power_average_sensor_is_labelled_average_and_lifecycle_is_safe(tmp_path, monkeypatch):
+    power = tmp_path / "power1_average"
+    power.write_text("300000000\n")
+    monkeypatch.setattr(amd, "_hwmon_path", lambda card: (power, None))
+    sampler = amd._PowerSampler({"56a24ecf03af2238": {"name": "AMD Instinct MI308X"}})
+    sampler.start()
+    time.sleep(0.03)
+    data = sampler.stop()
+    sampler.close()
+    assert data is not None
+    assert data.sensor_kinds["56a24ecf03af2238"] == "average"  # never "instant" (P1)
+    # No hwmon found: every lifecycle field exists, so stop()/close() never raise (P1).
+    dead = amd._PowerSampler({"x": {}}, fail_why="no sensor")
+    dead.start()
+    assert dead.stop() is None
+    dead.close()
+
+
+def test_power_truncation_marks_the_capture_incomplete(tmp_path, monkeypatch):
+    power = tmp_path / "power1_input"
+    power.write_text("200000000\n")
+    monkeypatch.setattr(amd, "_hwmon_path", lambda card: (power, None))
+    monkeypatch.setattr(amd, "POWER_MAX_ROWS", 3)
+    sampler = amd._PowerSampler({"56a24ecf03af2238": {"name": "AMD Instinct MI308X"}})
+    sampler.interval_s = 0.001
+    sampler.start()
+    time.sleep(0.05)
+    data = sampler.stop()
+    sampler.close()
+    assert data is not None
+    assert len(data.samples["56a24ecf03af2238"]) == 3
+    assert data.complete is False and "truncated" in data.note  # P1
+
+
+def test_gpus_processes_seen_is_a_real_probe_or_unknown(monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    monkeypatch.setattr(amd, "_processes_seen", lambda: None)
+    assert [g.processes_seen for g in amd.Amd().gpus()] == [None, None]  # unknown, not 0
+    monkeypatch.setattr(amd, "_processes_seen", lambda: {"9df375f0f4e516de": 2, "56a24ecf03af2238": 0})
+    assert [g.processes_seen for g in amd.Amd().gpus()] == [2, 0]
+
+
+def test_processes_seen_maps_drm_card_indices_to_physical_cards(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    monkeypatch.setattr(amd.shutil, "which", lambda name: "/usr/bin/rocm-smi")
+    monkeypatch.setattr(
+        amd, "_ask",
+        lambda cmd: "PID 11 is using 2 DRM device(s):\n0 1 \nPID 22 is using 1 DRM device(s):\n1 \n",
+    )
+    drm = tmp_path / "drm"
+    # Physical render nodes 128 and 136 with seven per-XCC partition nodes between them:
+    # the DRM index is the physical ordinal (0, 1), not the raw render minor.
+    for minor, pci in ((128, "0000:0a:00.0"), (136, "0000:80:00.0")):
+        (drm / f"renderD{minor}").mkdir(parents=True)
+        (tmp_path / pci).mkdir()
+        (drm / f"renderD{minor}" / "device").symlink_to(tmp_path / pci)
+    for minor in range(129, 136):
+        (drm / f"renderD{minor}").mkdir()
+        (tmp_path / f"amdgpu_xcp_{minor - 129}").mkdir()
+        (drm / f"renderD{minor}" / "device").symlink_to(tmp_path / f"amdgpu_xcp_{minor - 129}")
+    assert amd._processes_seen(drm_root=drm) == {
+        "9df375f0f4e516de": 1, "56a24ecf03af2238": 2
+    }
+    # An index that resolves to no known card leaves the count unknown, never a guess.
+    monkeypatch.setattr(amd, "_ask", lambda cmd: "PID 11 is using 1 DRM device(s):\n5 \n")
+    assert amd._processes_seen(drm_root=drm) is None
+
+
+def test_frequency_override_reaches_the_dcs_poll_interval(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_find_rocprof", lambda: "/opt/rocm/bin/rocprofv3")
+    monkeypatch.setattr(amd, "_dcs_library", lambda: Path("/tools/libwp_rocm_dcs-abc.so"))
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    vendor, p, raw = amd.Amd(), _mi308x(), Path("/tmp/raw")
+    devices = [(1, "56a24ecf03af2238")]
+    # The run's validated override outranks both the environment and the description, and
+    # really becomes the tool's window length instead of a hardcoded period (P0-6).
+    env = vendor.collector_environment(
+        amd.HardwareMode.DIRECT, False, {amd.HW_FREQ_ENV: "5000"}, raw, p, devices,
+        output_dir=tmp_path, freq_override_hz=40000,
+    )
+    assert int(env["WP_DCS_INTERVAL_US"]) == 25
+    assert "freq_override_hz" in inspect.signature(vendor.collector_environment).parameters
+    # collector_command and collector_environment decide from the same one-shot plan, so
+    # dropping --pmc always coincides with an armed DCS environment (no no-metric hole).
+    cmd = vendor.collector_command(
+        amd.HardwareMode.DIRECT, False, {}, raw, p, devices,
+        freq_override_hz=40000, output_dir=tmp_path,
+    )
+    assert "--pmc" not in cmd and env[amd.TOOL_LIB_ENV].endswith("libwp_rocm_dcs-abc.so")
+
+
+def test_per_dispatch_aggregates_carry_their_exact_dispatch_identity():
+    p, start = _mi308x(), 5_000_000_000_000_000
+    rows, keys = [], []
+    # Two adjacent dispatches of one process: [start, start+100] and [start+100, start+200].
+    for dispatch, corr, begin, end, mfma in (
+        (1, 7, start, start + 100, 9000.0), (2, 8, start + 100, start + 200, 1000.0)
+    ):
+        for name, value in (("SQ_VALU_MFMA_BUSY_CYCLES", mfma), ("GRBM_GUI_ACTIVE", 4000.0)):
+            rows.append({
+                "Agent_Id": "Agent 3", "Dispatch_Id": dispatch, "Correlation_Id": corr,
+                "Process_Id": 123, "Start_Timestamp": begin, "End_Timestamp": end,
+                "Counter_Name": name, "Counter_Value": value,
+            })
+        keys.append(("Agent 3", dispatch, corr, 123, begin, end))
+    by_node = {c["node"]: c for c in _two_cards()}
+    hw = amd._hardware(
+        rows, keys, {k[:4] for k in keys}, p, [(1, "56a24ecf03af2238")], by_node, None
+    )
+    table = hw.samples[1]
+    assert hw.resolution == "per_dispatch"
+    # Each aggregate keeps its own identity so alignment binds one dispatch exactly and
+    # never averages the neighbour that starts where this one ends (P0-4).
+    assert table["time"].tolist() == [start, start + 100]
+    assert table["end_time"].tolist() == [start + 100, start + 200]
+    assert table["pid"].tolist() == [123, 123]
+    assert table["dispatch_id"].tolist() == [1, 2]
+    assert table["correlation_id"].tolist() == [7, 8]
+    assert table["tensor_active_pct"][0] > table["tensor_active_pct"][1]
