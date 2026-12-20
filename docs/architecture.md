@@ -8,21 +8,61 @@ boundary criterion:
 > belongs to the user and their agent. Only the invariant core belongs to
 > WeaveProfiler.
 
-## Layer Structure
+## Source layout
 
-Dependency flow is strictly top-down and enforced mechanically by
-`tests/unit/test_layering.py`:
-
+```text
+src/weaveprof/
+├── integrations/         CLI, MCP, installation and host profiles
+├── engine/               Probe planning, build, six runs, checks and export
+├── backends/
+│   ├── base.py           Platform schema and Vendor protocol
+│   ├── __init__.py       Detection, model lookup and vendor registry
+│   ├── nvidia/           backend.py and H20, B200, B300 profiles
+│   ├── amd/              backend.py, MI308X profile and wp_rocm_dcs.cpp
+│   ├── ppu/              backend.py and ZW-M890P profile
+│   └── runtimes/         CUDA and HIP headers and target-process C helpers
+└── runonce.py            Public target API with standard library imports only
 ```
-Access          cli.py, mcp_server.py, install/
-    |
-Orchestration   pipeline.py, doctor.py
-    |
-Capabilities    inject.py, runner.py, capture.py, decode/, checks/, export/, seal.py
-    |
-Descriptions    formats/, model.py, frontends/, platforms/, hosts/
-    |
-In-Kernel       recorders/, runonce/
+
+The model identifies code regions in `probe.json`. The project supplies
+`run.json` and a launcher. CLI and MCP share the execution protocol in
+`engine/pipeline.py`. Kernel instrumentation, output comparisons, sampling
+alignment and figure generation run in the package.
+
+## Add a device
+
+1. For an existing vendor, add a uniquely named JSON profile beside its
+   `backend.py`. Start with [MI308X](../src/weaveprof/backends/amd/mi308x.json)
+   or [ZW-M890P](../src/weaveprof/backends/ppu/zw_m890p.json). Check the
+   architecture, unit count, lane width, resource limits, clock domains,
+   counter names, units and requested sampling rates against the device.
+2. Use `WEAVEPROF_PLATFORM_FILE=/path/to/model.json weaveprof doctor` to
+   test an override. Run `weaveprof doctor` again without the override to
+   confirm automatic selection. Add offline detection and parsing tests.
+3. For a new vendor, implement [Vendor](../src/weaveprof/backends/base.py)
+   in its own directory and register it in
+   [VENDORS](../src/weaveprof/backends/__init__.py). Implement tool checks,
+   device matching, binary inspection and collector parsing. Return samples
+   with the device identity, process, launch window and time units.
+4. Reuse a compatible runtime. A different device ABI requires a recorder
+   and target helper, including support in `runonce.py`. Add a frontend
+   only for a different source language or instrumentation scheme.
+5. Run the offline suite and profile a matching example on an idle device.
+   Inspect output equivalence, launch identity, event completeness, overhead,
+   occupancy, counter coverage and alignment. Verify the sealed directory.
+   A software-only run cannot validate hardware sampling.
+
+## Dependency layers
+
+The five dependency rules still apply across package directories.
+`tests/unit/test_layering.py` checks the following order.
+
+```text
+Access          integrations/{cli, mcp_server, install}
+Orchestration   engine/{pipeline, doctor}
+Capabilities    engine/{inject, runner, capture, decode, checks, export, seal}
+Descriptions    engine/{formats, model, frontends}, backends, integrations/hosts
+In-Kernel       backends/runtimes, runonce.py
 ```
 
 Key isolation invariants:
@@ -40,7 +80,7 @@ Key isolation invariants:
    source with `tree-sitter-cpp` without preprocessing or compiler flags, checks
    statement/block legality, and injects low-overhead single-register probes
    into a temporary working copy of the source tree.
-2. **Fixed-Address Buffer (`runonce/`, `recorders/cuda_cpp/`)**: Maps a private
+2. **Fixed-Address Buffer (`runonce.py`, `backends/runtimes/cuda/`)**: Maps a private
    record buffer at a fixed virtual address before launch so the kernel signature
    never changes. Probes record 16-byte `(clock, tag, aux)` entries without
    introducing warp-wide collective synchronizations.
@@ -80,7 +120,7 @@ Key isolation invariants:
 
 ## GPU Platform Generalization & PMU Sampling Controls
 
-`platforms/` combines generic NVIDIA architecture profiles (SM80 Ampere, SM89
+`backends/` combines generic NVIDIA architecture profiles (SM80 Ampere, SM89
 Ada, SM90 Hopper, SM100–103 Blackwell) with runtime SM-count discovery via CUDA
 driver attributes (`cuDeviceGetAttribute`). Calibrated SKU presets (`H20`,
 `B200`, `B300`) override architecture defaults where vendor counters require
@@ -88,7 +128,7 @@ scaling or custom sampling rates, and `WEAVEPROF_PLATFORM_FILE` lets users
 supply custom SKU JSON files without modifying the package (driver SM overrides
 do not replace an explicit `WEAVEPROF_PLATFORM_FILE`).
 
-Hardware PMU sampling defaults to high frequency on single-GPU runs (200 kHz on
+NVIDIA PMU sampling defaults to high frequency on single-GPU runs (200 kHz on
 H20, 100 kHz on B200/B300 and generic profiles) and auto-budgets across devices
 on multi-GPU runs. A single retry at the platform's secondary frequency
 (built-in preset 20 kHz) triggers only when hardware sampling is enabled, no
