@@ -68,6 +68,7 @@ from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.result import ProfileResult
 from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.frontends import for_sources
 from weaveprof.frontends import get as frontend_of
 from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
 from weaveprof.model import CaptureData, Instance, RunPlan, Timeline, cu_display_rows
@@ -1329,9 +1330,16 @@ class _Call:
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
+        self.run_env = spec.env
         probe = probe_format.load(self.inputs, self.source)
+        counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
+        preflight = for_sources(probe.sources)
+        if preflight.runtime_injection:
+            preflight.prepare_runtime(None, self.work, counting, spec.env)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
+        vendor = vendor_of(platform)
+        backend = getattr(vendor, "runonce_backend", None)
         traced, why = capture.available(platform, HardwareMode.OFF)
         if not traced:
             self.notices.append(f"no collector trace ({why}): overhead on the call basis")
@@ -1339,12 +1347,13 @@ class _Call:
         if self.hardware != HardwareMode.OFF:
             ok, why_not = capture.available(platform, self.hardware)
             hardware_why = None if ok else f"not collected: {why_not}"
+            if ok:
+                self._timed_hardware = self.hardware
         plan = inject.plan(probe, self.source)
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
         inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
         self._build(orig, spec, "orig", original=True)
-        counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
         inject.write(plan, inst, counting)
         self._build(inst, spec, "inst-counting", original=False)
 
@@ -1352,12 +1361,14 @@ class _Call:
             calls=WARMUP + TIMED,
             save_outputs=SAVED,
             mark_calls=(WARMUP + 1, WARMUP + TIMED) if traced else None,
+            backend=backend,
         )
         run1 = self._run(orig, spec, timed, "run1-orig", platform, traced, original=True)
         count_plan = RunPlan(
             calls=COUNT_CALLS,
             record_call=COUNT_CALLS,
             buffer_bytes=records.buffer_bytes(0, COUNT_SEGMENTS),
+            backend=backend,
         )
         run2 = self._run(inst, spec, count_plan, "run2-count", platform, False, original=False)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
@@ -1371,9 +1382,13 @@ class _Call:
             save_outputs=SAVED,
             mark_calls=timed.mark_calls,
             buffer_bytes=size,
+            backend=backend,
         )
         run3 = self._run(inst, spec, inst_timed, "run3-inst", platform, traced, original=False)
-        inst_timed = RunPlan(calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size)
+        inst_timed = RunPlan(
+            calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size,
+            backend=backend,
+        )
         run4 = self._run(inst, spec, inst_timed, "run4-inst", platform, traced, original=False)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
@@ -1382,6 +1397,7 @@ class _Call:
             record_call=RECORD_CALL,
             mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
             buffer_bytes=size,
+            backend=backend,
         )
         if record.mark_calls is not None:
             marked_calls = record.mark_calls[1] - record.mark_calls[0] + 1
@@ -1414,6 +1430,13 @@ class _Call:
             vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
             for copy in (orig, inst)
         ]
+        if spec.binary is not None:
+            found = [
+                _declared_binary(rows, spec.binary, copy, build)
+                for rows, copy, build in zip(
+                    found, (orig, inst), ("original", "instrumented"), strict=True
+                )
+            ]
         observed_inst = _observed_mangled(run3[1]) or _observed_mangled(run4[1])
         observed_orig = _observed_mangled(run1[1]) or _observed_mangled(run5[1])
         kernel = checks.compiled_kernel(
@@ -1431,19 +1454,17 @@ class _Call:
             runs, extra = _with_kernel_times(runs, names, probe, run_names=_TIMED_RUN_NAMES)
 
         first_only = _hw_devices_first(spec)
-        timelines = {
-            gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
-            for gpu, p in run6[0].items()
-        }
-        hardware_rows = self._hardware(
+        timelines, recorded_windows, hardware_rows = self._decode_recording_run(
             run6,
+            final,
+            plan,
             kernel[1].name,
-            timelines,
             probe,
             hardware_why,
             first_only=first_only,
             marked_calls=marked_calls,
             recorded_offset=recorded_offset,
+            platform=platform,
         )
         retry_missing = _retryable_hardware_missing(hardware_rows)
         hw_data = run6[1].hardware if run6[1] is not None else None
@@ -1486,19 +1507,17 @@ class _Call:
                     raise _fallback_failure(
                         "run6-record-lowfreq", failed, retry_failed
                     ) from retry_failed
-            timelines = {
-                gpu: decode.read_timeline(p.directory / RECORDS, final, plan)
-                for gpu, p in run6[0].items()
-            }
-            hardware_rows = self._hardware(
+            timelines, recorded_windows, hardware_rows = self._decode_recording_run(
                 run6,
+                final,
+                plan,
                 kernel[1].name,
-                timelines,
                 probe,
                 hardware_why,
                 first_only=first_only,
                 marked_calls=marked_calls,
                 recorded_offset=recorded_offset,
+                platform=platform,
             )
         missing = _hardware_env_failures(hardware_rows)
         if self.hardware != HardwareMode.OFF and missing:
@@ -1511,6 +1530,43 @@ class _Call:
                     who="user",
                 )
             )
+        power_rows, power_summary, power_payload = self._power(
+            run6, self._power_box, timelines, kernel[1].name, probe,
+            marked_calls=marked_calls, recorded_offset=recorded_offset,
+            windows=recorded_windows,
+        )
+        power_rows, power_summary = _commit_power_artifact(
+            self.artifacts, timelines, power_rows, power_summary, power_payload
+        )
+        # Requested curves are blocking evidence. The renderer owns renderability, but
+        # checks owns the gate: pass its predicates in rather than importing export there.
+        requested_problems = [
+            *checks.hardware_gate(
+                self.hardware,
+                hardware_rows,
+                renderable=lambda aligned, _block: figure.has_panel_a_curves(aligned, platform),
+                expected=tuple(timelines.keys()),
+            ),
+            *checks.utilization_gate(
+                self.hardware, hardware_rows, records=timelines, curves=platform.curves,
+            ),
+            *checks.power_gate(
+                self.hardware,
+                power_rows,
+                supported=callable(getattr(vendor, "power_sampler", None)),
+                renderable=lambda aligned, block: (
+                    figure._prepare_power_strip(aligned) is not None
+                    or figure._prepare_run_power_strip(block) is not None
+                ),
+                skipped={
+                    gpu for gpu, (_, block) in hardware_rows.items() if _is_skipped_first(block)
+                },
+                expected=tuple(timelines.keys()),
+            ),
+        ]
+        extra.extend(requested_problems)
+        if requested_problems:
+            self._refuse_requested_figure(requested_problems[0])
         evidence = checks.Evidence(
             probe=probe,
             plan=plan,
@@ -1604,19 +1660,26 @@ class _Call:
         trace_timelines = [timelines[g] for g in gpu_order]
         shown = select(draw_timelines, Selection(None, None))
         arch = (kernel[1].arch or None) or (platform.archs[0] if platform.archs else None)
-        no_picture = self._draw(
-            draw_timelines,
-            probe,
-            run6[1],
-            shown,
-            platform,
-            hardware_rows,
-            flags,
-            arch=arch,
-            chosen_gpu=primary_gpu,
-            diagnostic_grade=diagnostic_grade,
-        )
-        if no_picture is not None:
+        if requested_problems:
+            # Already present in `extra`; no GPU's missing requested curve may leave a figure.
+            no_picture = requested_problems[0]
+        else:
+            no_picture = self._draw(
+                draw_timelines,
+                probe,
+                run6[1],
+                shown,
+                platform,
+                hardware_rows,
+                flags,
+                arch=arch,
+                chosen_gpu=primary_gpu,
+                diagnostic_grade=diagnostic_grade,
+                power_rows=power_rows,
+                gpu_labels=draw_order,
+                gpu_windows_ns=recorded_windows,
+            )
+        if no_picture is not None and not requested_problems:
             problems = [*problems, no_picture]
         code = _code(problems) if problems else ExitCode.PASS
         if not self.failed:
@@ -1649,16 +1712,19 @@ class _Call:
             figure_meta=self.figure_meta,
             spill=spill,
             gpu_summaries=gpu_summaries,
+            power_summary=power_summary,
         )
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
             nexts = [r.next for r in results if not r.passed and r.next]
-            if any(p.check != Check.ENVIRONMENT for p in extra):
+            if any(p.check not in _NON_LAUNCH_CHECKS for p in extra):
                 nexts.append(_LAUNCHES_NEXT)
             if any(p.check == Check.ENVIRONMENT for p in extra):
                 nexts.append(_HARDWARE_NEXT)
+            if any(p.check in (Check.HARDWARE, Check.POWER) for p in extra):
+                nexts.append(_CURVES_NEXT)
             if no_picture is not None:
-                nexts.append(FIGURE_NEXT)
+                nexts.append(self.figure_next)
             _write_feedback(self.artifacts, problems, " ".join(dict.fromkeys(nexts)))
         return code
 
@@ -1674,6 +1740,10 @@ class _Call:
         arch: str | None = None,
         chosen_gpu: str | None = None,
         diagnostic_grade: str | None = None,
+        power_rows: dict | None = None,
+        gpu_labels: Sequence[str] | None = None,
+        gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None,
+        same_execution: bool = True,
     ) -> Problem | None:
         """Render overview.png, or log the full traceback and return a user-facing Problem."""
         keys = sorted(hardware_rows, key=int)
@@ -1683,6 +1753,17 @@ class _Call:
             else _choose_display_gpu(keys, hardware_rows)
         )
         hw_aligned, hw_block = hardware_rows[chosen]
+        if self.hardware != HardwareMode.OFF and not figure.has_panel_a_curves(
+            hw_aligned, platform
+        ):
+            block = hw_block if hw_aligned is None else {
+                **hw_block,
+                "why": hw_block.get("why")
+                or "no aligned curve survives Panel A's display filters (clock-only or "
+                "near-zero link samples)",
+            }
+            return self._refuse_figure_without_hardware(chosen, block)
+        power_aligned, power_block = (power_rows or {}).get(chosen, (None, {}))
         hardware_alignment_note: str | None = None
         if hw_aligned is not None and hw_block.get("alignment_confidence") == "low":
             err = hw_block.get("alignment_error_pct")
@@ -1696,13 +1777,17 @@ class _Call:
             arch if arch is not None else (platform.archs[0] if platform.archs else None)
         )
         self.figure_meta = {}
+        target = self.artifacts / FIGURE
+        # Same directory and same suffix: the draw infers its format from the extension,
+        # and only a sibling file can be replaced onto the target atomically.
+        partial = target.with_name(f".{target.stem}.tmp{target.suffix}")
         try:
             meta = figure.write(
                 timelines,
                 probe,
                 capture_data,
                 shown,
-                self.artifacts / FIGURE,
+                partial,
                 sm_count=platform.compute_units,
                 hardware=hw_aligned,
                 hardware_why=hw_block.get("why"),
@@ -1711,14 +1796,32 @@ class _Call:
                 device_name=platform.name,
                 arch=resolved_arch,
                 hw_freq_hz=hw_freq_hz,
+                hw_observed_freq_hz=hw_block.get("observed_kernel_frequency_hz"),
                 n_gpus=len(timelines),
                 gpu_index=int(chosen) if str(chosen).isdigit() else 0,
                 diagnostic_grade=diagnostic_grade,
                 hardware_alignment_note=hardware_alignment_note,
+                power=power_aligned,
+                power_block=power_block,
+                gpu_labels=gpu_labels,
+                gpu_windows_ns=gpu_windows_ns,
+                same_execution=same_execution,
+                unit_name=platform.unit_name,
+                lane_group_name=platform.lane_group_name,
+                hardware_resolution=(
+                    hw_obj.resolution if hw_obj is not None else platform.hardware_resolution
+                ),
             )
+            os.replace(partial, target)
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
         except Exception as error:
+            # A half-drawn picture beside this call's summary reads as this call's result,
+            # and so does one an earlier call left here: neither survives a failed draw.
+            for stale in (partial, target):
+                with suppress(OSError):
+                    if stale.is_symlink() or stale.is_file():
+                        stale.unlink()
             (self.logs / FIGURE_LOG).write_text(traceback.format_exc(), encoding="utf-8")
             said = f"{type(error).__name__}: {error}"
             self.notices.append(
@@ -1733,6 +1836,59 @@ class _Call:
                 who="user",
             )
         return None
+
+    def _refuse_requested_figure(self, problem: Problem) -> None:
+        """Remove stale output and explain why a requested-curve gate forbids a new figure."""
+        stale = self.artifacts / FIGURE
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+        gpu = problem.measured["gpu"]
+        why = problem.measured["why"]
+        if problem.check == Check.POWER:
+            self.figure_next = FIGURE_NO_POWER_NEXT
+            self.notices.append(
+                f"overview.png was not drawn: hardware was requested ({self.hardware.value}) "
+                f"and this platform supports board power, but GPU {gpu} has no renderable "
+                f"power curve ({why}); --hardware off draws the software-only figure"
+            )
+            return
+        self.figure_next = FIGURE_NO_HARDWARE_NEXT
+        self.notices.append(
+            f"overview.png was not drawn: hardware was requested ({self.hardware.value}) but "
+            f"GPU {gpu} has no renderable hardware curve ({why}); a figure without Panel A "
+            "would misreport the measurement. summary.json holds the whole software timeline; "
+            "--hardware off draws it without hardware curves"
+        )
+
+    def _refuse_figure_without_hardware(self, gpu: str, block: Mapping[str, Any]) -> Problem:
+        """No overview.png without the hardware curve the caller asked for.
+
+        A picture whose Panel A is empty reads like a measurement that saw no hardware
+        activity, so when hardware was requested and the shown GPU has no aligned curve
+        the figure is refused rather than drawn half-empty. Any picture an earlier call
+        left here goes too: beside this call's summary it would be read as this call's.
+        Only an explicit `--hardware off` asks for the software-only figure.
+        """
+        stale = self.artifacts / FIGURE
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+        why = str(block.get("why") or "no aligned hardware samples for this GPU")
+        self.figure_next = FIGURE_NO_HARDWARE_NEXT
+        self.notices.append(
+            f"overview.png was not drawn: hardware was requested ({self.hardware.value}) but "
+            f"GPU {gpu} has no aligned hardware curve ({why}); a figure without Panel A would "
+            "misreport the measurement. summary.json holds the whole software timeline; "
+            "--hardware off draws it without hardware curves"
+        )
+        return Problem(
+            check=Check.HARDWARE,
+            what=(
+                f"overview.png was not drawn: GPU {gpu} has no aligned hardware curve ({why})"
+            ),
+            measured={"gpu": gpu, "hardware_mode": self.hardware.value, "why": why},
+            action=Action.NONE,
+            who="user",
+        )
 
     # -- steps ---------------------------------------------------------------
 
