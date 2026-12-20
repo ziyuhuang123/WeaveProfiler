@@ -4,23 +4,26 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace as dc_replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
 from tests.unit.test_checks import CALLS, H20, INST_KERNEL, ORIG_KERNEL
-from tests.unit.test_decode import ISSUE, PLAN, PROBE, WAIT, WAIT_, make, two_warps
+from tests.unit.test_decode import A_, B_, ISSUE, PLAN, PROBE, WAIT, WAIT_, A, B, make, two_warps
 from tests.unit.test_pipeline import call  # noqa: F401 - the profile fixture
-from weaveprof import capture, checks, decode, model, pipeline
+from weaveprof import capture, checks, decode, model, pipeline, platforms
 from weaveprof.checks._output import output_with_recorded
 from weaveprof.checks._output_arrays import _load_once, _Saved
 from weaveprof.checks._output_compare import _size_mismatch
+from weaveprof.export import CTA, Selection, figure
 from weaveprof.formats import run as run_format
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
-from weaveprof.model import CaptureData, Instance
+from weaveprof.model import CaptureData, HardwareData, Instance
 
 # --- P0.1: identically truncated outputs must not pass the output gate ---------
 
@@ -453,3 +456,467 @@ def test_async_causality_at_the_64ns_boundary_agrees_between_decode_and_figure()
     analysis = figure_analysis(tl)
     assert 0 in analysis.valid_xwarp_ctas.get("/async/0", frozenset())
     assert 0 not in analysis.invalid_any_ctas
+
+
+# --- Astra re-audit P1-C: Panel A's drawable filters gate overview.png -------
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("sm_clock_mhz", 1500.0), ("link_tx_pct", 0.1)]
+)
+def test_panel_a_with_only_an_undrawable_curve_refuses_overview_png(
+    tmp_path, monkeypatch, column, value
+):
+    """An aligned array is not a curve: clock-only or near-zero link samples leave Panel A
+    empty, so the figure must be refused with the old picture removed."""
+    from weaveprof.export import Selection, figure
+    from weaveprof.formats import probe as probe_format
+
+    platform = platforms.load("h20")
+    hardware = np.zeros(3, dtype=[("time", "<i8"), (column, "<f8")])
+    hardware["time"] = [0, 1_000, 2_000]
+    hardware[column] = value
+    assert figure._prepare_hardware_curves(hardware, platform.curves) == []
+    assert figure.has_panel_a_curves(hardware, platform) is False
+    drawable = np.zeros(3, dtype=[("time", "<i8"), ("sm_active_pct", "<f8")])
+    drawable["time"] = [0, 1_000, 2_000]
+    drawable["sm_active_pct"] = 8.0
+    assert figure.has_panel_a_curves(drawable, platform) is True
+
+    probe = probe_format.ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "work", "file": "k.cu", "lines": [1, 2]}],
+        }
+    )
+    artifacts = tmp_path / "art"
+    artifacts.mkdir()
+    stale = artifacts / "overview.png"
+    stale.write_bytes(b"an earlier call's picture")
+
+    def never_write(*args, **kwargs):
+        raise AssertionError("figure.write must not draw an empty Panel A")
+
+    monkeypatch.setattr(pipeline.figure, "write", never_write)
+    one = pipeline._Call(
+        tmp_path / "src", tmp_path / "in", HardwareMode.DIRECT, artifacts, tmp_path / "work"
+    )
+    problem = one._draw(
+        [], probe, None, Selection(None, None), platform,
+        {"0": (hardware, {"available": True})}, chosen_gpu="0",
+    )
+    assert problem is not None and problem.who == "user"
+    assert "no aligned curve" in problem.what
+    assert not stale.exists()
+    assert any("overview.png was not drawn" in notice for notice in one.notices)
+
+
+# --- Astra re-audit P1-D: Panel C warp truth on one CTA, many waves, and 2 concurrents ---
+
+
+def _cta_timeline(ctas):
+    """`ctas`: `(t0_ns, duration_ns, sm, warps)`; all CTAs share one warps-per-CTA."""
+    wpc = ctas[0][3]
+    segments = {}
+    count = 0
+    for t0, duration, sm, warps in ctas:
+        for _w in range(warps):
+            segments[count] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": duration, "sm": sm,
+                "records": [(0, 1, 0), (duration, 2 | 0x8000_0000, 0)],
+            }
+            count += 1
+    return decode.timeline_of(make(segments, count, size_log2=6), wpc, PLAN)
+
+
+def test_panel_c_unfolds_all_32_warps_of_a_single_cta():
+    """One CTA is never a concurrency summary: all 32 real warps must be drawn."""
+    tl = _cta_timeline([(0, 1_000, 0, 32)])
+    panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert panel.folded is False and panel.folded_mode == ""
+    assert panel.panel_cta is None and panel.cta_count == 1
+    assert len(panel.rows) == 32
+    assert panel.rows[0].startswith("W00") and panel.rows[-1].startswith("W31")
+    assert "CTA 0 — 32 warps" in panel.title
+    assert "concurrent CTAs" not in panel.title and "Lane " not in panel.title
+
+
+def test_panel_c_thirty_serial_one_warp_ctas_draw_all_on_one_warp_row():
+    """Serial waves share the real warp row in time: all 30 CTAs are drawn across the
+    full window, never hidden behind one representative and never packed/aliased."""
+    tl = _cta_timeline([(i * 1_000, 1_000, 0, 1) for i in range(30)])
+    panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert panel.folded is False and panel.panel_cta is None
+    assert panel.cta_count == 30
+    assert len(panel.rows) == 1 and panel.rows[0].startswith("W00")
+    assert "CTA 1+" not in panel.rows[0] and "Lane " not in panel.title
+    assert "(C) SM 0 — 30 CTAs, 1 warp" in panel.title
+    assert "not drawn" not in panel.x_label
+    bars = panel.bars[panel.bars["kind"] >= 0]
+    assert len(bars) == 30
+    assert float(bars["start"].min()) == 0.0
+    assert float(bars["end"].max()) == 30.0
+
+
+def test_panel_c_two_true_concurrent_ctas_still_fold_one_summary_row_each():
+    """per_cta_summary requires at least two genuinely concurrent CTAs."""
+    tl = _cta_timeline([(0, 1_000, 0, 16), (0, 1_000, 0, 16)])
+    panel = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert panel.folded is True and panel.folded_mode == "per_cta"
+    assert panel.rows == ("CTA 0", "CTA 1")
+    assert "2 concurrent CTAs" in panel.title
+
+
+# --- Astra round-3 P1: a CTA spanning the representative chain must never blank Panel C ---
+
+
+def test_astra_spanning_cta_keeps_full_core_activity_above_the_serial_chain(tmp_path):
+    """Astra's counterexample: one physical core runs A=[0,1000), B=[1,80), C=[81,160) with
+    16 warps each (places=2, places*16=32>24, 3 CTAs>places). The representative is B, whose
+    place chain is {B,C}; the long A spans B and C and can never be gap-filled into the warp
+    rows. A top full-core activity union row must carry A's [160,1000) tail so Panel C shows no
+    84% blank, the metadata honestly accounts the omitted busy time, no "full-duration" promise
+    is made, and Panel D still magnifies exactly B."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    import matplotlib.image as mpimg
+
+    tl = _cta_timeline([(0, 1_000_000, 0, 16), (1_000, 79_000, 0, 16), (81_000, 79_000, 0, 16)])
+    panels = figure.layout(tl, PROBE, Selection((0,), (1,)), sm_count=1, zoom_window=(1.0, 80.0))
+    pc, pd = panels[1], panels[2]
+    assert pc.folded is False and pc.panel_cta == 1 and pc.cta_count == 2
+    assert len(pc.rows) == 16 and all(lbl.startswith(f"W{w:02d}") for w, lbl in enumerate(pc.rows))
+
+    # The top union row covers the whole core life [0,1000) with no interior hole.
+    assert pc.core_activity
+    assert float(pc.core_activity[0][0]) == 0.0 and float(pc.core_activity[-1][1]) == 1000.0
+    assert pc.core_activity[-1][1] - pc.core_activity[0][0] == pytest.approx(pc.core_busy_us)
+    for (_s0, e0, _k0), (s1, _e1, _k1) in zip(pc.core_activity, pc.core_activity[1:], strict=False):
+        assert s1 <= e0 + 1e-9
+
+    meta = figure._build_figure_metadata(panels, Selection((0,), (1,)))
+    mc = meta["panel_c"]
+    assert mc["scope"] == "serial_chain_on_sm"
+    assert mc["core_busy_us"] == 1000.0
+    assert mc["displayed_chain_busy_us"] == 158.0  # B 79 + C 79
+    assert mc["omitted_busy_us"] == pytest.approx(842.0) and mc["omitted_busy_us"] > 0.0
+    assert mc["displayed_cta_ids"] == [1, 2] and mc["total_cta_count"] == 3
+
+    # No false "full-duration" promise while core busy time is omitted from the warp rows.
+    assert "full-duration" not in pc.x_label and "full-duration" not in pc.title
+    assert "top row shows full-core activity" in pc.x_label
+    assert "dominant stage" in pc.x_label and "instantaneous phase" in pc.x_label
+    # Panel D still focuses exactly the representative CTA B.
+    assert pd.zoom_cta == 1 and pd.cta_count == 1 and len(pd.rows) == 16
+
+    # Exported-PNG proof: the top core-activity row paints across the full window width.
+    box: dict[str, Any] = {}
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_title() or "").startswith("(C)"):
+                bb = ax.get_window_extent()
+                box["x0"] = int(round(bb.x0))
+                box["x1"] = int(round(bb.x1))
+                px = ax.transData.transform((0.0, -1.25))  # core union row centre
+                box["core_y"] = int(round(self_fig.bbox.height - px[1]))
+                box["labels"] = [t.get_text() for t in ax.get_yticklabels()]
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    out = tmp_path / "astra_span.png"
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, PROBE, None, out)
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+    assert box["labels"][0] == "Core activity (3 CTAs) — dominant stage per busy stretch"
+    img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
+    cy = box["core_y"]
+    band = img[cy - 3 : cy + 4, box["x0"] + 6 : box["x1"] - 6]
+    painted_frac = float((band.astype(int).sum(axis=2) < 720).any(axis=0).mean())
+    assert painted_frac > 0.95, f"core activity row left a blank tail ({painted_frac:.2f} painted)"
+
+
+# --- Astra round-4 P1: _core_activity sweeps once, never rescans every segment per stretch ---
+
+
+def test_core_activity_sweep_matches_the_exact_union_dominant_on_random_ctas():
+    """The monotone-pointer sweep must reproduce the exact union and every stretch's dominant
+    innermost stage against a brute-force O(U*E) reference built from the construction itself,
+    including a busy stretch no probe ever observed (neutral kind -1)."""
+    rng = np.random.default_rng(20261219)
+    n = 4
+    specs = [(int(rng.integers(0, 40_000)), int(rng.integers(2_000, 12_000))) for _ in range(24)]
+    shift = min(t0 for t0, _dur in specs)  # decode anchors time at the earliest entry
+    specs = [(t0 - shift, dur) for t0, dur in specs]
+    specs.append((200_000, 5_000))  # a lone unprobed CTA: busy, but no observed stage
+    segs: dict[int, Any] = {}
+    ctas = []
+    inner_ref: list[tuple[float, float, int]] = []
+    count = 0
+    for cta, (t0, dur) in enumerate(specs):
+        cut = int(rng.integers(1, dur)) if cta < 24 else 0
+        for _w in range(n):
+            recs = [(0, A, 0), (cut, A_, 0), (cut, B, 0), (dur, B_, 0)] if cta < 24 else []
+            segs[count] = {"t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0, "records": recs}
+            count += 1
+            if cta < 24:
+                inner_ref.append((t0 / 1e3, (t0 + cut) / 1e3, 0))
+                inner_ref.append(((t0 + cut) / 1e3, (t0 + dur) / 1e3, 1))
+        ctas.append((cta, 0, float(t0), float(t0 + dur)))
+    tl = decode.timeline_of(make(segs, count, size_log2=6), n, PLAN)
+    on_sm = np.array(ctas, dtype=CTA)
+    activity, busy = figure._core_activity(tl, PROBE, on_sm, n)
+
+    union_ref: list[tuple[float, float]] = []
+    for s, e in sorted((s / 1e3, e / 1e3) for _, _, s, e in ctas):  # ns -> µs, as the renderer
+        if union_ref and s <= union_ref[-1][1]:
+            union_ref[-1] = (union_ref[-1][0], max(union_ref[-1][1], e))
+        else:
+            union_ref.append((s, e))
+    expected = []
+    for s, e in union_ref:
+        acc: dict[int, float] = {}
+        for a, b, k in inner_ref:
+            cs, ce = max(s, a), min(e, b)
+            if ce > cs:
+                acc[k] = acc.get(k, 0.0) + (ce - cs)
+        expected.append((s, e, min(acc, key=lambda k: (-acc[k], k)) if acc else -1))
+    assert activity == tuple(expected)
+    assert any(k == -1 for _, _, k in activity)  # the unprobed stretch stays neutral busy
+    assert busy == pytest.approx(sum(e - s for s, e in union_ref))
+
+
+def test_core_activity_500_batch_separated_ctas_stays_linear_and_exact():
+    """M=500 batch-separated CTAs (250 disjoint busy stretches x 2 concurrent CTAs x 16 warps,
+    two stages per warp): the sweep must finish well under 0.5 s — the old O(U*E) loop rescanned
+    all 16,000 inner segments for each of the 250 stretches — and still return the exact union
+    with each stretch's analytically known dominant stage."""
+    n = 16
+    batches = 250
+    segs: dict[int, Any] = {}
+    ctas = []
+    count = 0
+    for i in range(batches):
+        t0 = i * 1_000_000  # 1 ms between batches: 250 disjoint union stretches
+        for place, a_ns in enumerate((60_000, 30_000)):
+            for _w in range(n):
+                segs[count] = {
+                    "t0": t0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0,
+                    "records": [(0, A, 0), (a_ns, A_, 0), (a_ns, B, 0), (100_000, B_, 0)],
+                }
+                count += 1
+            ctas.append((2 * i + place, 0, float(t0), float(t0 + 100_000)))
+    tl = decode.timeline_of(make(segs, count, size_log2=6), n, PLAN)
+    on_sm = np.array(ctas, dtype=CTA)
+    t_start = time.perf_counter()
+    activity, busy = figure._core_activity(tl, PROBE, on_sm, n)
+    elapsed = time.perf_counter() - t_start
+    assert elapsed < 0.5, f"_core_activity took {elapsed:.3f}s on 500 batch-separated CTAs"
+    # Each stretch merges both concurrent CTAs: stage 0 owns 16*(60+30) µs of self-time,
+    # stage 1 owns 16*(40+70) µs, so stage 1 dominates every stretch exactly.
+    expected = tuple((float(i * 1_000), float(i * 1_000 + 100), 1) for i in range(batches))
+    assert activity == expected
+    assert busy == pytest.approx(batches * 100.0)
+
+
+# --- Astra final P0-B: one physical file is one output, whatever it is called ----
+
+
+def test_hardlinked_outputs_of_two_calls_are_one_file_not_two_evidences(tmp_path):
+    """call 4 (C.4.bin) and call 5 (C.5.bin) hardlinked to one inode: same dtype, shape,
+    bytes and content, yet the second call overwrote the first call's only evidence."""
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    assert output_with_recorded(evidence, recorded, recorded_call=4).passed  # two real files
+    run3 = evidence.instrumented[0]["0"]
+    fourth, fifth = run3.directory / "C.4.bin", run3.directory / "C.5.bin"
+    fifth.unlink()
+    os.link(fourth, fifth)
+    assert fifth.stat().st_ino == fourth.stat().st_ino
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    (hit,) = [p for p in result.problems if "one file cannot hold two saved outputs" in p.what]
+    assert hit.measured["call"] == 5 and hit.measured["first_call"] == 4
+    assert hit.measured["file"] == "C.5.bin" and hit.measured["first_file"] == "C.4.bin"
+    assert hit.measured["inode"] == fourth.stat().st_ino
+
+
+@pytest.mark.parametrize("kind", ["symlink", "escape"])
+def test_a_symlinked_or_escaping_output_is_refused_by_the_output_gate(tmp_path, kind):
+    evidence, recorded = _truncated_evidence(tmp_path, b"\x01" * 16, 16)
+    run3 = evidence.instrumented[0]["0"]
+    if kind == "symlink":
+        fifth = run3.directory / "C.5.bin"
+        fifth.unlink()
+        fifth.symlink_to(run3.directory / "C.4.bin")
+        why = "symbolic link"
+    else:
+        (tmp_path / "escaped.bin").write_bytes(b"\x01" * 16)
+        outputs = {**run3.result["outputs"]}
+        outputs["5"] = {"C": {**outputs["5"]["C"], "file": "../escaped.bin"}}
+        run3 = checks.Process(run3.directory, {**run3.result, "outputs": outputs})
+        evidence = dc_replace(evidence, instrumented=({"0": run3}, evidence.instrumented[1]))
+        why = "outside the process directory"
+    result = output_with_recorded(evidence, recorded, recorded_call=4)
+    assert not result.passed and result.summary["recorded_call_verified"] is False
+    assert any(why in p.what for p in result.problems)
+    assert all(p.check is Check.OUTPUT and p.who == "user" for p in result.problems)
+
+
+# --- Astra final P0-C: one (pid, device) belongs to one GPU ----------------------
+
+
+def _crossed_hardware() -> HardwareData:
+    """Collector indices crossed against the helper's ordinals: hw 0 is GPU "1", hw 1 GPU "0"."""
+    return HardwareData(
+        "hw", 1_000_000, {0: None, 1: None}, {0: "GPU-AAAA-0000", 1: "GPU-BBBB-1111"}, ()
+    )
+
+
+def _crossed_processes(tmp_path):
+    """One PID 42 driving two GPUs: GPU "0" candidates [0, 1], GPU "1" candidates [1, 0]."""
+    return {
+        "0": checks.Process(
+            tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0, "uuid": "BBBB-1111"}}
+        ),
+        "1": checks.Process(
+            tmp_path / "p1", {"pid": 42, "device": {"ordinal": 1, "uuid": "AAAA-0000"}}
+        ),
+    }
+
+
+def test_two_gpus_sharing_one_pid_never_both_claim_the_same_trace_device(tmp_path):
+    """Only device 1 holds the profiled symbol, and both GPUs' fallbacks reach it: the
+    conflict is refused, so neither GPU reads device 1's launches as its own."""
+    data = dc_replace(_other_device_capture(), hardware=_crossed_hardware())
+    processes = _crossed_processes(tmp_path)
+
+    def live(gpu: str, device: int | None) -> bool:
+        return len(capture.process_durations(data, "k", 42, device=device)) > 0
+
+    assert live("0", 1) and live("1", 1) and not live("0", 0)
+    attribution = pipeline._device_attribution({"0": 42, "1": 42}, {"0": [0, 1], "1": [1, 0]}, live)
+    assert attribution == {"0": [], "1": []}
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems
+    assert out[0][0]["0"].kernel_ns is None and out[0][0]["1"].kernel_ns is None
+
+
+def test_recorded_windows_refuse_a_device_two_gpus_would_share(tmp_path):
+    data = dc_replace(_other_device_capture(), hardware=_crossed_hardware())
+    processes = _crossed_processes(tmp_path)
+    timelines = {"0": None, "1": None}
+    assert pipeline._resolve_recorded_windows((processes, data), "k", timelines, PROBE) == {}
+
+
+def test_two_gpus_sharing_one_pid_keep_disjoint_devices_when_both_really_ran(tmp_path):
+    data = dc_replace(_two_device_capture(), hardware=_crossed_hardware())
+    processes = _crossed_processes(tmp_path)
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert problems == []
+    assert out[0][0]["0"].kernel_ns.tolist() == [300] * pipeline.TIMED
+    assert out[0][0]["1"].kernel_ns.tolist() == [900] * pipeline.TIMED
+    wins = pipeline._resolve_recorded_windows(
+        (processes, data), "k", {"0": None, "1": None}, PROBE
+    )
+    assert wins == {"0": (0, 300), "1": (500_000, 500_900)}
+
+
+def test_a_shared_pid_reports_gpu_labels_without_colliding_with_pid_zero(tmp_path):
+    rows = np.array([(42, 0, i * 1000, i * 1000 + 300, 1) for i in range(3)], dtype=_KERNEL_ROWS)
+    data = CaptureData("trace", None, rows, ("k", "other"), ("k", "other"), None)
+    processes = {
+        "0": checks.Process(tmp_path / "p0", {"pid": 42, "device": {"ordinal": 0}}),
+        "1": checks.Process(tmp_path / "p1", {"pid": 42, "device": {"ordinal": 1}}),
+    }
+    out, problems = pipeline._with_kernel_times(
+        [(processes, data)], ("k",), PROBE, run_names=("run1-orig",)
+    )
+    assert out[0][0]["0"].kernel_ns is None and out[0][0]["1"].kernel_ns is None
+    assert len(problems) == 2
+    by_gpu = {p.measured["gpu"]: p for p in problems}
+    assert set(by_gpu) == {"0", "1"}
+    for gpu, problem in sorted(by_gpu.items()):
+        assert "pid" not in problem.measured
+        assert problem.what.startswith(f"GPU {gpu} ")
+        assert problem.measured["origin"] == "symbol_mismatch"
+        assert problem.measured["diagnostics"]["total_kernels"] == 3
+        assert problem.measured["diagnostics"]["matched_kernels"] == 0
+
+
+def test_launch_counts_keep_gpu_labels_and_pids_in_separate_key_namespaces():
+    diag = {
+        0: {"seen_in_trace": True, "total_kernels": 999, "matched_kernels": 0},
+        "0": {"seen_in_trace": True, "total_kernels": 5, "matched_kernels": 0},
+        42: {"seen_in_trace": False, "total_kernels": 0, "matched_kernels": 0},
+    }
+    n, problems = checks.launches_per_call({"0": 0, 42: 0}, 16, None, diagnostics=diag)
+    assert n is None and len(problems) == 2
+    pid_problem, gpu_problem = problems  # PIDs sort before GPU labels, deterministically
+    assert pid_problem.measured["pid"] == 42 and "gpu" not in pid_problem.measured
+    assert pid_problem.measured["origin"] == "capture_missing"
+    assert gpu_problem.measured["gpu"] == "0" and "pid" not in gpu_problem.measured
+    assert gpu_problem.measured["origin"] == "symbol_mismatch"
+    assert gpu_problem.measured["diagnostics"]["total_kernels"] == 5  # never PID 0's 999
+    assert gpu_problem.what.startswith("GPU 0 ")
+    assert checks.launches_per_call({"0": 16, 42: 16}, 16, None) == (1, [])
+
+
+# --- Astra final P1-A: `binary` names one file, not a normalised suffix ----------
+
+
+@pytest.mark.parametrize(
+    ("declared", "matches", "misses"),
+    [
+        ("./k.so", ("k.so",), ("extra/k.so",)),
+        ("build/../k.so", ("k.so",), ("extra/k.so",)),
+        ("build/k.so", ("build/k.so",), ("extra/build/k.so",)),
+        ("k.so", ("k.so", "extra/k.so", "build/k.so", "extra/build/k.so"), ()),
+    ],
+)
+def test_a_declared_binary_path_is_matched_whole_from_the_copy_root(
+    tmp_path, declared, matches, misses
+):
+    copy = tmp_path / "inst"
+    files = {rel: copy / rel for rel in ("k.so", "extra/k.so", "build/k.so", "extra/build/k.so")}
+    for rel in matches:
+        assert pipeline._binary_matches(files[rel], declared, copy), (declared, rel)
+    for rel in misses:
+        assert not pipeline._binary_matches(files[rel], declared, copy), (declared, rel)
+    kept = pipeline._declared_binary(
+        [_instance(str(files[rel])) for rel in files], declared, copy, "instrumented"
+    )
+    assert [i.file for i in kept] == [files[rel] for rel in matches]
+
+
+def test_a_declared_binary_never_climbs_out_of_the_copy_and_may_name_the_run_home(tmp_path):
+    copy = tmp_path / "inst"
+    outside = tmp_path / "k.so"
+    assert not pipeline._binary_matches(outside, "../k.so", copy)
+    assert not pipeline._binary_matches(outside, "build/../../k.so", copy)
+    home = pipeline._home(copy)
+    assert pipeline._binary_matches(home / "build" / "k.so", "build/k.so", copy)
+
+
+# --- Astra final P1-D: two busy stretches have no interior steady state -----------
+
+
+def test_two_asymmetric_waves_pick_the_true_median_duration_cta():
+    """[0,100000), [110000,111000), [110000,112000): two stretches, so the median is taken
+    over every CTA — CTA 2 (2000 ns), never the 50x longer CTA 0 of the first stretch."""
+    on_sm = np.zeros(3, dtype=[("start", "<f8"), ("end", "<f8"), ("cta", "<i8")])
+    on_sm["start"] = [0.0, 110_000.0, 110_000.0]
+    on_sm["end"] = [100_000.0, 111_000.0, 112_000.0]
+    on_sm["cta"] = [0, 1, 2]
+    assert figure._cta_waves(on_sm, [0, 1, 2]) == [[0], [1, 2]]
+    assert figure._representative_cta(on_sm, None) == (2, "median-duration CTA")
+    # 2 places x 1 warp fit the row budget: every CTA is drawn, no anchor needed.
+    assert figure._panel_c_single_cta(on_sm, 2, 1, None) == (None, None)
+    # Extreme concurrency (2 places x 32 warps > 24) anchors the chain on the median CTA.
+    assert figure._panel_c_single_cta(on_sm, 2, 32, None) == (2, "median-duration CTA")
