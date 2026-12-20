@@ -706,7 +706,7 @@ def test_a_number_outside_a_bound_the_engine_can_prove_is_code_3_with_its_number
 ):
     """A violated internal arithmetic invariant ends the call with code 3 and diagnostics."""
     source, inputs, out, _ = call
-    monkeypatch.setattr(pipeline.decode, "_time_of", lambda *args: 0.0)
+    monkeypatch.setattr(pipeline.decode._statistics, "_time_of", lambda *args: 0.0)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
     assert result.code == ExitCode.INTERNAL and result.who is None
     assert "Impossible" in result.error, result.error
@@ -772,7 +772,7 @@ def test_a_bound_the_engine_proves_is_reported_by_the_step_that_proved_it(call, 
     this test would notice.
     """
     source, inputs, out, _ = call
-    monkeypatch.setattr(pipeline.decode, "_time_of", lambda *args: 0.0)
+    monkeypatch.setattr(pipeline.decode._statistics, "_time_of", lambda *args: 0.0)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
     assert result.code == ExitCode.INTERNAL and result.who is None  # the keystone, kept
     feedback = json.loads((out / "feedback.json").read_text())
