@@ -35,8 +35,9 @@ from pathlib import Path
 from typing import Any
 
 PLAN = "WEAVEPROF_RUNONCE"
-_SOURCE = Path(__file__).with_name("wp_runonce.c")
-_HIP_SOURCE = Path(__file__).with_name("wp_runonce_hip.c")
+_RUNTIMES = Path(__file__).parent / "backends" / "runtimes"
+_SOURCE = _RUNTIMES / "cuda" / "wp_runonce.c"
+_HIP_SOURCE = _RUNTIMES / "hip" / "wp_runonce_hip.c"
 _BACKEND_SOURCES = {"cuda": _SOURCE, "hip": _HIP_SOURCE}
 _DEFAULT_BACKEND = "cuda"
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")

@@ -289,8 +289,12 @@ def _helper(work_dir: Path) -> Path:
         package = Path(weaveprof.__file__).parent
         target.mkdir(parents=True)
         shutil.copy2(package / "__init__.py", target / "__init__.py")
-        ignore = shutil.ignore_patterns("__pycache__", "*.md")
-        shutil.copytree(package / "runonce", target / "runonce", ignore=ignore)
+        shutil.copy2(package / "runonce.py", target / "runonce.py")
+        runtimes = package / "backends" / "runtimes"
+        for source in runtimes.glob("*/wp_runonce*.c"):
+            dest = target / source.relative_to(package)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
     return root
 
 
