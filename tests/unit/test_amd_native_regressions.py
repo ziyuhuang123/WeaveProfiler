@@ -644,6 +644,427 @@ rocprofiler_status_t rocprofiler_sample_device_counting_service(
     ):
         (include / name).write_text('#include "fake.h"\n')
 
+_DCS_HARNESS = r"""
+// Includes the production tool so its anonymous-namespace state is reachable, and drives
+// read_device() round by round with scripted instance sets (no sampling thread needed).
+#include "wp_rocm_dcs.cpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+// Modes: 0 completeness/monotonicity, 1 dimension query fails, 2 two cards with a known
+// read delay, 3 a rollback the per-counter sum hides, 4 duplicate instance id registered,
+// 5 requested PCI absent, 6 requested counter absent, 7 live hwmon SCLK, 8 pp_dpm_sclk.
+static int g_mode = 0;
+static size_t g_round = 0;
+static uint64_t g_clock = 1000;
+static uint64_t g_tick = 1000;         // one timestamp call costs 1 us
+static uint64_t g_read_delay = 40000;  // the synchronous SDK read costs 40 us
+static bool g_dup_instance = false;
+static bool g_two_cards = false;
+static std::vector<std::vector<std::pair<uint64_t, double>>> g_script;
+
+static void script_windows() {
+    g_script = {
+        {{100, 100.0}, {101, 100.0}},                    // baseline
+        {{100, 120.0}, {101, 120.0}},                    // complete: one row
+        {{100, 90.0}, {101, 90.0}},                      // cumulative rollback: invalid
+        {{100, 130.0}},                                  // missing instance: invalid
+        {{100, 140.0}, {100, 140.0}, {101, 140.0}},      // duplicate instance: invalid
+        {{100, 200.0}, {101, 200.0}},                    // complete: rebuilt baseline
+        {{100, 220.0}, {101, 220.0}},                    // complete: one row
+    };
+}
+
+// (100, 100) -> (10, 210): the sum rises 200 -> 220 while instance 100 goes backwards.
+static void script_masked_rollback() {
+    g_script = {
+        {{100, 100.0}, {101, 100.0}},   // baseline
+        {{100, 10.0}, {101, 210.0}},    // invalid: one instance rolled back
+        {{100, 150.0}, {101, 250.0}},   // rebuilt baseline, no row
+        {{100, 160.0}, {101, 260.0}},   // one row: 10 + 10
+    };
+}
+
+// Two cards read one after another, three rounds each: baseline, window, window.
+static void script_two_cards() {
+    g_script = {
+        {{100, 100.0}, {101, 100.0}},
+        {{100, 100.0}, {101, 100.0}},
+        {{100, 130.0}, {101, 140.0}},
+        {{100, 150.0}, {101, 160.0}},
+        {{100, 160.0}, {101, 180.0}},
+        {{100, 200.0}, {101, 220.0}},
+    };
+}
+
+static void set_freq1(const char* root, const char* text) {
+    char path[8192];
+    snprintf(path, sizeof(path), "%s/bus/pci/devices/0000:a4:00.0/hwmon/hwmon1/freq1_input",
+             root);
+    FILE* file = fopen(path, "w");
+    if (file) { fprintf(file, "%s\n", text); fclose(file); }
+}
+
+extern "C" {
+rocprofiler_status_t rocprofiler_get_timestamp(rocprofiler_timestamp_t* ts) {
+    *ts = g_clock;
+    g_clock += g_tick;
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_create_context(rocprofiler_context_id_t* ctx) {
+    ctx->handle = 5;
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_start_context(rocprofiler_context_id_t) {
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_stop_context(rocprofiler_context_id_t) {
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_query_counter_info(
+    rocprofiler_counter_id_t, int version, void* out) {
+    if (version == ROCPROFILER_COUNTER_INFO_VERSION_0) {
+        static rocprofiler_counter_info_v0_t v0{"A"};
+        *static_cast<rocprofiler_counter_info_v0_t*>(out) = v0;
+        return ROCPROFILER_STATUS_SUCCESS;
+    }
+    if (g_mode == 1) return ROCPROFILER_STATUS_ERROR_FINALIZED;
+    // Static storage: the tool reads the instance set after this call has returned.
+    static fake_dimension_instance_t i0{100}, i1{101};
+    static fake_dimension_instance_t* instances[2] = {&i0, &i1};
+    instances[1] = g_dup_instance ? &i0 : &i1;
+    static rocprofiler_counter_info_v1_t v1{sizeof(v1), 2, instances};
+    *static_cast<rocprofiler_counter_info_v1_t*>(out) = v1;
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_create_counter_config(
+    rocprofiler_agent_id_t, rocprofiler_counter_id_t*, size_t,
+    rocprofiler_counter_config_id_t* cfg) {
+    cfg->handle = 7;
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_query_available_agents(
+    rocprofiler_agent_version_t,
+    rocprofiler_status_t (*cb)(rocprofiler_agent_version_t, const void**, size_t, void*),
+    size_t, void* user) {
+    static rocprofiler_agent_v0_t a{ROCPROFILER_AGENT_TYPE_GPU, rocprofiler_agent_id_t{1},
+                                    0, 0xa400u, 80, 4};
+    static rocprofiler_agent_v0_t b{ROCPROFILER_AGENT_TYPE_GPU, rocprofiler_agent_id_t{2},
+                                    0, 0xc800u, 80, 4};
+    const void* agents[2] = {&a, &b};
+    return cb(ROCPROFILER_AGENT_INFO_VERSION_0, agents, g_two_cards ? 2 : 1, user);
+}
+rocprofiler_status_t rocprofiler_iterate_agent_supported_counters(
+    rocprofiler_agent_id_t,
+    rocprofiler_status_t (*cb)(rocprofiler_agent_id_t, rocprofiler_counter_id_t*, size_t, void*),
+    void* user) {
+    rocprofiler_counter_id_t ids[1] = {rocprofiler_counter_id_t{10}};
+    return cb(rocprofiler_agent_id_t{1}, ids, 1, user);
+}
+rocprofiler_status_t rocprofiler_configure_device_counting_service(
+    rocprofiler_context_id_t, rocprofiler_buffer_id_t, rocprofiler_agent_id_t,
+    void (*)(rocprofiler_context_id_t, rocprofiler_agent_id_t,
+             rocprofiler_device_counting_agent_cb_t, void*),
+    void*) {
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+rocprofiler_status_t rocprofiler_sample_device_counting_service(
+    rocprofiler_context_id_t, rocprofiler_user_data_t, int,
+    rocprofiler_counter_record_t* records, size_t* count) {
+    g_clock += g_read_delay;  // the synchronous read is not free: ~40 us on gfx942
+    if (g_round >= g_script.size()) return ROCPROFILER_STATUS_ERROR_FINALIZED;
+    const auto& round = g_script[g_round++];
+    size_t n = 0;
+    for (const auto& value : round) {
+        records[n].id = value.first;
+        records[n].counter_value = value.second;
+        ++n;
+    }
+    *count = n;
+    return ROCPROFILER_STATUS_SUCCESS;
+}
+}
+
+// What sample_loop does for one device: its own bracket around its own read, and every
+// baseline rebuilt when the window is invalid.
+static bool read_one(Device& dev, uint64_t seq, uint64_t* before, uint64_t* after) {
+    *before = now_ns();
+    *after = *before;
+    int status = 0;
+    const bool ok = read_device(dev, *before, seq, &status, after);
+    if (!ok) dev.have_previous = false;
+    return ok;
+}
+
+static void finish(Device& dev) {
+    fprintf(dev.out, "# end rows=%llu\n", (unsigned long long)dev.rows);
+    fclose(dev.out);
+    dev.out = nullptr;
+}
+
+static void print_output(const char* dir, const Device& dev) {
+    char safe[32];
+    snprintf(safe, sizeof(safe), "%s", dev.pci);
+    for (char* p = safe; *p; ++p)
+        if (*p == ':' || *p == '/') *p = '-';
+    printf("OUTPUT %s/dcs_%d_%s.csv\n", dir, (int)getpid(), safe);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 64;
+    g_mode = atoi(argv[2]);
+    if (g_mode == 9) {
+        // A 40 us read leaves 50 us of the 90 us period. An overrun leaves no debt.
+        const uint64_t normal = next_deadline(100000, 140000, 90000);
+        const uint64_t slow = next_deadline(normal, 400000, 90000);
+        if (normal != 190000 || slow != 400000) return 1;
+        if (next_deadline(slow, 440000, 90000) != 490000) return 2;
+        puts("DCS deadlines ok");
+        return 0;
+    }
+    g_two_cards = g_mode == 2 || g_mode == 7 || g_mode == 8;
+    g_dup_instance = g_mode == 4;
+    setenv("WP_DCS_OUT_DIR", argv[1], 1);
+    setenv("WP_DCS_COUNTERS", g_mode == 6 ? "A,B" : "A", 1);
+    setenv("WP_DCS_PCI", g_two_cards ? "all" : "0000:a4:00.0", 1);
+    // The same state tool_init() derives from the environment, without its sampling thread.
+    snprintf(g_out_dir, sizeof(g_out_dir), "%s", argv[1]);
+    g_want_all = g_two_cards;
+    if (!g_want_all)
+        g_want_pci = split(g_mode == 5 ? "0000:a4:00.0,0000:ff:00.0" : "0000:a4:00.0", ',');
+    if (g_mode == 7 || g_mode == 8) {
+        if (argc < 4) return 64;
+        snprintf(g_sysfs_root, sizeof(g_sysfs_root), "%s", argv[3]);
+    }
+    if (g_mode == 1 || g_mode == 4 || g_mode == 5 || g_mode == 6) {
+        if (configure()) return 10;  // the registration or the request must be refused
+        printf("DCS refused=%d\n", g_mode);
+        return 0;
+    }
+    if (g_mode == 3) script_masked_rollback();
+    else if (g_two_cards) script_two_cards();
+    else script_windows();
+    if (!configure()) return 8;
+    if (g_devices.size() != (g_two_cards ? 2u : 1u)) return 9;
+    for (auto& dev : g_devices) {
+        if (dev.expected != 2) return 9;
+        write_header(dev);  // what sample_loop writes once started
+    }
+    if (g_two_cards) {
+        for (int round = 0; round < 3; ++round) {
+            // The clock changes between windows: only a read inside the window sees it.
+            if (round == 2 && g_mode == 7) set_freq1(argv[3], "1850000000");
+            for (auto& dev : g_devices) {
+                uint64_t before = 0, after = 0;
+                if (!read_one(dev, round + 1, &before, &after)) return 10;
+                printf("READ pci=%s seq=%d before=%llu after=%llu\n", dev.pci, round + 1,
+                       (unsigned long long)before, (unsigned long long)after);
+            }
+        }
+        for (auto& dev : g_devices) {
+            finish(dev);
+            print_output(argv[1], dev);
+            printf("DEVICE %s rows=%llu\n", dev.pci, (unsigned long long)dev.rows);
+        }
+        puts("DCS multi=2");
+        return 0;
+    }
+    Device& dev = g_devices[0];
+    const int rounds = g_mode == 3 ? 4 : 7;
+    std::vector<bool> ok(rounds);
+    for (int i = 0; i < rounds; ++i) {
+        uint64_t before = 0, after = 0;
+        ok[i] = read_one(dev, i + 1, &before, &after);
+    }
+    if (g_mode == 3) {
+        if (!(ok[0] && !ok[1] && ok[2] && ok[3])) return 10;
+        if (dev.rows != 1) return 11;
+        finish(dev);
+        print_output(argv[1], dev);
+        puts("DCS masked-rollback=invalid rows=1");
+        return 0;
+    }
+    if (!(ok[0] && ok[1] && !ok[2] && !ok[3] && !ok[4] && ok[5] && ok[6])) return 10;
+    if (dev.rows != 2) return 11;
+    finish(dev);
+    print_output(argv[1], dev);
+    puts("DCS expected=2 rows=2 invalid=3");
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def dcs_program(tmp_path_factory):
+    if CXX is None:
+        pytest.skip("no offline C++ compiler")
+    root = tmp_path_factory.mktemp("dcs-native")
+    _make_dcs_headers(root)
+    harness = root / "dcs_harness.cpp"
+    harness.write_text(_DCS_HARNESS)
+    program = root / "dcs_harness"
+    _compile([
+        CXX, "-O1", "-std=c++17", "-pthread", f"-I{root / 'include'}",
+        f"-I{DCS_SOURCE.parent}", str(harness), "-o", str(program),
+    ])
+    return program
+
+
+def _dcs_rows(path):
+    """The v3 series: its counter names and its window rows, checked for the full shape."""
+    lines = path.read_text().splitlines()
+    assert lines[0] == "# wp_dcs 3"
+    names = next(ln.split()[2:] for ln in lines if ln.startswith("# counters"))
+    rows = [ln.split() for ln in lines if ln.startswith("S ")]
+    assert all(len(row) == 8 + len(names) for row in rows)
+    assert lines[-1].startswith("# end rows=")
+    return names, rows
+
+
+def _dcs_pci(path):
+    header = next(ln for ln in path.read_text().splitlines() if ln.startswith("# agent"))
+    return next(part.split("=", 1)[1] for part in header.split() if part.startswith("pci="))
+
+
+def test_dcs_registers_after_dimensions_and_invalidates_incomplete_windows(dcs_program, tmp_path):
+    out = tmp_path / "windows"
+    out.mkdir()
+    text = _run([dcs_program, out, "0"])
+    assert "DCS expected=2 rows=2 invalid=3" in text
+    path = Path(_fields(text)["OUTPUT"])
+    assert any(
+        ln.startswith("# agent pci=0000:a4:00.0 cu=80 xcc=4")
+        for ln in path.read_text().splitlines()
+    )
+    _names, rows = _dcs_rows(path)
+    # Only the two complete, monotonic windows emit a row: the missing, duplicate and
+    # rollback rounds invalidate themselves and rebuild the differential baseline.
+    assert [float(row[8]) for row in rows] == [40.0, 40.0]
+    assert path.read_text().splitlines()[-1] == "# end rows=2"
+
+
+def test_dcs_read_time_counts_toward_period_without_catch_up_bursts(dcs_program, tmp_path):
+    assert "DCS deadlines ok" in _run([dcs_program, tmp_path, "9"])
+
+
+def test_dcs_discards_a_window_whose_instance_rollback_the_sum_hides(dcs_program, tmp_path):
+    """P0-1: (100, 100) -> (10, 210) sums 200 -> 220, so a per-counter comparison passes it.
+    Every instance is compared with its OWN previous value, the window is discarded, and
+    the next complete read rebuilds the baseline instead of emitting the masked spike."""
+    out = tmp_path / "masked"
+    out.mkdir()
+    text = _run([dcs_program, out, "3"])
+    assert "DCS masked-rollback=invalid rows=1" in text
+    _names, rows = _dcs_rows(Path(_fields(text)["OUTPUT"]))
+    assert len(rows) == 1
+    assert float(rows[0][8]) == 20.0  # (160-150) + (260-250), not 220-200
+
+
+def test_dcs_refuses_a_counter_whose_dimensions_cannot_be_queried(dcs_program, tmp_path):
+    out = tmp_path / "nodims"
+    out.mkdir()
+    assert "DCS refused=1" in _run([dcs_program, out, "1"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_refuses_a_duplicate_instance_id_at_registration(dcs_program, tmp_path):
+    """One hardware instance standing in for another would let a rollback look complete."""
+    out = tmp_path / "duplicate"
+    out.mkdir()
+    assert "DCS refused=4" in _run([dcs_program, out, "4"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_refuses_a_requested_pci_the_agent_list_did_not_answer(dcs_program, tmp_path):
+    out = tmp_path / "absent-pci"
+    out.mkdir()
+    assert "DCS refused=5" in _run([dcs_program, out, "5"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_refuses_when_a_requested_counter_did_not_register(dcs_program, tmp_path):
+    out = tmp_path / "absent-counter"
+    out.mkdir()
+    assert "DCS refused=6" in _run([dcs_program, out, "6"])
+    assert list(out.iterdir()) == []
+
+
+def test_dcs_two_cards_keep_their_own_read_brackets(dcs_program, tmp_path):
+    """P0-2: the cards are read one after another (40 us each here), so one shared loop
+    timestamp would hide every later card's delay. Each card's row carries its own bracket."""
+    out = tmp_path / "multi"
+    out.mkdir()
+    text = _run([dcs_program, out, "2"])
+    assert "DCS multi=2" in text
+    reads = [
+        dict(part.split("=", 1) for part in ln.split()[1:])
+        for ln in text.splitlines()
+        if ln.startswith("READ ")
+    ]
+    assert len(reads) == 6
+    for round_index in range(3):
+        first, second = reads[2 * round_index], reads[2 * round_index + 1]
+        assert first["pci"] != second["pci"]
+        assert int(first["after"]) - int(first["before"]) >= 40000
+        assert int(second["before"]) >= int(first["after"])  # serial, not one shared stamp
+    files = sorted(out.iterdir())
+    assert len(files) == 2  # one file per device, never one shared destination
+    assert len({p.name.split("_")[1] for p in files}) == 1  # one process, one pid prefix
+    assert {p.name.split("_", 2)[2] for p in files} == {"0000-a4-00.0.csv", "0000-c8-00.0.csv"}
+    deltas = {}
+    for path in files:
+        pci = _dcs_pci(path)
+        _names, rows = _dcs_rows(path)
+        assert len(rows) == 2
+        for row in rows:
+            begin, end, read_begin, read_end = (int(row[i]) for i in (2, 3, 5, 6))
+            assert begin <= read_begin <= read_end == end
+            assert read_end - read_begin >= 40000
+        deltas[pci] = [float(row[8]) for row in rows]
+    assert deltas == {"0000:a4:00.0": [70.0, 70.0], "0000:c8:00.0": [110.0, 110.0]}
+
+
+def _sysfs_with_sclk(root, pci, hz):
+    hwmon = root / "bus/pci/devices" / pci / "hwmon/hwmon1"
+    hwmon.mkdir(parents=True)
+    (hwmon / "freq1_label").write_text("sclk\n")
+    (hwmon / "freq1_input").write_text(f"{hz}\n")
+    return hwmon / "freq1_input"
+
+
+def test_dcs_samples_sclk_inside_every_window_not_after_the_run(dcs_program, tmp_path):
+    """P0-3: the CU clock is read synchronously in each window. The clock rises between
+    the two windows here, so an init-time snapshot would report 1400 twice and a post-hoc
+    snapshot would report 1850 twice; neither is what the hardware ran at. A card with no
+    sensor reports nan, never an activity-cycle rate standing in for a clock."""
+    out, root = tmp_path / "sclk", tmp_path / "sys"
+    out.mkdir()
+    sensor = _sysfs_with_sclk(root, "0000:a4:00.0", 1400000000)
+    text = _run([dcs_program, out, "7", root])
+    assert "DCS multi=2" in text
+    by_pci = {_dcs_pci(p): _dcs_rows(p)[1] for p in sorted(out.iterdir())}
+    assert [row[7] for row in by_pci["0000:a4:00.0"]] == ["1400.000", "1850.000"]
+    assert [row[7] for row in by_pci["0000:c8:00.0"]] == ["nan", "nan"]
+    before = {p: p.read_text() for p in out.iterdir()}
+    sensor.write_text("999000000\n")  # a snapshot taken now must paint no past window
+    assert {p: p.read_text() for p in out.iterdir()} == before
+
+
+def test_dcs_reads_the_current_pp_dpm_sclk_level(dcs_program, tmp_path):
+    out, root = tmp_path / "dpm", tmp_path / "sys"
+    out.mkdir()
+    device = root / "bus/pci/devices/0000:a4:00.0"
+    device.mkdir(parents=True)
+    (device / "pp_dpm_sclk").write_text("0: 500Mhz\n1: 1420Mhz *\n2: 1850Mhz\n")
+    _run([dcs_program, out, "8", root])
+    by_pci = {_dcs_pci(p): _dcs_rows(p)[1] for p in sorted(out.iterdir())}
+    assert [row[7] for row in by_pci["0000:a4:00.0"]] == ["1420.000", "1420.000"]
+    assert [row[7] for row in by_pci["0000:c8:00.0"]] == ["nan", "nan"]
+
 
 # --- Astra Round-4 precise counterexample regressions (1 P0 + 3 P1) -------------------
 
