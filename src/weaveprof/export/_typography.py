@@ -24,10 +24,10 @@ from weaveprof.model import (
     Timeline,
 )
 
-FIG_W = 16.0
+FIG_W = 17.5
 
 
-DPI = 200
+DPI = 260
 
 
 _LAYOUT_FIG_W = 16.0

@@ -1252,10 +1252,15 @@ def _draw(
     path: Path, notes: Sequence[str] = (), hardware: np.ndarray | None = None,
     hardware_why: str | None = None, flagged: frozenset[int] = frozenset(),
     curves: Sequence[Any] = (), device_name: str | None = None, arch: str | None = None,
-    hw_freq_hz: int | None = None, n_gpus: int = 1, gpu_index: int = 0,
+    hw_freq_hz: int | None = None, hw_observed_freq_hz: int | None = None,
+    n_gpus: int = 1, gpu_index: int = 0,
     diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
+    power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
+    multi_gpu: MultiGpuOverview | None = None,
+    unit_name: str = "SM", lane_group_name: str = "warp",
+    hardware_resolution: str = "time_series",
 ) -> dict[str, Any]:
-    """Render the multi-panel overview PNG at 200 DPI."""
+    """Render the multi-panel overview PNG at 260 DPI."""
     _cache_chosen()
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -1264,9 +1269,14 @@ def _draw(
     from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
 
     panel_b = panels[0]
-    plotted_hw = _prepare_hardware_curves(hardware, curves, span=panel_b.span)
+    per_dispatch = hardware_resolution == "per_dispatch"
+    plotted_hw = _prepare_hardware_curves(
+        hardware, curves, span=panel_b.span, resolution=hardware_resolution
+    )
     has_hw = bool(plotted_hw)
-    clock_curve = _prepare_clock_strip(hardware, span=panel_b.span)
+    clock_curve = _prepare_clock_strip(
+        hardware, span=panel_b.span, per_dispatch=per_dispatch, unit_name=unit_name
+    )
     has_clock = clock_curve is not None
     ref_arr = (
         np.asarray(hardware[CLOCK_MAX_CURVE], dtype=np.float64)
@@ -1274,7 +1284,17 @@ def _draw(
         else np.zeros(0)
     )
     clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
-    card_items = plotted_hw + ([clock_curve] if clock_curve is not None else [])
+    plotted_power = _prepare_power_strip(power, span=panel_b.span)
+    run_power_strip = None if plotted_power is not None else _prepare_run_power_strip(power_block)
+    has_in_win_power = plotted_power is not None
+    power_is_full_run = run_power_strip is not None
+    has_power = has_in_win_power or power_is_full_run
+    power_card = _prepare_power_card_item(plotted_power, power_block, span=panel_b.span)
+    card_items = (
+        plotted_hw
+        + ([clock_curve] if clock_curve is not None else [])
+        + ([power_card] if power_card is not None else [])
+    )
     has_card = bool(card_items)
     zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
     has_async_depth = any(
@@ -1292,7 +1312,7 @@ def _draw(
     colours = _region_colours(probe.regions)
     name_counts = Counter(r.name for r in probe.regions)
     dup_names = frozenset(name for name, cnt in name_counts.items() if cnt > 1)
-    kept_regions, omitted_minor = _select_legend_regions(panels, timeline, probe, flagged)
+    kept_regs, omitted_minor = _select_legend_regions(panels, timeline, probe, flagged, multi_gpu)
 
     handles: list[Any] = [
         Patch(
@@ -1300,7 +1320,7 @@ def _draw(
             linewidth=0.85 if probe.regions[i].waiting else 0.40,
             label=_label(probe.regions[i], dup_names) + (FLAGGED if i in flagged else ""),
         )
-        for i in kept_regions
+        for i in kept_regs
     ]
     if omitted_minor > 0:
         pct_str = f"{LEGEND_MIN_VISIBLE_SHARE * 100.0:.1f}".rstrip("0").rstrip(".")
@@ -1342,7 +1362,7 @@ def _draw(
         handles.append(Patch(facecolor="#CBD5E1", edgecolor="#475569", label="CTA active"))
 
     fig_w = FIG_W
-    leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.4)
+    leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.8)
     n_hw = len(plotted_hw)
     n_hw_cols = (min(n_hw, 5) if n_hw <= 5 else min(n_hw, 3)) if has_hw else 1
     n_hw_rows = math.ceil(n_hw / n_hw_cols) if has_hw else 0
@@ -1351,16 +1371,20 @@ def _draw(
     est_ticks = [
         lbl
         for p in warp_panels
-        for lbl in _select_warp_yticks(
-            p.rows, p.row_roles, n_slots=p.n_slots, slot_size=p.slot_size
-        )[1]
+        for lbl in (
+            ([p.core_activity_label] if p.core_activity and p.core_activity_label else [])
+            + _select_warp_yticks(
+                p.rows, p.row_roles, n_slots=p.n_slots, slot_size=p.slot_size
+            )[1]
+        )
     ]
     left_m = _estimate_left_margin(max((len(lbl) for lbl in est_ticks), default=8))
+    right_m = min(RIGHT_M, 0.855) if multi_gpu is not None else RIGHT_M
 
     # Pre-wrap software-only header lines so long hardware_why never clips right
     sw_only_lines: list[str] = []
     if not has_hw:
-        avail_chars = max(55, int((RIGHT_M - left_m) * fig_w * 9.5))
+        avail_chars = max(55, int((right_m - left_m) * fig_w * 9.5))
         for raw_line in header(capture, list(notes), hardware_why):
             sw_only_lines.extend(
                 textwrap.wrap(raw_line, width=avail_chars, break_long_words=True) or [raw_line]
@@ -1370,27 +1394,41 @@ def _draw(
     header_in += 0.27 * len(leg1_rows) + 0.14
     header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
 
-    base_a_h = 2.25 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
-    panel_heights: list[float] = [base_a_h + (CLOCK_STRIP_H_IN if has_clock else 0.0)]
+    base_a_h = 1.95 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
+    a_ratios = (
+        [base_a_h]
+        + ([CLOCK_STRIP_H_IN] if has_clock else [])
+        + ([POWER_STRIP_H_IN] if has_in_win_power else [])
+    )
+    panel_heights: list[float] = [sum(a_ratios)]
+    if power_is_full_run:
+        panel_heights.append(POWER_STRIP_H_IN + 0.18)
+    if multi_gpu is not None:
+        n_g = len(multi_gpu.rows)
+        panel_heights.append(
+            max(1.55, min(3.20, 0.24 * n_g + 0.65)) if n_g <= 16
+            else max(2.25, min(4.30, 0.044 * n_g + 1.15))
+        )
     for p in panels:
         if p.kind == "sm_waterfall":
-            base_h = max(2.25, min(6.40, 0.034 * len(p.rows) + 1.40))
+            base_h = max(2.05, min(4.85, 0.025 * len(p.rows) + 1.10))
             n_sub = (
                 p.raster.shape[0]
                 if p.raster is not None and p.raster.ndim >= 2
                 else max(1, len(p.rows))
             )
             n_lanes = max(1, n_sub // max(len(p.rows), 1))
-            min_sub_h = (n_sub * 2.5 / DPI + 0.42) if n_lanes > 1 else 0.0
+            min_sub_h = (n_sub * 2.95 / DPI + 0.52) if n_lanes > 1 else 0.0
             panel_heights.append(max(base_h, min(15.5, min_sub_h)))
         else:
             n_r = max(1, len(p.rows))
             if p.folded:
-                panel_heights.append(max(1.85, min(4.20, 0.36 * n_r + 0.72)))
+                panel_heights.append(max(1.75, min(3.75, 0.30 * n_r + 0.62)))
             else:
-                panel_heights.append(max(2.05, min(5.40, 0.30 * n_r + 0.85)))
+                core_extra = 0.30 if p.core_activity else 0.0
+                panel_heights.append(max(1.90, min(4.40, 0.21 * n_r + 0.68 + core_extra)))
 
-    gap_in = 0.76
+    gap_in = 0.62
     card_h_in = (0.76 if len(card_items) <= 4 else 1.02) if has_card else 0.0
     footer_in = (0.58 + card_h_in + 0.16) if has_card else 0.54
     fig_h = header_in + sum(panel_heights) + gap_in * max(0, len(panel_heights) - 1) + footer_in
@@ -1399,19 +1437,30 @@ def _draw(
     FigureCanvasAgg(figure)
     gs = GridSpec(len(panel_heights), 1, figure=figure, height_ratios=panel_heights)
     figure.subplots_adjust(
-        left=left_m, right=RIGHT_M, top=1.0 - header_in / fig_h,
+        left=left_m, right=right_m, top=1.0 - header_in / fig_h,
         bottom=footer_in / fig_h, hspace=gap_in / max(sum(panel_heights) / len(panel_heights), 0.5),
     )
 
-    ax_clock = None
-    if has_clock:
-        a_gs = gs[0].subgridspec(2, 1, height_ratios=[base_a_h, CLOCK_STRIP_H_IN], hspace=0.24)
+    ax_clock, ax_power = None, None
+    if len(a_ratios) > 1:
+        a_gs = gs[0].subgridspec(len(a_ratios), 1, height_ratios=a_ratios, hspace=0.22)
         ax_a = figure.add_subplot(a_gs[0])
-        ax_clock = figure.add_subplot(a_gs[1], sharex=ax_a)
+        cur = 1
+        if has_clock:
+            ax_clock = figure.add_subplot(a_gs[cur], sharex=ax_a)
+            cur += 1
+        if has_in_win_power:
+            ax_power = figure.add_subplot(a_gs[cur], sharex=ax_a)
     else:
         ax_a = figure.add_subplot(gs[0])
+    next_row = 1
+    if power_is_full_run:
+        ax_power = figure.add_subplot(gs[next_row])
+        next_row += 1
+    ax_gpus = figure.add_subplot(gs[next_row]) if multi_gpu is not None else None
+    panel_start = next_row + (1 if multi_gpu is not None else 0)
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
-    for idx, p in enumerate(panels, start=1):
+    for idx, p in enumerate(panels, start=panel_start):
         if p.kind == "sm_waterfall":
             hm_ratio = max(1.4, panel_heights[idx] - 0.38)
             sub_gs = gs[idx].subgridspec(2, 1, height_ratios=[0.30, hm_ratio], hspace=0.06)
@@ -1426,23 +1475,34 @@ def _draw(
     n_sms_disp, wpc = len(panel_b.rows), timeline.warps_per_cta
     dev_part = f" ({device_name})" if device_name else ""
     gpu_part = f" · {n_gpus} GPUs" if n_gpus > 1 else ""
-    main_suffix = f" — {_format_duration_us(dur_us)} · {n_sms_disp} Physical SMs{gpu_part}"
+    units = f"{unit_name}s"
+    lanes = f"{lane_group_name}s"
+    main_suffix = (
+        f" — {_format_duration_us(dur_us)} · {n_sms_disp} Physical {units}{gpu_part}"
+    )
+    if panel_b.unit_ids:
+        main_suffix = f" — {_format_duration_us(dur_us)} · {n_sms_disp} active {units}{gpu_part}"
     main_title = f"{probe.kernel}{dev_part}{main_suffix}"
 
     sub_parts = (
         ([arch] if arch else [])
         + ([_format_gpu_scope(gpu_index, n_gpus)] if n_gpus > 1 else [])
         + [
-            f"{n_sms_disp} SMs × {wpc} warps/CTA",
+            f"{n_sms_disp} {units} × {wpc} {lanes}/CTA",
             f"{_total_software_events(timeline):,} software events",
         ]
     )
     panel_c = next((p for p in panels if p.kind == "warps"), None)
     if panel_c is not None and not panel_c.folded and panel_c.unobserved_rows and panel_c.rows:
         probed_w = len(panel_c.rows) - len(panel_c.unobserved_rows)
-        sub_parts.append(f"{probed_w}/{len(panel_c.rows)} warps probed")
-    if hw_freq_hz and hw_freq_hz > 0:
-        sub_parts.append(f"{hw_freq_hz / 1000:.0f} kHz HW metrics")
+        sub_parts.append(f"{probed_w}/{len(panel_c.rows)} {lanes} probed")
+    if per_dispatch:
+        sub_parts.append("per-dispatch HW aggregate")
+    elif hw_freq_hz and hw_freq_hz > 0:
+        rate = f"{hw_freq_hz / 1000:.0f} kHz requested"
+        if hw_observed_freq_hz and hw_observed_freq_hz > 0:
+            rate += f" / {hw_observed_freq_hz / 1000:.1f} kHz observed in kernel"
+        sub_parts.append(f"{rate} HW metrics")
     if diagnostic_grade is not None and str(diagnostic_grade).strip().upper() == "F":
         sub_parts.append("low probe granularity (F)")
     subtitle = " · ".join(sub_parts)
@@ -1451,12 +1511,12 @@ def _draw(
     cursor_in = 0.22
     title_art = figure.text(
         0.5, 1.0 - cursor_in / fig_h, main_title, ha="center", va="top",
-        fontsize=13.5, fontweight="bold", color="#0F172A",
+        fontsize=14.5, fontweight="bold", color="#0F172A",
     )
     header_specs.append((title_art, main_suffix))
     cursor_in += 0.32
     sub_art = figure.text(
-        0.5, 1.0 - cursor_in / fig_h, subtitle, ha="center", va="top", fontsize=9.0, color="#475569"
+        0.5, 1.0 - cursor_in / fig_h, subtitle, ha="center", va="top", fontsize=9.5, color="#475569"
     )
     header_specs.append((sub_art, ""))
     cursor_in += 0.24
@@ -1465,7 +1525,7 @@ def _draw(
         for note in notes:
             n_art = figure.text(
                 0.5, 1.0 - cursor_in / fig_h, f"note: {note}", ha="center", va="top",
-                fontsize=8.1, style="italic", color="#92400E",
+                fontsize=8.4, style="italic", color="#92400E",
             )
             header_specs.append((n_art, ""))
             cursor_in += 0.22
@@ -1475,7 +1535,7 @@ def _draw(
     for row_handles in leg1_rows:
         leg_row = figure.legend(
             handles=row_handles, loc="upper center", bbox_to_anchor=(0.5, 1.0 - cursor_in / fig_h),
-            ncol=len(row_handles), frameon=False, fontsize=8.4,
+            ncol=len(row_handles), frameon=False, fontsize=8.8,
             handlelength=1.4, handletextpad=0.45, columnspacing=1.15,
         )
         region_legends.append(leg_row)
@@ -1484,8 +1544,16 @@ def _draw(
 
     # --- Panel A ---
     panel_a_texts: list[Any] = []
+    shared_span = (
+        (min(float(panel_b.span[0]), float(multi_gpu.span_us[0])),
+         max(float(panel_b.span[1]), float(multi_gpu.span_us[1])))
+        if multi_gpu is not None else panel_b.span
+    )
     if has_hw:
-        _draw_curves(ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols)
+        _draw_curves(
+            ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
+            xlim_span=shared_span, resolution=hardware_resolution,
+        )
     else:
         ax_a.axis("off")
         step_y = 0.86 / max(len(sw_only_lines), 1)
@@ -1499,20 +1567,39 @@ def _draw(
         if has_hw:
             ax_a.tick_params(labelbottom=False)
         _draw_clock_strip(
-            ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref
+            ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref,
+            xlim_span=shared_span, per_dispatch=per_dispatch, unit_name=unit_name,
         )
+    if ax_power is not None and plotted_power is not None:
+        if ax_clock is not None:
+            ax_clock.tick_params(labelbottom=False)
+        elif has_hw:
+            ax_a.tick_params(labelbottom=False)
+        _draw_power_strip(
+            ax_power, plotted_power, panel_b.span, zoom_span=zoom_span,
+            limit_kind=str((power_block or {}).get("limit_kind") or ""), xlim_span=shared_span,
+        )
+    elif ax_power is not None and run_power_strip is not None:
+        _draw_run_power_strip(ax_power, run_power_strip, dur_us, gpu_index=gpu_index)
+    if multi_gpu is not None and ax_gpus is not None:
+        _draw_multi_gpu_panel(ax_gpus, multi_gpu, probe, colours, shared_span, zoom_span=zoom_span)
 
     # --- Panels B, C, D ---
-    plot_w_px = _estimate_plot_width_px(left_m, fig_w=fig_w, dpi=DPI)
+    plot_w_px = _estimate_plot_width_px(left_m, right_m=right_m)
     warp_axes: list[Any] = []
     warp_fs_by_ax: list[float] = []
     for ax, conc_ax, p in panel_axes:
-        if p.kind == "sm_waterfall":
-            _draw_panel_b(ax, p, conc_ax=conc_ax)
+        p_d = _shift_panel_for_multi_gpu(p, multi_gpu.shown_gpu) if multi_gpu is not None else p
+        if p_d.kind == "sm_waterfall":
+            _draw_panel_b(
+                ax, p_d, conc_ax=conc_ax, xlim_span=shared_span, unit_name=unit_name
+            )
         else:
-            yt_fs = _choose_ytick_fontsize(len(p.rows))
+            yt_fs = _choose_ytick_fontsize(len(p_d.rows))
             _draw_warp_panel(
-                ax, p, probe, colours, is_zoom=(p.kind == "zoom"), yt_fs=yt_fs, plot_w_px=plot_w_px
+                ax, p_d, probe, colours, is_zoom=(p_d.kind == "zoom"), yt_fs=yt_fs,
+                plot_w_px=plot_w_px, xlim_span=None if p_d.kind == "zoom" else shared_span,
+                save_dpi=DPI,
             )
             warp_axes.append(ax)
             warp_fs_by_ax.append(yt_fs)
@@ -1522,8 +1609,11 @@ def _draw(
     if has_card:
         hw_card_texts = _draw_hw_summary_card(
             figure, FancyBboxPatch, Rectangle, card_items, dur_us, fig_w, fig_h, card_h_in,
-            n_gpus=n_gpus, gpu_index=gpu_index, hw_freq_hz=hw_freq_hz,
+            n_gpus=n_gpus, gpu_index=gpu_index,
+            hw_freq_hz=None if per_dispatch else hw_freq_hz,
+            hw_observed_freq_hz=None if per_dispatch else hw_observed_freq_hz,
             hardware_alignment_note=hardware_alignment_note,
+            hardware_resolution=hardware_resolution,
         )
 
     panel_a_leg = ax_a.get_legend() if has_hw else None
@@ -1547,12 +1637,36 @@ def _draw(
             for t in panel_a_texts if (bb := t.get_window_extent(rnd)) is not None
         ],
         "hw_card_drawn": has_card,
+        "multi_gpu_drawn": multi_gpu is not None,
         "hw_card_texts": hw_card_texts,
         "hw_curves": [c.name for c in plotted_hw],
         "clock_drawn": has_clock,
+        "power_drawn": has_power,
+        "power_scope": (
+            "kernel_window" if has_in_win_power else ("full_run" if power_is_full_run else None)
+        ),
+        "power_samples": (
+            int(len(plotted_power[1])) if plotted_power is not None
+            else (int(run_power_strip[5]) if run_power_strip is not None else 0)
+        ),
+        "power_plot_points": (
+            int(len(plotted_power[1])) if plotted_power is not None
+            else (int(len(run_power_strip[1])) if run_power_strip is not None else 0)
+        ),
+        "power_shares_hw_xlim": (
+            bool(ax_power.get_shared_x_axes().joined(ax_power, ax_a))
+            if ax_power is not None else False
+        ),
+        "power_ylim": (
+            tuple(float(v) for v in ax_power.get_ylim()) if ax_power is not None else None
+        ),
+        "panel_a_ylim": tuple(float(v) for v in ax_a.get_ylim()) if has_hw else None,
+        "power_patches": len(ax_power.patches) if ax_power is not None else 0,
+        "legend1_rows": len(leg1_rows),
+        "hardware_resolution": hardware_resolution,
+        "panel_a_title": str(ax_a.get_title()) if has_hw else None,
         "main_title": str(title_art.get_text()),
         "subtitle": str(sub_art.get_text()),
-        "legend1_rows": len(leg1_rows),
     })
 
     figure.savefig(path, dpi=DPI)

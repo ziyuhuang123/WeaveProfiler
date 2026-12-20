@@ -850,7 +850,7 @@ def test_panel_d_multi_cta_selects_peak_wait_or_p50_cta():
 def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(tmp_path):
     """Panel A passes duck-typed curve label/short through, hides near-zero link_tx/rx (<0.5%),
     places its legend strictly above axes (no curve occlusion), draws the bottom Hardware Summary
-    Card, formats the top header, and writes PNG at 200 DPI."""
+    Card, formats the top header, and writes PNG at configured DPI."""
     pytest.importorskip("matplotlib")
 
     @dataclass
@@ -909,7 +909,7 @@ def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(t
     )
     raw_png = out.read_bytes()
     assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert _png_dpi(raw_png) == (200, 200)
+    assert _png_dpi(raw_png) == (figure.DPI, figure.DPI)
     assert info["hw_card_drawn"] is True
     assert "link_tx_pct" not in info["hw_curves"]
     assert "link_rx_pct" in info["hw_curves"]
@@ -919,7 +919,7 @@ def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(t
     assert info["panel_a_legend_y0"] >= info["panel_a_axes_y1"] - 1.0
     assert "dense_pipeline (Demo-GPU)" in info["main_title"]
     assert "4 GPUs" in info["main_title"]
-    assert "arch_90" in info["subtitle"] and "200 kHz HW metrics" in info["subtitle"]
+    assert "arch_90" in info["subtitle"] and "200 kHz requested HW metrics" in info["subtitle"]
 
     # Empty timeline renders without raising or emitting singular-xlim warnings.
     empty_tl = decode.timeline_of(make({}, 2), 2, PLAN)
