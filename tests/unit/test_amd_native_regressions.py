@@ -10,7 +10,7 @@ from tests.unit.test_hip_runonce import _FAKE_HIP_HEADER
 from weaveprof.formats import records
 
 ROOT = Path(__file__).resolve().parents[2]
-DCS_SOURCE = ROOT / "src/weaveprof/runonce/wp_rocm_dcs.cpp"
+DCS_SOURCE = ROOT / "src/weaveprof/backends/amd/wp_rocm_dcs.cpp"
 RUNONCE_SOURCE = ROOT / "src/weaveprof/runonce/wp_runonce_hip.c"
 RECORDER_SOURCE = ROOT / "src/weaveprof/recorders/hip_cpp/wp_recorder_hip.hpp"
 CC = shutil.which("cc") or shutil.which("gcc")
