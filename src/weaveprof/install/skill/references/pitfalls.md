@@ -93,9 +93,11 @@ micro-order across separate passes.
 
 ## 13. Anti-shell, anti-speculation, and real-kernel build notes
 
-- **No shells or empty branches**: wrapping only a top-level role branch or an
-  entire persistent loop passes `code == 0` without revealing inner stalls;
-  wrapping an `if`/loop skipped by inactive warps dilutes timing.
+- **No outer-loop monolith shells or empty branches**: probe **inside** the
+  tile/persistent loop (`records` rejects full-warp outer-loop shells with
+  `code == 1`, `who: "agent"`, and `plan` warns offline); if inner K-loop probes
+  exceed 10% overhead, probe per output tile inside the tile loop. Wrapping an
+  `if`/loop skipped by inactive warps also dilutes timing.
 - **No speculation**: separate measured durations from source hypotheses and
   state uninstrumented boundaries explicitly.
 - **Build & parsing**: keep JIT headers on disk with runtime toolchain vars in
@@ -105,10 +107,8 @@ micro-order across separate passes.
 
 ## 14. Do not place both a `region` and `async.wait` on the same source line
 
-Double-marking the same wait line with both a `region` and an `async` `wait`
-duplicates wait semantics and can double records and overhead. On an async wait
-line, pick one representation — either the `async` `wait` point or a standalone
-`waiting: true` region — never both.
+Double-marking a wait line with both a `region` and `async` `wait` duplicates
+records and overhead — pick either `async` `wait` or `waiting: true`, not both.
 
 ## 15. CUDA 13.x / PyTorch extension and pure-C++ example builds
 

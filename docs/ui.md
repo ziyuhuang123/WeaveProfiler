@@ -163,7 +163,7 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 <out_dir>/
   summary.json             数值摘要与校验事实（小文件）
   feedback.json            失败或脱敏提示时的结构化反馈（小文件）
-  overview.png             出版级 4 面板时间线与硬件曲线图（200 DPI，小文件）
+  overview.png             出版级 4 面板时间线与硬件曲线图（260 DPI，小文件）
   seal.json                仅通过时写入的 HMAC-SHA256 封签（小文件）
   injected.diff            插桩前后源码统一差异（小文件）
   input/                   本次使用的输入副本
@@ -181,7 +181,7 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 - `checks` 包含 5 项科学门禁：`output`、`records`、`overhead`、`structure`、`occupancy`。
 - `flags` 汇总寄存器溢出等非阻断告警；`ProfileResult.flagged` 透出 `len(flags)`。
 - `files.trace_covers` 记录默认 Perfetto 文件覆盖的 slice 数量与 SM 列表。
-- `overview.png`（200 DPI 出版级 4 面板布局）：
+- `overview.png`（260 DPI 出版级 4 面板布局）：
   - **Panel A**：外置上方图例的高频硬件利用率曲线（含 `y=100` 参考线、核尾竖线与洋红联动带）及底部 2 行 **Hardware Summary Card**（`peak` / `mean`）；
   - **Panel B**：全 SM 向量化 RGB 彩色阶段瀑布图（含极短 wait 抑制、空闲 SM 留白与洋红联动带）；
   - **Panel C**：代表性 SM/CTA 的全时长 Warp 视图，带 `W00 · role` 角色标签、异步在途深度条、自适应 LOD 绿 `▼` 发射针、右侧统计列与洋红虚线选框；

@@ -35,6 +35,18 @@
 
 ---
 
+## 硬件支持与扩展
+
+| 设备 | 探针输入 | 硬件采集 |
+| --- | --- | --- |
+| NVIDIA H20、B200、B300 | CUDA C++ | Nsight Systems |
+| 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 的 CU 活跃度、FP32、DRAM 读写计数器 |
+| AMD MI308X | HIP C++（`.hip`） | rocprofv3 和 DCS，区分计数器时间窗与整次发射统计 |
+
+先运行 `weaveprof doctor` 检查设备和工具。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐与绘图。`.sass` 支持离线规划。无法核验插桩后二进制的运行不会生成已签封报告。
+
+同一后端的新型号可参照 [MI308X](src/weaveprof/platforms/mi308x.json) 和 [ZW-M890P](src/weaveprof/platforms/zw_m890p.json) 添加配置，先用 `WEAVEPROF_PLATFORM_FILE` 指定本地 JSON 验证。新厂商需实现 [Vendor 接口](src/weaveprof/platforms/base.py) 并在 [VENDORS](src/weaveprof/platforms/__init__.py) 注册。如果源语言或设备记录方式变化，再扩展 `frontends/`、`recorders/` 或 `runonce/`。
+
 ## 🔍 真实开源算子效果图（30 秒看懂这 4 个面板）
 
 下面 4 张图全部由 WeaveProfiler 在真实 GPU（单卡 `NVIDIA Blackwell SM100 (152 SMs)` 与 4 卡 `NVIDIA Hopper H20 (78 SMs/GPU)`）上直接产出，原算子仓库零改动，全部通过五道自动质检（**0 寄存器溢出**）并完成防篡改封签；多卡场景默认仅采集主卡（GPU 0）满频硬件曲线，避免多卡同时采样互相干扰：

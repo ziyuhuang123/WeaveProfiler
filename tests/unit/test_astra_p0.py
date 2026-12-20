@@ -287,6 +287,19 @@ def test_same_warp_async_causality_stays_strict():
     assert got.tolist() == [False, True]
 
 
+# --- P0.6: the bundled skill says what the engine does -------------------------
+
+
+def test_the_skill_seal_reference_matches_the_engines_keyless_pass():
+    from weaveprof import install
+
+    text = (install.SKILL_SOURCE / "references" / "seal.md").read_text(encoding="utf-8")
+    assert "Every passing" not in text
+    assert "code == 0" in text and "notice" in text
+    skill = (install.SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
+    assert "both original runs" in skill and ">=65% of warp lifetime" in skill
+
+
 # --- Astra re-audit P0-A: storage width is not numeric parsability -------------
 
 

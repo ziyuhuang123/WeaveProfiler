@@ -35,6 +35,18 @@ You do not need to memorize CLI flags or hand-craft configuration files first. S
 
 ---
 
+## Hardware support and extensions
+
+| Device | Probe input | Hardware collection |
+| --- | --- | --- |
+| NVIDIA H20, B200, B300 | CUDA C++ | Nsight Systems |
+| T-Head ZW-M890P | CUDA C++ compatible source | Asight counters for active CUs, FP32, DRAM reads and writes |
+| AMD MI308X | HIP C++ (`.hip`) | rocprofv3 and DCS, with time series distinguished from dispatch aggregates |
+
+Run `weaveprof doctor` to check devices and tools. The model describes probes in `probe.json`. The project supplies build and run commands in `run.json`. Preview changes with `weaveprof plan --diff`. The engine instruments an isolated copy, runs six passes, checks outputs, aligns samples and renders the report. The `.sass` frontend supports offline planning. A run without a verifiable instrumented binary cannot produce a sealed report.
+
+To add a model to an existing backend, start with the [MI308X](src/weaveprof/platforms/mi308x.json) or [ZW-M890P](src/weaveprof/platforms/zw_m890p.json) description and test your JSON via `WEAVEPROF_PLATFORM_FILE`. For a new vendor, implement [Vendor](src/weaveprof/platforms/base.py) and register it in [VENDORS](src/weaveprof/platforms/__init__.py). Extend `frontends/`, `recorders/` or `runonce/` when the source language or recording mechanism requires it.
+
 ## 🔍 Real Open-Source Kernel Results (Read All 4 Panels in 30 Seconds)
 
 All four figures below were produced directly by WeaveProfiler on real GPUs (single-GPU `NVIDIA Blackwell SM100 (152 SMs)` and 4-GPU `NVIDIA Hopper H20 (78 SMs/GPU)`) with zero modifications to the target repositories, passing all five automatic quality gates (**0 register spills**) and cryptographic sealing. On multi-GPU workloads, hardware curves default to full-rate sampling on the primary GPU (GPU 0) to avoid cross-GPU sampling contention:
