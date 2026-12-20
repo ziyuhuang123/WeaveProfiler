@@ -2,7 +2,7 @@
 
 Responsible for: hardware-metric alignment and its tolerance, board-power alignment and
 its verified whole-run trace, and per-region hardware weighting.
-Not responsible for: collecting samples (platforms) or judging them (checks).
+Not responsible for: collecting samples (backends) or judging them (checks).
 """
 
 import math

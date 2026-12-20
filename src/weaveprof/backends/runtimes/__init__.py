@@ -6,5 +6,6 @@ record buffer is, so that no function signature of the kernel changes.
 Not responsible for: the host side: creating the buffer, saving records
 (runonce); deciding where probes go (frontends).
 
-    cuda_cpp  the recorder for CUDA C++: one header, pasted into the instrumented files
+    cuda  CUDA C++ recorder, target helper and offline SASS annotation header
+    hip   HIP C++ recorder and target helper
 """

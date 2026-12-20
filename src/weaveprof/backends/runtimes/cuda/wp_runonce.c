@@ -35,7 +35,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Must equal WP_BASE in recorders/cuda_cpp/wp_recorder.cuh; a test compares the two. */
+/* Must equal WP_BASE in backends/runtimes/cuda/wp_recorder.cuh; a test compares the two. */
 #define WP_BASE 0x600000000000ULL
 #define WP_ALIGN (1ULL << 30)
 

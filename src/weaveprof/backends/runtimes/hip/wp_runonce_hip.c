@@ -18,7 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Must equal WP_BASE in recorders/hip_cpp/wp_recorder_hip.hpp; a test compares the two. */
+/* Must equal WP_BASE in backends/runtimes/hip/wp_recorder_hip.hpp; a test compares the two. */
 #define WP_BASE 0x600000000000ULL
 #define WP_ALIGN (1ULL << 30)
 
