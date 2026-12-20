@@ -3402,6 +3402,13 @@ def test_panel_c_coalesces_ultra_dense_barcode_rows_while_panel_d_keeps_raw_bars
                 yc = 0.5 * (float(verts[:, 1].min()) + float(verts[:, 1].max()))
                 if abs(yc - row_y) < 0.25:
                     out.append((float(verts[:, 0].min()), float(verts[:, 0].max())))
+        for im in ax.images:
+            if abs(float(im.get_zorder()) - 2.0) > 0.02:
+                continue
+            x0, x1, y_bot, y_top = im.get_extent()
+            yc = 0.5 * (float(y_bot) + float(y_top))
+            if abs(yc - row_y) < 0.25:
+                out.append((float(x0), float(x1)))
         return out
 
     c_w0_rects: list[tuple[float, float]] = []
@@ -3848,8 +3855,8 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
-    assert "binned dominant stage on W01–W02 (raw events in D)" in xlabels["C"]
-    assert "binned dominant stage" not in xlabels["D"]
+    assert "stage-share ribbon on W01–W02 (raw events in D)" in xlabels["C"]
+    assert "stage-share ribbon" not in xlabels["D"]
 
     # 3. Sparse case (no dense aggregation) -> Panel C x-label has zero binned suffix
     tl_sp = decode.timeline_of(two_warps(), 2, PLAN)
@@ -3868,7 +3875,7 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
-    assert "binned dominant stage" not in sp_xlabels["C"]
+    assert "stage-share ribbon" not in sp_xlabels["C"]
 
 
 def test_panel_c_packed_lanes_prevent_cross_cta_fusion_and_draw_separators(tmp_path):
