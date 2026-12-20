@@ -52,6 +52,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             ],
             "warnings": ["no_warps_recorded"],
         }
+
     wpc = max(int(t.warps_per_cta), 1)
     explicit = expand_warp_roles(facts.probe.warp_roles, warps_per_cta=wpc)
     w_lanes = t.warps["warp"].astype(np.int64)
@@ -59,11 +60,13 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
     observed_set, unreliable_set = warp_anchor_sets(t.warps)
     observed_lanes = sorted(observed_set)
     kernel_window_ns = float(t.warps["end"].max())
+
     lane_events = [0] * wpc
     lane_has_wait = [False] * wpc
     lane_max_ep = [0.0] * wpc
     total_events = 0
     max_ep_global = 0.0
+
     def _record_lanes(segments: np.ndarray, *, is_wait: bool) -> None:
         nonlocal total_events, max_ep_global
         cnt = len(segments)
@@ -80,6 +83,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             ep = w_cnt / int(len(np.unique(segments[mask])))
             lane_max_ep[wl] = max(lane_max_ep[wl], ep)
             max_ep_global = max(max_ep_global, ep)
+
     table = t.nested
     length = np.maximum(0.0, table["end"] - table["start"]) if len(table) else np.zeros(0)
     inner = np.zeros(len(table))
@@ -95,6 +99,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
         ):
             key = (p_r, c_r)
             child_dur_by_pair[key] = child_dur_by_pair.get(key, 0.0) + dur
+
     phase_stats: list[dict[str, Any]] = []
     max_phase_exec_total_pct = 0.0
     for idx, ref in enumerate(t.refs):
@@ -105,6 +110,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
         inc_ns = float(durs.sum())
         exc_ns = float((durs - inner[mine]).sum())
         has_children = bool(inner[mine].sum() > 0.0)
+
         exec_segs, inv_seg = np.unique(span["segment"], return_inverse=True)
         n_exec_segs = len(exec_segs)
         exec_lanes = (
@@ -114,6 +120,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
         exec_total_pct = (100.0 * inc_ns / exec_seg_time) if exec_seg_time > 0.0 else 0.0
         max_phase_exec_total_pct = max(max_phase_exec_total_pct, exec_total_pct)
         _record_lanes(span["segment"], is_wait=region.waiting)
+
         # Per-lane exclusive duration, child presence, and executing warp time so each role
         # computes its own dominant phase share without cross-role dilution.
         lane_exc_ns: dict[int, float] = {}
@@ -129,6 +136,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             for s in exec_segs.tolist():
                 wl = s % wpc
                 lane_seg_time[wl] = lane_seg_time.get(wl, 0.0) + seg_time_map.get(s, 0.0)
+
         best_empty: dict[str, Any] | None = None
         if count >= 2:
             uniq_c, inv_c = np.unique(span["segment"] // wpc, return_inverse=True)
@@ -145,6 +153,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
                     best_empty is None or float(st["empty_fraction"]) > best_empty["empty_fraction"]
                 ):
                     best_empty = {"scope": scope_name, **st}
+
         direct_children = [
             (c_r, dur) for (p_r, c_r), dur in child_dur_by_pair.items() if p_r == idx
         ]
@@ -171,12 +180,14 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
                 "empty_branch": best_empty,
             }
         )
+
     # Async issues do NOT mark a producer lane as having wait probes; only waits do.
     for rows in t.issues.values():
         _record_lanes(rows["segment"], is_wait=False)
     for span_ref, rows in t.spans.items():
         if "/wait/" in span_ref:
             _record_lanes(rows["segment"], is_wait=True)
+
     events_per_warp = round(total_events / started_warps, 2)
     active_lanes = {w for w in observed_lanes if lane_events[w] > 0}
     unprobed_lanes = [
@@ -186,6 +197,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
     unobserved_warps = [w for w in unprobed_lanes if w not in unreliable_set]
     missing_frac = len(missing_warps) / len(observed_lanes) if observed_lanes else 0.0
     unobserved_frac = len(unobserved_warps) / len(observed_lanes) if observed_lanes else 0.0
+
     redundant_parents = [
         p
         for p in phase_stats
@@ -212,6 +224,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             or max_phase_exec_total_pct >= 50.0
         )
     )
+
     def _role_row(
         grade: str,
         warps: list[int],
@@ -235,6 +248,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             "unobserved": unobserved,
             "warnings": warnings if warnings is not None else [],
         }
+
     # Per-role diagnostics so high-frequency warps cannot mask coarse or blind roles.
     per_role: dict[str, dict[str, Any]] = {}
     shell_roles: list[str] = []
@@ -244,6 +258,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
     empty_by_ref = {p["ref"]: p for p in empty_branch_phases}
     unobs_set = set(unobserved_warps)
     miss_set = set(missing_warps)
+
     for role_name in dict.fromkeys(facts.group_of_warp.values()):
         role_warps = [
             w for w, g in facts.group_of_warp.items() if g == role_name and w in observed_set
@@ -256,6 +271,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             w for w in role_warps if w not in active_lanes and explicit.get(w) == WarpRoleState.IDLE
         ]
         act_w = [w for w in role_warps if w in active_lanes]
+
         if not act_w:
             if miss_w and not unobs_w:
                 per_role[role_name] = _role_row("F", miss_w, warnings=["missing_warps"])
@@ -283,6 +299,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
                     "F", lanes_sub, unobserved=is_u, warnings=[f"{tag}_warps"]
                 )
         role_warps = act_w
+
         role_seg_count = int(np.isin(w_lanes, role_warps).sum())
         role_epw = (
             round(sum(lane_events[w] for w in role_warps) / role_seg_count, 2)
@@ -291,9 +308,11 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
         )
         role_set = set(role_warps)
         role_phases = [p for p in phase_stats if p["count"] > 0 and set(p["exec_lanes"]) & role_set]
+
         active_role_names.append(role_name)
         role_repeated = max((lane_max_ep[w] for w in role_warps), default=0.0) > 2.0
         role_wait = any(lane_has_wait[w] for w in role_warps)
+
         # Evaluate exclusive self% strictly on this role's executing lanes.
         role_entries: list[tuple[dict[str, Any], float, bool]] = []
         for p in role_phases:
@@ -306,6 +325,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             (p, pct) for p, pct, _ in role_entries
         ]
         dom_entry = max(leaf_entries, key=lambda item: item[1], default=None)
+
         role_warnings: list[str] = []
         score = 100
         if role_epw <= 2.0 and not role_repeated:
@@ -341,7 +361,9 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             has_wait=role_wait,
             warnings=role_warnings,
         )
+
     signals: list[dict[str, Any]] = []
+
     def _sig(kind: str, severity: str, message: str, **measured: Any) -> None:
         signals.append(
             {"kind": kind, "severity": severity, "message": message, "measured": measured}
