@@ -1316,9 +1316,16 @@ class _Call:
         self.failed: tuple[Check, ...] = ()
         self.flagged = 0
         self.busiest_warp_records = 0
+        self._cu_maps_used: dict[str, dict[int, int]] = {}
         self.collector_program: dict[str, str | None] | None = None
         self.hardware_measured: dict[str, Any] = {}
         self.figure_meta: dict[str, Any] = {}
+        self.figure_next = FIGURE_NEXT
+        self._power_box: dict[str, Any] = {"data": None, "why": "not available: run 6 did not run"}
+        self.run_env: Mapping[str, str] = {}
+        self._timed_hardware = HardwareMode.OFF
+        self._timer_calibration: Any = None
+        self._timer_calibration_looked = False
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -1788,14 +1795,28 @@ class _Call:
             else:
                 prefix = capture.command_prefix(platform, mode, False, out_dir)
         elif traced:
-            prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir)
+            # A collector may retain the first session's metric configuration.
+            # The backend decides whether a trace-only pass needs those flags.
+            trace_mode = self._timed_hardware if plan.record_call is None else HardwareMode.OFF
+            prefix = capture.command_prefix(platform, trace_mode, True, out_dir)
         else:
             prefix = []
         raw_dir = out_dir / capture.RAW_DIR
         sudo_cleanup = mode == HardwareMode.SUDO
         entered_read = False
+        sample_power = plan.record_call == RECORD_CALL and (traced or mode != HardwareMode.OFF)
+        if plan.record_call == RECORD_CALL and not sample_power:
+            self._power_box = {"data": None, "why": "not collected: trace and hardware off"}
         try:
-            outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+            if sample_power:
+                vendor = vendor_of(platform)
+                with _power_capture(
+                    vendor, _power_scope(vendor, spec.env, mode), platform
+                ) as power:
+                    outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+                self._power_box = power
+            else:
+                outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
             self._keep(out_dir / "run.log", f"{name}.log")
 
             data = None
@@ -1863,6 +1884,95 @@ class _Call:
         }
         return processes, data
 
+    def _measure_timer_calibration(self, platform: Platform | None) -> Any:
+        """This machine's cross-domain calibration, measured once per call.
+
+        Only a platform declaring more than one timer domain needs it. The vendor's probe
+        runs on this machine once per target card, inside this call's isolated working
+        directory, and answers per GPU UUID; when it cannot complete, the answer is None
+        (uncalibrated) and the decoder refuses a unified cross-domain timeline -- the
+        offsets are never guessed from the records, nor taken from another card.
+        """
+        if platform is None or len(platform.timer_domains) < 2:
+            return None
+        if not self._timer_calibration_looked:
+            self._timer_calibration_looked = True
+            calibrate = getattr(vendor_of(platform), "calibrate_timer_domains", None)
+            if callable(calibrate):
+                try:
+                    self._timer_calibration = calibrate(
+                        platform, self.run_env, work_dir=self.work
+                    )
+                except Exception as error:  # noqa: BLE001 - uncalibrated, never guessed
+                    self.notices.append(
+                        f"cross-domain timer calibration did not complete "
+                        f"({type(error).__name__}): a unified cross-domain timeline "
+                        "will be refused if the records span domains"
+                    )
+        return self._timer_calibration
+
+    def _decode_recording_run(
+        self,
+        run6,
+        final,
+        plan,
+        mangled: str,
+        probe: ProbeSpec,
+        why: str | None,
+        *,
+        first_only: bool,
+        marked_calls: int,
+        recorded_offset: int | None,
+        platform: Platform | None,
+    ) -> tuple[dict[str, Any], dict[str, tuple[int, int]], dict[str, tuple[Any, dict[str, Any]]]]:
+        """Decode one recording run into its timelines, recorded windows and hardware rows.
+
+        The first capture and the low-frequency retry read exactly these three things in
+        this order, so one path serves both and they cannot drift apart.
+        """
+        timer_hz = platform.timer_hz if platform is not None else 1_000_000_000
+        domains = tuple(d.units for d in platform.timer_domains) if platform is not None else ()
+        calibration = self._measure_timer_calibration(platform)
+        uuids = [
+            _norm_uuid((p.result.get("device") or {}).get("uuid")) for p in run6[0].values()
+        ]
+        single_card = _proves_one_card(uuids)
+        timelines = {}
+        for gpu, p in run6[0].items():
+            # Each GPU is decoded with the offsets measured on ITS OWN card: a card the
+            # measurement does not cover gets None, and the decoder refuses its
+            # cross-domain timeline rather than borrowing another card's zeros.
+            card = _bound_calibration(
+                calibration, (p.result.get("device") or {}).get("uuid"), single_card=single_card
+            )
+            timelines[gpu] = decode.read_timeline(
+                p.directory / RECORDS, final, plan, timer_hz=timer_hz, timer_domains=domains,
+                timer_domain_offsets_ticks=dict(card.offsets_ticks) if card is not None else None,
+                timer_domain_uncertainty_ns=card.uncertainty_ns if card is not None else None,
+            )
+        self._cu_maps_used = _stable_cu_rows(timelines, run6[0], platform)
+        windows = _resolve_recorded_windows(
+            run6,
+            mangled,
+            timelines,
+            probe,
+            marked_calls=marked_calls,
+            recorded_offset=recorded_offset,
+        )
+        rows = self._hardware(
+            run6,
+            mangled,
+            timelines,
+            probe,
+            why,
+            first_only=first_only,
+            marked_calls=marked_calls,
+            recorded_offset=recorded_offset,
+            windows=windows,
+            platform=platform,
+        )
+        return timelines, windows, rows
+
     def _hardware(
         self,
         run6,
@@ -1874,6 +1984,8 @@ class _Call:
         first_only: bool = False,
         marked_calls: int = 1,
         recorded_offset: int | None = None,
+        windows: Mapping[str, tuple[int, int]] | None = None,
+        platform: Platform | None = None,
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
         """Align hardware curves to each GPU's timeline and build summary hardware blocks."""
         processes, data = run6
@@ -1889,53 +2001,57 @@ class _Call:
                 rows[gpu] = (None, {"available": False, "why": why_here, "not_collected": True})
             return rows
 
-        indices: dict[str, int | None] = {}
-        for gpu in timelines:
-            result = processes[gpu].result
-            uuid = _norm_uuid((result.get("device") or {}).get("uuid"))
-            index = next(
-                (i for i, u in hw.uuids.items() if uuid and _norm_uuid(u).endswith(uuid)),
-                None,
+        indices = _match_hardware_indices(processes, timelines, hw)
+        sampled_gpus = {g for g, idx in indices.items() if idx in hw.samples}
+        resolved_wins = (
+            windows
+            if windows is not None
+            else _resolve_recorded_windows(
+                run6,
+                mangled,
+                timelines,
+                probe,
+                marked_calls=marked_calls,
+                recorded_offset=recorded_offset,
+                only_gpus=sampled_gpus,
             )
-            if (
-                index is None
-                and len(timelines) == 1
-                and len(hw.samples) == 1
-                and (not uuid or not any(_norm_uuid(u) for u in hw.uuids.values()))
-            ):
-                index = next(iter(hw.samples))
-            indices[gpu] = index
+        )
+        ref_cols = (
+            frozenset(c.name for c in platform.curves if getattr(c, "reference", False))
+            | frozenset(getattr(vendor_of(platform), "reference_curves", ()) or ())
+            if platform is not None
+            else frozenset()
+        )
         matched: dict[str, tuple[Any, dict[str, Any]]] = {}
         for gpu, timeline in timelines.items():
             index = indices[gpu]
             if index not in hw.samples:
                 continue
-            result = processes[gpu].result
-            windows = capture.profiled_windows(data, mangled, int(result["pid"]))
-            launch = probe.launch or 0
-            if marked_calls <= 1:
-                window = windows[launch] if 0 <= launch < len(windows) else None
-            else:
-                offset = (marked_calls - 1) if recorded_offset is None else recorded_offset
-                expected_per_call = _expected_launches_per_call(timeline)
-                if expected_per_call is not None:
-                    if (
-                        len(windows) == marked_calls * expected_per_call
-                        and 0 <= launch < expected_per_call
-                        and 0 <= offset < marked_calls
-                    ):
-                        window = windows[offset * expected_per_call + launch]
-                    else:
-                        window = None
-                elif len(windows) >= marked_calls and len(windows) % marked_calls == 0:
-                    per_call = len(windows) // marked_calls
-                    if 0 <= launch < per_call and 0 <= offset < marked_calls:
-                        window = windows[offset * per_call + launch]
-                    else:
-                        window = None
-                else:
-                    window = None
-            aligned, block = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
+            window = resolved_wins.get(gpu)
+            s_arr = hw.samples[index]
+            s_names = set(getattr(getattr(s_arr, "dtype", None), "names", None) or ())
+            s_refs = ref_cols & s_names
+            kw = {"reference_columns": s_refs} if s_refs else {}
+            # Only identity-carrying samples (per-dispatch aggregates) can be bound to a
+            # process; a plain sampled series has no pid column to filter on.
+            if "pid" in s_names:
+                proc = processes.get(gpu)
+                raw_pid = (proc.result if proc is not None else {}).get("pid")
+                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                    kw["dispatch_pid"] = raw_pid
+            if getattr(hw, "resolution", "time_series") == "per_dispatch":
+                kw["resolution"] = "per_dispatch"
+                proc = processes.get(gpu)
+                raw_pid = (proc.result if proc is not None else {}).get("pid")
+                pid = (
+                    int(raw_pid)
+                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
+                    else None
+                )
+                kw["dispatch_identity"] = _dispatch_identity(data, pid, window)
+            if isinstance(hw.frequency_hz, int) and hw.frequency_hz > 0:
+                kw["requested_frequency_hz"] = hw.frequency_hz
+            aligned, block = decode.align_hardware(timeline, window, s_arr, hw.source, **kw)
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
             elif _all_curves_empty(block):
@@ -1966,6 +2082,147 @@ class _Call:
                 }
                 rows[gpu] = (None, found | {"not_collected": True})
         return rows
+
+    def _power(
+        self, run6, power_box: Mapping[str, Any], timelines, mangled: str, probe: ProbeSpec, *,
+        marked_calls: int = 1, recorded_offset: int | None = None,
+        windows: Mapping[str, tuple[int, int]] | None = None,
+    ) -> tuple[dict[str, tuple[Any, dict[str, Any]]], dict[str, Any], dict[str, Any] | None]:
+        """Align board-power samples per GPU; optional failures degrade cleanly."""
+        summary: dict[str, Any] = {
+            "available": False, "source": None, "sample_interval_s": None,
+            "stage": "run6", "gpus": {}, "raw_file": None,
+        }
+        try:
+            processes, data = run6
+            pdata = power_box.get("data")
+            if pdata is None:
+                why = str(power_box.get("why") or "not available: no board power samples collected")
+                summary["why"] = why
+                empty = {g: (None, {"available": False, "why": why}) for g in timelines}
+                return empty, summary, None
+            mono = getattr(data, "session_start_mono_ns", None)
+            unix = getattr(data, "session_start_unix_ns", None)
+            raw_cwin = getattr(pdata, "capture_window_mono_ns", None)
+            cap_win = (int(raw_cwin[0]), int(raw_cwin[1])) if raw_cwin is not None else None
+            complete = bool(getattr(pdata, "complete", True))
+            trunc_set = getattr(pdata, "truncated_uuids", frozenset())
+            err_msg = getattr(pdata, "error", None)
+            iv = pdata.interval_s
+            safe_iv = (
+                float(iv)
+                if isinstance(iv, (int, float)) and math.isfinite(iv) and iv > 0 else None
+            )
+            summary.update(
+                source=pdata.source, sample_interval_s=safe_iv,
+                sampling_complete=complete, thread_error=err_msg,
+                collector_session_start_mono_ns=mono, collector_session_start_unix_ns=unix,
+                capture_window_mono_ns=list(cap_win) if cap_win is not None else None,
+                sensor_note=pdata.note,
+            )
+            resolved_wins = (
+                windows
+                if windows is not None
+                else _resolve_recorded_windows(
+                    run6,
+                    mangled,
+                    timelines,
+                    probe,
+                    marked_calls=marked_calls,
+                    recorded_offset=recorded_offset,
+                )
+            )
+            rows, matched = {}, {}
+            for gpu, timeline in timelines.items():
+                try:
+                    res = processes[gpu].result if gpu in processes else {}
+                    dev_info = res.get("device") or {}
+                    raw_uuid = dev_info.get("uuid")
+                    uuid = _norm_uuid(raw_uuid)
+                    key = next((k for k in pdata.samples if uuid and _norm_uuid(k) == uuid), None)
+                    if key is None:
+                        why = "no power curve: GPU UUID missing or unmatched in power samples"
+                        aligned = None
+                        block = {"available": False, "gpu_uuid": raw_uuid, "why": why}
+                    else:
+                        matched[key] = pdata.samples[key]
+                        win = resolved_wins.get(gpu)
+                        src_u = pdata.sources.get(key) or pdata.source
+                        ref_u = pdata.min_refresh_by_uuid.get(key)
+                        aligned, block = decode.align_power(
+                            timeline, win, pdata.samples[key], source=src_u,
+                            interval_s=pdata.interval_s, session_start_mono_ns=mono,
+                            session_start_unix_ns=unix, min_refresh_ns=ref_u,
+                            capture_window_mono_ns=cap_win,
+                            sampling_complete=complete, truncated=(key in trunc_set),
+                            sampling_error=err_msg, gpu_uuid=key,
+                            sensor_kind=pdata.sensor_kinds.get(key),
+                        )
+                except Exception as gpu_err:  # noqa: BLE001
+                    aligned = None
+                    block = {
+                        "available": False,
+                        "why": f"power alignment failed: {type(gpu_err).__name__}: {gpu_err}",
+                    }
+                rows[gpu] = (aligned, block)
+                summary["gpus"][gpu] = {
+                    k: v for k, v in block.items() if not str(k).startswith("_")
+                }
+            summary["available"] = any(a is not None for a, _ in rows.values())
+            if not matched:
+                return rows, summary, None
+            devs = []
+            for k, arr in matched.items():
+                dnames = set(arr.dtype.names or ())
+                devs.append({
+                    "gpu_uuid": k, "gpu_name": pdata.names.get(k),
+                    "source": pdata.sources.get(k) or pdata.source,
+                    "sensor_kind": pdata.sensor_kinds.get(k),
+                    "min_refresh_ns": pdata.min_refresh_by_uuid.get(k),
+                    "truncated": k in trunc_set, "sample_count": len(arr),
+                    "fields": list(arr.dtype.names or ()),
+                    "samples": [
+                        {
+                            "mono_ns": int(r["mono_ns"]), "unix_ns": int(r["unix_ns"]),
+                            "query_ns": int(r["query_ns"]) if "query_ns" in dnames else None,
+                            "sensor_ts_us": (
+                                int(r["sensor_ts_us"]) if "sensor_ts_us" in dnames else None
+                            ),
+                            "power_w": float(r["power_w"]) if math.isfinite(r["power_w"]) else None,
+                            "power_limit_w": (
+                                float(r["power_limit_w"])
+                                if "power_limit_w" in dnames and math.isfinite(r["power_limit_w"])
+                                else None
+                            ),
+                            "limit_code": int(r["limit_code"]) if "limit_code" in dnames else None,
+                            "sensor_code": (
+                                int(r["sensor_code"]) if "sensor_code" in dnames else None
+                            ),
+                        }
+                        for r in arr
+                    ],
+                })
+            clk = {"session_start_mono_ns": mono, "session_start_unix_ns": unix}
+            payload = {
+                "schema": 1, "power_protocol_version": 1,
+                "source": pdata.source, "sample_interval_s": safe_iv,
+                "stage": "run6", "sampling_complete": complete, "thread_error": err_msg,
+                "capture_window_mono_ns": list(cap_win) if cap_win is not None else None,
+                "max_query_ns": decode.POWER_MAX_QUERY_NS,
+                "align_limit_pct": decode.ALIGN_LIMIT_PCT,
+                "sensor_note": pdata.note, "host": socket.gethostname(),
+                "collector_clock": clk, "devices": devs, "gpus": summary["gpus"],
+            }
+            return rows, summary, payload
+        except Exception as error:  # noqa: BLE001
+            why = f"not available: {type(error).__name__}: {error}"
+            empty = {g: (None, {"available": False, "why": why}) for g in timelines}
+            err_summary: dict[str, Any] = {
+                "available": False, "source": None, "sample_interval_s": None,
+                "stage": "run6", "raw_file": None, "why": why,
+                "gpus": {g: {"available": False, "why": why} for g in timelines},
+            }
+            return empty, err_summary, None
 
     def _keep(self, log: Path, name: str) -> None:
         if log.exists():
@@ -2025,6 +2282,7 @@ class _Call:
         figure_meta: Mapping[str, Any] | None = None,
         spill: Mapping[str, Any] | None = None,
         gpu_summaries: Mapping[str, Mapping[str, Any]] | None = None,
+        power_summary: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
@@ -2065,12 +2323,21 @@ class _Call:
             }
             process = run6_processes.get(gpu)
             row["device"] = process.result.get("device") if process else None
+            if gpu in self._cu_maps_used:
+                # Seal the complete physical_id -> display_row map this call used, so a
+                # re-export on any machine reads it back here instead of a local cache.
+                row["cu_rows"] = {
+                    str(k): v for k, v in sorted(self._cu_maps_used[gpu].items())
+                }
             row["hardware"] = {
                 k: v for k, v in block.items() if k != "not_collected" and not k.startswith("_")
             }
+            ordering = timelines[gpu].cross_domain_ordering
+            if ordering is not None:
+                row["cross_domain_ordering"] = ordering
             per_gpu.append(row)
         check_part = {r.check.value: r.summary for r in results}
-        for p in (p for p in extra if p.check != Check.ENVIRONMENT):
+        for p in (p for p in extra if p.check not in _NON_LAUNCH_CHECKS):
             check_part.setdefault("launches", {"pass": False, "problems": []})
             check_part["launches"]["problems"].append(p.what)
         cards, by_run, timing_moved, other_moved = _gpus_used({n: r[0] for n, r in runs.items()})
@@ -2102,9 +2369,15 @@ class _Call:
                     zoom_reason = figure_meta.get("zoom_reason")
                     if zoom_reason:
                         shown_in_figure["zoom_reason"] = str(zoom_reason)
+            panel_b = figure_meta.get("panel_b")
+            if isinstance(panel_b, Mapping):
+                shown_in_figure["panel_b"] = dict(panel_b)
             panel_c = figure_meta.get("panel_c")
             if isinstance(panel_c, Mapping):
                 shown_in_figure["panel_c"] = dict(panel_c)
+            panel_gpus = figure_meta.get("panel_gpus")
+            if isinstance(panel_gpus, Mapping):
+                shown_in_figure["panel_gpus"] = dict(panel_gpus)
             if "panel_d" in figure_meta:
                 panel_d = figure_meta.get("panel_d")
                 if isinstance(panel_d, Mapping):
@@ -2127,6 +2400,32 @@ class _Call:
                             shown_in_figure["zoom_reason"] = str(pd_reason)
                 elif panel_d is None:
                     shown_in_figure["panel_d"] = None
+        calibration = self._measure_timer_calibration(platform)
+        target_uuids = [c.get("uuid") for c in cards]
+        offsets_view, uncertainty_view, source_view = _calibration_single_view(
+            calibration, target_uuids
+        )
+        by_uuid = dict(getattr(calibration, "by_uuid", None) or {})
+        if not by_uuid and calibration is not None and _proves_one_card(target_uuids):
+            # A backend that measured one card without naming it: the call positively
+            # proved one physical card, so the artifact still records it per UUID.
+            by_uuid = {str(cards[0]["uuid"]): calibration}
+        calibration_payload = {
+            str(uuid): {
+                "offsets_ticks": {str(d): int(o) for d, o in card.offsets_ticks.items()},
+                "uncertainty_ns": int(card.uncertainty_ns),
+                "source": card.source,
+                "representative_units": [int(u) for u in card.representative_units],
+            }
+            for uuid, card in by_uuid.items()
+        }
+        ordering_bound = max(
+            (
+                r["cross_domain_ordering"]["cross_domain_ordering_uncertainty_ns"]
+                for r in per_gpu if "cross_domain_ordering" in r
+            ),
+            default=None,
+        )
         primary_row = next(
             (r for r in per_gpu if r["gpu"] == shown_gpu), per_gpu[0] if per_gpu else None
         )
@@ -2163,6 +2462,15 @@ class _Call:
             "env": {
                 "device": platform.name,
                 "sm_count": platform.compute_units,
+                "timer_hz": platform.timer_hz,
+                "timer_domains": [list(d.units) for d in platform.timer_domains],
+                "timer_domain_offsets_ticks": (
+                    {str(d): int(o) for d, o in offsets_view.items()}
+                    if offsets_view is not None else None
+                ),
+                "timer_domain_uncertainty_ns": uncertainty_view,
+                "timer_domain_calibration_source": source_view,
+                "cross_domain_ordering_uncertainty_ns": ordering_bound,
                 "gpus_used": cards,
                 "gpus_by_run": by_run,
                 "weaveprof": _engine_version(),
@@ -2173,10 +2481,12 @@ class _Call:
             },
             "time": time_part,
             "per_gpu": per_gpu,
+            **({"calibration_by_uuid": calibration_payload} if calibration_payload else {}),
             "checks": check_part,
             "flags": list(flags),
             **({"spill": dict(spill)} if spill is not None else {}),
             **({"diagnostic_quality": diag_quality} if diag_quality is not None else {}),
+            **({"power": dict(power_summary)} if power_summary is not None else {}),
             "not_done": list(NOT_DONE),
             "notices": self.notices,
             "inputs": {

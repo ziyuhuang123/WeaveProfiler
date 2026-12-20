@@ -691,7 +691,7 @@ def test_a_bad_probe_json_is_reported_and_the_default_directory_used(call):
 def test_the_engines_own_failure_is_code_3_never_raised(call, monkeypatch):
     source, inputs, out, _ = call
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
@@ -729,7 +729,7 @@ def test_an_unexpected_error_says_the_error_and_claims_nothing_about_whose_fault
     fixed when that sentence is absent."""
     source, inputs, out, _ = call
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
     # Not `Impossible` any more: a bound the engine proves is reported by the step that
@@ -750,7 +750,7 @@ def test_an_unexpected_error_says_where_what_the_call_produced_is(call, monkeypa
     directory is still there when anyone reads this, so `next` can send them to it."""
     source, inputs, out, _ = call
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
@@ -930,7 +930,7 @@ def test_the_engines_own_error_text_is_masked_too(call, monkeypatch):
     value = "an0ther-s3cret-value"
     monkeypatch.setenv("OTHER_TOKEN", value)
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError(f"could not open {value}")
 
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
@@ -1437,7 +1437,7 @@ def test_hardware_alignment_matches_by_uuid_without_leaking_across_gpus(monkeypa
     multi-GPU runs or explicit UUID mismatches report missing metrics instead."""
     monkeypatch.setattr(pipeline.capture, "profiled_windows", lambda *a: [(10, 30)])
     monkeypatch.setattr(
-        pipeline.decode, "align_hardware", lambda timeline, window, samples, src: (samples, {})
+        pipeline.decode, "align_hardware", lambda tl, win, samples, src, **kw: (samples, {})
     )
     probe = SimpleNamespace(launch=0)
 
@@ -1448,7 +1448,10 @@ def test_hardware_alignment_matches_by_uuid_without_leaking_across_gpus(monkeypa
             str(i): SimpleNamespace(result={"pid": 11 + i, "device": {"uuid": u}})
             for i, u in enumerate(uuids_by_proc)
         }
-        hw = SimpleNamespace(uuids=hw_uuids, samples={0: "samples-A"}, source="mock")
+        hw = SimpleNamespace(
+            uuids=hw_uuids, samples={0: "samples-A"}, source="mock",
+            frequency_hz=50000, resolution="time_series",
+        )
         return fake_call._hardware(
             (procs, SimpleNamespace(hardware=hw)),
             "k",
@@ -2513,7 +2516,7 @@ def test_h20_p0_1_dual_mark_window_selection_and_shortest_display_gpu(call, tmp_
             mp.setattr(
                 pipeline.decode,
                 "align_hardware",
-                lambda tl, win, samples, src: (
+                lambda tl, win, samples, src, **kw: (
                     seen_windows.append(win),
                     (samples, {"available": True})
                     if win is not None
@@ -2618,8 +2621,8 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
             (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
         return outcome
 
-    def spy_read_timeline(path, final, plan_arg):
-        tl = real_read_timeline(path, final, plan_arg)
+    def spy_read_timeline(path, final, plan_arg, **kwargs):
+        tl = real_read_timeline(path, final, plan_arg, **kwargs)
         ordinal = str(json.loads((path.parent / "result.json").read_text())["device"]["ordinal"])
         if ordinal == "0":
             # Stretch GPU 0's recorded warp end to 4000 ns (GPU 1 stays at 2010 ns).
@@ -2738,7 +2741,7 @@ def test_h20_p0_1_boundary_guards_launches_unaligned_shortest_and_inverted_timel
             mp.setattr(
                 pipeline.decode,
                 "align_hardware",
-                lambda _tl, win, samples, src: (
+                lambda _tl, win, samples, src, **kw: (
                     seen_windows.append(win),
                     (samples, {"available": True})
                     if win is not None
@@ -3333,6 +3336,9 @@ def test_profile_forwards_observed_mangled_symbols_to_compiled_kernel_disambigua
 
     class FakeVendor:
         name = "nvidia"
+
+        def power_scope(self, env=None, *, wide=False):
+            return dict(env or {})
 
         def read_binaries(self, files):
             path = files[0]
@@ -3949,8 +3955,8 @@ def test_hardware_env_failures_unified_across_first_only_and_low_confidence(call
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         return _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
 
-    def low_conf_align(timeline, window_ns, samples, hw_source):
-        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+    def low_conf_align(timeline, window_ns, samples, hw_source, **kw):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source, **kw)
         block["alignment_confidence"] = "low"
         block["alignment_error_pct"] = 1.4
         return aligned, block
@@ -4042,8 +4048,8 @@ def test_hardware_empty_and_all_nan_trigger_retry_and_env_failure(call, monkeypa
         freq = 10000 if "lowfreq" in out_dir.name else 50000
         return _make_hw_capture(procs, freq, in_window=True, sampled_indices={0})
 
-    def all_nan_align(timeline, window_ns, samples, hw_source):
-        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+    def all_nan_align(timeline, window_ns, samples, hw_source, **kw):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source, **kw)
         block["curves"] = {k: None for k in (block.get("curves") or {"sm_active": None})}
         block["alignment_error_pct"] = 0.0
         return aligned, block
@@ -4195,8 +4201,8 @@ def test_draw_forwards_hardware_alignment_note_on_low_confidence(call, monkeypat
         procs = [(r["pid"], r["device"]["uuid"]) for r in loaded]
         return _make_hw_capture(procs, 50000, in_window=True, sampled_indices={0})
 
-    def low_conf_align(timeline, window_ns, samples, hw_source):
-        aligned, block = real_align(timeline, window_ns, samples, hw_source)
+    def low_conf_align(timeline, window_ns, samples, hw_source, **kw):
+        aligned, block = real_align(timeline, window_ns, samples, hw_source, **kw)
         block["alignment_confidence"] = "low"
         block["alignment_error_pct"] = 1.101
         return aligned, block
