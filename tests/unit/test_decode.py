@@ -149,6 +149,170 @@ def test_times_are_nanoseconds_on_each_warps_own_line():
     assert t.out_of_order == 0 and set(t.unpaired.values()) == {0}
 
 
+def test_the_wall_timers_tick_rate_scales_every_time_to_nanoseconds(tmp_path):
+    """The anchors count the device's wall timer, not nanoseconds: a timer slower than
+    1 GHz makes every decoded time longer than its tick count, by exactly 1e9/timer_hz.
+    The default (1 GHz) leaves a one-tick-per-nanosecond device untouched."""
+    from weaveprof.frontends.base import RecorderConstants
+
+    buf = make(
+        {0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200,
+             "records": [(110, A, 0), (130, A_, 0)]}},
+        1,
+    )
+    ns = decode.timeline_of(buf, 1, PLAN)
+    half = decode.timeline_of(buf, 1, PLAN, timer_hz=500_000_000)
+    assert list(ns.warps["end"]) == [100.0]  # 100 ticks of 1 ns
+    assert list(half.warps["end"]) == [200.0]  # the same 100 ticks of 2 ns
+    a_ns, a_half = ns.spans["/regions/0"], half.spans["/regions/0"]
+    assert list(a_half["start"]) == [2 * s for s in a_ns["start"]]
+    assert list(a_half["end"]) == [2 * e for e in a_ns["end"]]
+    assert list(half.warps["rate"]) == [2 * r for r in ns.warps["rate"]]
+    assert list(half.warps["start"]) == list(ns.warps["start"]) == [0.0]
+
+    path = tmp_path / "records.bin"
+    payload = buf.records.tobytes()
+    path.write_bytes(payload.ljust(records.buffer_bytes(K, 1), b"\0"))
+    constants = RecorderConstants(False, 1, 0, K, 1)
+    from_file = decode.read_timeline(path, constants, PLAN, timer_hz=500_000_000)
+    assert list(from_file.warps["end"]) == [200.0]
+
+    # 866666667 Hz is 15/13 ns a tick to within a part in 1e9.
+    slower = decode.timeline_of(buf, 1, PLAN, timer_hz=866_666_667)
+    assert slower.warps["end"][0] == pytest.approx(100.0 * 15 / 13, rel=1e-8)
+
+
+def _serial_domains(epoch: int = 1000):
+    """Domain A works [0,100] and domain B [200,300] in real time; domain B's wall timer
+    reads a constant +5000 ticks. The scheduling gap of 200 ticks is real kernel time."""
+    return make(
+        {
+            0: {"t0": epoch, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, A, 0), (130, A_, 0)]},
+            1: {"t0": epoch + 200 + 5000, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(110, A, 0), (130, A_, 0)]},
+        },
+        2,
+    )
+
+
+def test_calibrated_cross_domain_offsets_preserve_the_serial_scheduling():
+    """P0-1: with the calibrated offset of domain B (+5000 ticks), the decode recovers
+    exactly [0,100] and [200,300] -- total span 300, the 200-tick scheduling delay kept."""
+    buf = _serial_domains()
+    domains = ((0,), (20,))
+    fixed = decode.timeline_of(
+        buf, 1, PLAN, timer_domains=domains, timer_domain_offsets_ticks={0: 0, 1: 5000}
+    )
+    assert list(fixed.warps["start"]) == [0.0, 200.0]
+    assert list(fixed.warps["end"]) == [100.0, 300.0]
+    assert list(fixed.spans["/regions/0"]["start"]) == [10.0, 210.0]
+    assert list(fixed.spans["/regions/0"]["end"]) == [30.0, 230.0]
+    # Each warp's own line is untouched: the offset is a constant of its domain's timer.
+    assert list(fixed.warps["rate"]) == [1.0, 1.0]
+    # The tick rate and the calibrated offsets compose: 300 ticks at 500 MHz are 600 ns.
+    both = decode.timeline_of(
+        buf, 1, PLAN, timer_hz=500_000_000, timer_domains=domains,
+        timer_domain_offsets_ticks={0: 0, 1: 5000},
+    )
+    assert list(both.warps["start"]) == [0.0, 400.0]
+    assert list(both.warps["end"]) == [200.0, 600.0]
+
+
+def test_the_offset_subtraction_stays_exact_at_epoch_magnitude():
+    """Anchors count ticks since an epoch (~1.8e18): the domain offset and the global
+    origin are subtracted as integers, or a float64 would round the 200-tick gap away."""
+    epoch = 1_800_000_000_000_000_000
+    fixed = decode.timeline_of(
+        _serial_domains(epoch), 1, PLAN, timer_domains=((0,), (20,)),
+        timer_domain_offsets_ticks={0: 0, 1: 5000},
+    )
+    assert list(fixed.warps["start"]) == [0.0, 200.0]
+    assert list(fixed.warps["end"]) == [100.0, 300.0]
+
+
+def test_uncalibrated_cross_domain_activity_is_refused_not_fabricated():
+    """P0-1: without calibrated offsets covering every active domain, the unified
+    timeline is refused -- never zeroed per domain into fake concurrency."""
+    buf = _serial_domains()
+    domains = ((0,), (20,))
+    with pytest.raises(decode.Uncalibrated, match="no calibrated cross-domain offsets"):
+        decode.timeline_of(buf, 1, PLAN, timer_domains=domains)
+    with pytest.raises(decode.Uncalibrated, match=r"domains \[1\] have no calibrated offset"):
+        decode.timeline_of(buf, 1, PLAN, timer_domains=domains, timer_domain_offsets_ticks={0: 0})
+    # The refusal carries a user-facing problem: calibration is the machine's job.
+    try:
+        decode.timeline_of(buf, 1, PLAN, timer_domains=domains)
+    except decode.Uncalibrated as error:
+        problem = error.problem()
+        assert problem.who == "user" and problem.measured["domains"] == [0, 1]
+        assert error.next
+
+
+def test_a_single_active_domain_needs_no_offsets():
+    """All activity in one declared domain (or no domains at all) decodes with the plain
+    global earliest entry; the reference offset must be 0 when domain 0 is active."""
+    buf = _serial_domains()
+    alone = make(
+        {0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+             "records": [(110, A, 0), (130, A_, 0)]}},
+        1,
+    )
+    for kwargs in ({}, {"timer_domains": ((0,), (20,))}):
+        tl = decode.timeline_of(alone, 1, PLAN, **kwargs)
+        assert list(tl.warps["start"]) == [0.0] and list(tl.warps["end"]) == [100.0]
+    with pytest.raises(decode.Uncalibrated, match="reference"):
+        decode.timeline_of(
+            buf, 1, PLAN, timer_domains=((0,), (20,)),
+            timer_domain_offsets_ticks={0: 7, 1: 5000},
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"timer_hz": 0}, "timer_hz"),
+        ({"timer_hz": -1}, "timer_hz"),
+        ({"timer_hz": True}, "timer_hz"),
+        ({"timer_hz": 1.5}, "timer_hz"),
+        ({"timer_domains": ((), (20,))}, "declares no units"),
+        ({"timer_domains": ((0, 20), (20,))}, "belongs to timer domains"),
+        ({"timer_domains": ((0, 0),)}, "belongs to timer domains"),
+        ({"timer_domains": ((0,), (7,))}, "no declared timer domain"),
+        ({"timer_domain_uncertainty_ns": -1}, "uncertainty"),
+    ],
+)
+def test_invalid_timer_declarations_are_refused(kwargs, match):
+    """P1-3: a non-positive rate, an empty or overlapping domain, an unassigned observed
+    unit, or a negative uncertainty bound refuses the decode with a clear sentence."""
+    buf = _serial_domains()  # observes sm 0 and sm 20
+    with pytest.raises(decode.Uncalibrated, match=match):
+        decode.timeline_of(buf, 1, PLAN, **kwargs)
+
+
+def test_non_integer_offsets_and_negative_offsets_are_handled_exactly():
+    """Offsets are integer tick constants (negative ones too); a non-integer is refused."""
+    buf = make(
+        {
+            0: {"t0": 6000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, A, 0), (130, A_, 0)]},
+            1: {"t0": 1200, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(110, A, 0), (130, A_, 0)]},
+        },
+        2,
+    )
+    fixed = decode.timeline_of(
+        buf, 1, PLAN, timer_domains=((0,), (20,)), timer_domain_offsets_ticks={0: 0, 1: -5000}
+    )
+    # Domain B reads 5000 ticks early: adjusted entries 6000 and 6200 -> [0, 200].
+    assert list(fixed.warps["start"]) == [0.0, 200.0]
+    with pytest.raises(decode.Uncalibrated, match="not an integer"):
+        decode.timeline_of(
+            buf, 1, PLAN, timer_domains=((0,), (20,)),
+            timer_domain_offsets_ticks={0: 0, 1: 5000.0},
+        )
+
+
 def test_a_region_inside_another_knows_its_parent():
     t = decode.timeline_of(two_warps(), 2, PLAN)
     (b,) = t.spans["/regions/1"]
@@ -2181,3 +2345,35 @@ def test_per_warp_multi_issuer_async_in_flight_depth():
             decode.timeline_of(make(segs_c, wpc_c), wpc_c, PLAN), PLAN, PROBE, None
         )
         assert all(c["in_flight"] is None for c in s_c["async"][0]["consumers"])
+
+
+def test_align_hardware_reference_columns_do_not_mask_missing_sampled_metrics():
+    """Static reference columns (e.g. boost max clock) never count as dynamic sample coverage."""
+    tl = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(tl.warps["end"].max())
+    dt = np.dtype([
+        ("time", "<i8"),
+        ("tensor_active_pct", "<f8"),
+        ("sm_clock_mhz", "<f8"),
+        ("sm_clock_max_mhz", "<f8"),
+    ])
+    samples = np.zeros(4, dt)
+    samples["time"] = [0, last // 3, 2 * last // 3, last]
+    samples["tensor_active_pct"] = np.nan
+    samples["sm_clock_mhz"] = np.nan
+    samples["sm_clock_max_mhz"] = 1800.0
+
+    aligned, blk = decode.align_hardware(
+        tl, (0, last), samples, "hw", reference_columns=("sm_clock_max_mhz",)
+    )
+    assert aligned is None and blk["available"] is False
+    assert blk["not_collected"] is True and blk["samples_in_window"] == 4
+    assert blk["_reference_curves"] == ("sm_clock_max_mhz",)
+
+    # Once a real sampled column has at least one finite value in window, alignment succeeds.
+    samples["sm_clock_mhz"][1] = 1650.0
+    aligned_ok, blk_ok = decode.align_hardware(
+        tl, (0, last), samples, "hw", reference_columns=("sm_clock_max_mhz",)
+    )
+    assert aligned_ok is not None and blk_ok["available"] is True
+    assert blk_ok["curves"]["sm_clock_mhz"] == {"mean": 1650.0, "peak": 1650.0}

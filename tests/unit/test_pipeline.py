@@ -548,6 +548,171 @@ def test_asking_for_a_trace_from_a_call_that_kept_no_records_is_refused(call):
     assert not list(Path().glob("trace.gpu0*"))
 
 
+def _multi_domain_call(call, monkeypatch):
+    """The fixture's call, but the two warps land on SMs of two declared timer domains
+    (3 and 23) and the platform declares those domains. Warp 1's wall timer reads a
+    constant +10 ticks; its entry anchor is 10 ticks later in real time too."""
+    from weaveprof.platforms.base import TimerDomain
+
+    source, inputs, out, _ = call
+    program = PROGRAM.replace("(t0, 0x40000000, 3)", "(t0, 0x40000000, 3 + 20 * w)")
+    program = program.replace(
+        "(t0 + 2000, 0x08000000, 3)", "(t0 + 2000, 0x08000000, 3 + 20 * w)"
+    )
+    (inputs / "run_once.py").write_text(
+        program.replace("BEGIN", "1").replace("END", str(2 | records.TAG_END))
+    )
+    platform = platforms.load("h20").model_copy(update={
+        "timer_domains": (
+            TimerDomain(units=tuple(range(20))), TimerDomain(units=tuple(range(20, 40)))
+        ),
+    })
+    monkeypatch.setattr(
+        pipeline, "detect_platform",
+        lambda: Detection(platform=platform, why="test fixture", known=("H20",), gpus=()),
+    )
+    return source, inputs, out
+
+
+def test_multi_domain_records_without_calibration_stop_with_code_2(call, monkeypatch):
+    """P0-1: activity spans two declared domains and the machine offers no calibration:
+    the call stops (who=user), never fabricating a unified timeline."""
+    source, inputs, out = _multi_domain_call(call, monkeypatch)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.STOP
+    feedback = json.loads((out / "feedback.json").read_text())
+    (problem,) = feedback["problems"]
+    assert problem["who"] == "user"
+    assert "no calibrated cross-domain offsets" in problem["what"]
+    assert not (out / "summary.json").exists()
+
+
+def test_a_calibration_that_raises_is_uncalibrated_and_says_so(call, monkeypatch):
+    from weaveprof.platforms import nvidia
+
+    source, inputs, out = _multi_domain_call(call, monkeypatch)
+
+    def broken(self, platform, env=None, *, work_dir=None):
+        raise RuntimeError("the handshake probe could not run")
+
+    monkeypatch.setattr(nvidia.Nvidia, "calibrate_timer_domains", broken, raising=False)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.STOP
+    assert any("calibration did not complete" in note for note in result.notices)
+
+
+def test_calibrated_offsets_are_measured_once_recorded_and_reused_by_export(call, monkeypatch):
+    """P0-1: the vendor's calibration is asked once, its offsets and uncertainty are
+    recorded in summary.json's env, and the post-hoc trace export decodes with them."""
+    from weaveprof.platforms import nvidia
+    from weaveprof.platforms.base import TimerCalibration
+
+    source, inputs, out = _multi_domain_call(call, monkeypatch)
+    asked = []
+
+    def calibrate(self, platform, env=None, *, work_dir=None):
+        asked.append((dict(env or {}), work_dir))
+        return TimerCalibration({0: 0, 1: 10}, 5, "test handshake probe")
+
+    monkeypatch.setattr(nvidia.Nvidia, "calibrate_timer_domains", calibrate, raising=False)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.PASS, result.error
+    assert len(asked) == 1  # one measurement per call, reused by decode and summary
+    # P2-4: the probe is built and run in the call's own isolated working directory.
+    assert asked[0][1] is not None and Path(asked[0][1]).name.startswith("weaveprof-")
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["env"]["timer_domain_offsets_ticks"] == {"0": 0, "1": 10}
+    assert summary["env"]["timer_domain_uncertainty_ns"] == 5
+    assert summary["env"]["timer_domain_calibration_source"] == "test handshake probe"
+    assert summary["env"]["timer_domains"] == [list(range(20)), list(range(20, 40))]
+    # The measurement is persisted per GPU UUID, with its source, for the post-hoc export.
+    (card,) = summary["calibration_by_uuid"].values()
+    assert list(summary["calibration_by_uuid"]) == ["u0"]
+    assert card["offsets_ticks"] == {"0": 0, "1": 10}
+    assert card["uncertainty_ns"] == 5 and card["source"] == "test handshake probe"
+    # Both warps start together after the calibrated subtraction: the +10-tick constant
+    # is removed, and the timeline is the fixture's ordinary one.
+    assert summary["per_gpu"][0]["kernel_window_us"] == [0.0, 2.0]
+    (sm,) = summary["shown_in_figure"]["sm"][:1]
+    answer = pipeline.export_trace(out, 0, Selection((sm,), None), None)
+    made = Path(answer["path"])
+    try:
+        assert made.is_file() and made.parent != out
+    finally:
+        made.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        ({"timer_hz": 0}, "not a positive integer"),
+        ({"timer_hz": -5}, "not a positive integer"),
+        ({"timer_hz": "fast"}, "not a positive integer"),
+        ({"timer_domain_offsets_ticks": None}, "no calibrated cross-domain offsets"),
+        ({"timer_domain_offsets_ticks": {"0": 0}}, "no calibrated offset"),
+        ({"timer_domain_offsets_ticks": {"0": 0, "1": "ten"}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"0": 0, "1": 10.5}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"0": False, "1": 10}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"0": 0, "1": True}}, "domain-to-integer map"),
+        ({"timer_domain_offsets_ticks": {"zero": 0, "1": 10}}, "domain-to-integer map"),
+    ],
+)
+def test_export_refuses_invalid_or_uncalibrated_timer_metadata(call, monkeypatch, change, match):
+    """P1-3 / P0-1: an explicit invalid rate or incomplete calibration in the artifact's
+    metadata refuses the post-hoc trace; only a truly missing timer_hz key defaults."""
+    source, inputs, out = _multi_domain_call(call, monkeypatch)
+    from weaveprof.platforms import nvidia
+    from weaveprof.platforms.base import TimerCalibration
+
+    monkeypatch.setattr(
+        nvidia.Nvidia, "calibrate_timer_domains",
+        lambda self, platform, env=None, *, work_dir=None: TimerCalibration(
+            {0: 0, 1: 10}, 5, "test"
+        ),
+        raising=False,
+    )
+    assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
+    summary_path = out / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary["env"].update(change)
+    if "timer_domain_offsets_ticks" in change:
+        # The legacy env view is the only calibration a pre-per-UUID artifact holds:
+        # drop the per-card record so this reads as that artifact, not as a newer one
+        # whose card entry would still answer for this GPU.
+        del summary["calibration_by_uuid"]
+    summary_path.write_text(json.dumps(summary))
+    with pytest.raises(Rejected) as refused:
+        pipeline.export_trace(out, 0, Selection((3,), None), None)
+    (problem,) = refused.value.problems
+    assert problem.who == "user" and match in problem.what
+    assert not list(Path().glob("trace.gpu0*"))
+
+
+def test_export_defaults_the_rate_only_when_the_legacy_key_is_absent(call, monkeypatch):
+    source, inputs, out = _multi_domain_call(call, monkeypatch)
+    from weaveprof.platforms import nvidia
+    from weaveprof.platforms.base import TimerCalibration
+
+    monkeypatch.setattr(
+        nvidia.Nvidia, "calibrate_timer_domains",
+        lambda self, platform, env=None, *, work_dir=None: TimerCalibration(
+            {0: 0, 1: 10}, 5, "test"
+        ),
+        raising=False,
+    )
+    assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
+    summary_path = out / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    del summary["env"]["timer_hz"]  # a legacy artifact that truly lacks the key
+    summary_path.write_text(json.dumps(summary))
+    answer = pipeline.export_trace(out, 0, Selection((3,), None), None)
+    made = Path(answer["path"])
+    try:
+        assert made.is_file()
+    finally:
+        made.unlink(missing_ok=True)
+
+
 def test_the_working_directory_is_removed_and_nothing_lands_outside(call, tmp_path, monkeypatch):
     """The system's temporary directory is shared by everything on the machine, including
     another copy of this suite in another working tree: globbing it for `weaveprof-*`
