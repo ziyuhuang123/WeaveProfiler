@@ -8,18 +8,18 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.decode._statistics import (
+from weaveprof.engine.decode._statistics import (
     _region,
     _warp_list,
 )
-from weaveprof.decode._timeline import (
+from weaveprof.engine.decode._timeline import (
     _Facts,
 )
-from weaveprof.formats.probe import (
+from weaveprof.engine.formats.probe import (
     WarpRoleState,
     expand_warp_roles,
 )
-from weaveprof.model import (
+from weaveprof.engine.model import (
     bimodal_empty_stats,
     warp_anchor_sets,
 )

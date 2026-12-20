@@ -10,12 +10,12 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.decode._alignment import (
+from weaveprof.engine.decode._alignment import (
     _INTERVAL,
     _PAIR_KEY,
     region_hardware,
 )
-from weaveprof.decode._timeline import (
+from weaveprof.engine.decode._timeline import (
     _CROSS_WARP_JITTER_NS,
     ISSUE,
     _async_scope,
@@ -30,14 +30,14 @@ from weaveprof.decode._timeline import (
     _rank_within,
     _waits_of,
 )
-from weaveprof.formats.probe import (
+from weaveprof.engine.formats.probe import (
     ProbeSpec,
     WarpRoleState,
     expand_warp_roles,
     resolve_warp_roles,
 )
-from weaveprof.frontends.base import SiteKind
-from weaveprof.model import (
+from weaveprof.engine.frontends.base import SiteKind
+from weaveprof.engine.model import (
     RATE_OTHERS,
     Timeline,
     async_pair_causal,

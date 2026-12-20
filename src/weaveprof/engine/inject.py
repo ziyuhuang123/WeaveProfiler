@@ -14,9 +14,9 @@ import difflib
 import hashlib
 from pathlib import Path
 
-from weaveprof import frontends
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.frontends.base import InjectionPlan, RecorderConstants
+from weaveprof.engine import frontends
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.frontends.base import InjectionPlan, RecorderConstants
 
 
 def plan(probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
