@@ -6143,3 +6143,290 @@ def test_back_to_back_tile_separators_and_multistage_dense_p85_guard(tmp_path):
         & (bot_half[:, :, 2].astype(int) < 110)
     )
     assert int(store_mask.sum()) >= 80, "narrow store ticks vanished or row was dense-binned"
+
+
+def _make_multi_gpu_timeline(
+    dur_ns: int, wait_ns: int = 0, *, also_async_wait: bool = False
+) -> decode.Timeline:
+    """Synthetic single-SM Timeline for testing the hierarchical multi-GPU overview layer."""
+    n = 4
+    warps = np.zeros(n, dtype=decode.WARP)
+    for w in range(n):
+        warps[w] = (w, 0, w, 0, 0, 0.0, float(dur_ns), True, 0, 2, 1, False, False, 0, 1.0, 1)
+    compute_end = float(max(dur_ns - wait_ns, 0))
+    wait_rows = [(w, compute_end, float(dur_ns), 1, -1) for w in range(n)] if wait_ns > 0 else []
+    spans = {
+        "/regions/0": np.array([(w, 0.0, compute_end, 0, -1) for w in range(n)], dtype=decode.SPAN),
+        "/regions/1": np.array(wait_rows, dtype=decode.SPAN),
+    }
+    if also_async_wait and wait_rows:
+        spans["/async/0/wait/0"] = np.array(wait_rows, dtype=decode.SPAN)
+    return decode.Timeline(
+        warps_per_cta=n, warps=warps, spans=spans,
+        nested=np.zeros(0, dtype=decode.NEST), refs=("/regions/0", "/regions/1"),
+        issues={}, unpaired=0, out_of_order=0, unknown_tags=0,
+        waits_without_issue=0, first_out_of_order=None, back_to_back_issues=0,
+        grid=(1, 1, 1), block=(n * 32, 1, 1), n_segments=n, dynamic_shared=0,
+    )
+
+
+def test_multi_gpu_layout_none_for_single_gpu():
+    tl = _make_multi_gpu_timeline(200_000)
+    assert figure.multi_gpu_layout([tl], PROBE) is None
+
+
+def test_multi_gpu_layout_skew_chronological_and_strict_axis_alignment(tmp_path, monkeypatch):
+    """Shown GPU is anchored at t=0 (earlier peers negative, later peers positive), and real
+    rendered `transData` X-pixels align within <0.5 px across Panel A (Util, SM MHz, Power W),
+    Panel B (GPUs), Panel C (CTAs + SMs), and Panel D (Warps)."""
+    from types import SimpleNamespace
+
+    from matplotlib.figure import Figure
+
+    tls = [
+        _make_multi_gpu_timeline(220_000, wait_ns=20_000),  # GPU 2 (shown, t=0..220)
+        _make_multi_gpu_timeline(180_000, wait_ns=0),       # GPU 0 (fastest, t=-3..177)
+        _make_multi_gpu_timeline(200_000, wait_ns=10_000),  # GPU 1 (t=-1..199)
+        _make_multi_gpu_timeline(270_000, wait_ns=60_000),  # GPU 3 (slowest, t=+2..272)
+    ]
+    labels = ["2", "0", "1", "3"]
+    k_dt = np.dtype([("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")])
+    kernels = np.array(
+        [
+            (0, 1_000_000, 1_180_000, 0),
+            (1, 1_002_000, 1_202_000, 0),
+            (2, 1_003_000, 1_223_000, 0),
+            (3, 1_005_000, 1_275_000, 0),
+        ],
+        dtype=k_dt,
+    )
+    cap = CaptureData("collector", "0,1,2,3", kernels, (PROBE.kernel,), (PROBE.kernel,))
+    wait_probe = PROBE.model_copy(
+        update={
+            "regions": (
+                PROBE.regions[0],
+                PROBE.regions[1].model_copy(update={"waiting": True}),
+            )
+        }
+    )
+    mgpu = figure.multi_gpu_layout(tls, wait_probe, gpu_labels=labels, shown_gpu="2", capture=cap)
+    assert mgpu is not None
+    assert [r.gpu_label for r in mgpu.rows] == ["0", "1", "2", "3"]
+    assert mgpu.shared_clock is True
+    assert mgpu.launch_stagger_us == pytest.approx(5.0)
+    assert [r.start_us for r in mgpu.rows] == pytest.approx([-3.0, -1.0, 0.0, 2.0])
+    assert [r.end_us for r in mgpu.rows] == pytest.approx([177.0, 199.0, 220.0, 272.0])
+    assert mgpu.span_us == pytest.approx((-3.0, 272.0))
+    assert mgpu.fastest_gpu == "0" and mgpu.slowest_gpu == "3" and mgpu.shown_gpu == "2"
+    assert mgpu.min_us == pytest.approx(180.0) and mgpu.max_us == pytest.approx(270.0)
+    assert mgpu.p50_us == pytest.approx(210.0) and mgpu.skew_ratio == pytest.approx(1.5)
+    assert mgpu.rows[2].is_shown and mgpu.rows[2].start_us == pytest.approx(0.0)
+
+    hw_dt = [
+        ("time", "<i8"), ("tensor_active_pct", "<f8"),
+        ("sm_clock_mhz", "<f8"), ("sm_clock_max_mhz", "<f8"),
+    ]
+    hw = np.zeros(12, dtype=hw_dt)
+    hw["time"] = np.linspace(0, 220_000, 12, dtype=np.int64)
+    hw["tensor_active_pct"], hw["sm_clock_mhz"], hw["sm_clock_max_mhz"] = 82.0, 1850.0, 1980.0
+    curves = (SimpleNamespace(name="tensor_active_pct", label="Tensor Active %", short=None),)
+    pw = np.zeros(3, dtype=[("time", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8")])
+    pw["time"], pw["power_w"], pw["power_limit_w"] = [20_000, 110_000, 200_000], 880.0, 1000.0
+
+    captured_x: dict[float, list[float]] = {}
+    captured_xlims: dict[str, tuple[float, float]] = {}
+    real_savefig = Figure.savefig
+
+    def spy_savefig(self, *args, **kwargs):
+        full_axes = [ax for ax in self.axes if "(E)" not in ax.get_title()]
+        for ax in full_axes:
+            key = ax.get_ylabel() or ax.get_title()
+            captured_xlims[key] = ax.get_xlim()
+        for t in (-3.0, 0.0, 100.0, 220.0, 272.0):
+            captured_x[t] = [float(ax.transData.transform((t, 0.0))[0]) for ax in full_axes]
+        return real_savefig(self, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", spy_savefig)
+    out = tmp_path / "overview_4gpu.png"
+    shown = Selection(sms=(0,), ctas=(0,))
+    meta = figure.write(
+        tls, wait_probe, cap, shown, out,
+        sm_count=1, hardware=hw, curves=curves, hw_freq_hz=200_000,
+        power=pw, power_block={"available": True, "limit_kind": "enforced"},
+        zoom_window=(20.0, 80.0), n_gpus=4, gpu_index=2, gpu_labels=labels,
+    )
+    assert out.exists() and out.stat().st_size > 10_000
+    assert meta["clock_drawn"] is True and meta["power_drawn"] is True
+    assert meta["panel_gpus"]["shown_gpu"] == "2" and meta["panel_gpus"]["shared_clock"] is True
+    assert meta["panel_gpus"]["launch_stagger_us"] == pytest.approx(5.0)
+    # Every full-span axis (Util, SM MHz, Power W, GPUs, CTAs, SMs, Warps) shares (-3, 272)
+    # and transforms every timestamp to within < 0.5 px!
+    assert len(captured_xlims) == 7
+    for name, xl in captured_xlims.items():
+        assert xl == pytest.approx((-3.0, 272.0)), f"{name} xlim mismatch: {xl}"
+    for t, xs in captured_x.items():
+        assert len(xs) == 7 and (max(xs) - min(xs)) < 0.5, f"t={t} px drift: {xs}"
+
+
+def test_multi_gpu_unmatched_kernel_decoupled_wait_union_and_exclusive_stages():
+    """Unmatched kernel names or decoupled runs disable shared_clock; overlapping waiting
+    region + async wait uses per-warp interval union (9.09%, not 18.18%); and stage binning
+    weights by exclusive duration rather than raw span count."""
+    wait_probe = PROBE.model_copy(
+        update={
+            "regions": (
+                PROBE.regions[0],
+                PROBE.regions[1].model_copy(update={"waiting": True}),
+            )
+        }
+    )
+    tls = [
+        _make_multi_gpu_timeline(220_000, wait_ns=20_000, also_async_wait=True),
+        _make_multi_gpu_timeline(220_000, wait_ns=20_000, also_async_wait=True),
+    ]
+    k_dt = np.dtype([("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")])
+    kerns = np.array([(0, 1_000, 221_000, 0), (1, 9_000, 229_000, 0)], dtype=k_dt)
+    # Unrelated or prefix-extended name (`{kernel}_init`) must NOT match!
+    for bad_name in ("completely_other_kernel", f"{PROBE.kernel}_init"):
+        bad_cap = CaptureData("collector", "0,1", kerns, (bad_name,), (bad_name,))
+        mg_bad = figure.multi_gpu_layout(tls, wait_probe, gpu_labels=["0", "1"], capture=bad_cap)
+        assert mg_bad is not None and mg_bad.shared_clock is False
+        assert mg_bad.launch_stagger_us is None
+        # Equal durations -> neither GPU marked fastest or slowest
+        assert not any(r.is_fastest or r.is_slowest for r in mg_bad.rows)
+        # Per-warp union of [200, 220] us waiting region + [200, 220] us async wait = 20/220 = 9.09%
+        assert mg_bad.rows[0].wait_pct == pytest.approx(100.0 * 20.0 / 220.0, rel=1e-3)
+
+    # Decoupled execution disables shared_clock even when verified windows are supplied.
+    mg_dec = figure.multi_gpu_layout(
+        tls, wait_probe, gpu_labels=["0", "1"],
+        gpu_windows_ns={"0": (1_000, 221_000), "1": (8_000, 228_000)}, same_execution=False,
+    )
+    assert mg_dec is not None and mg_dec.shared_clock is False and mg_dec.launch_stagger_us is None
+
+    # Exclusive stage shares + time-weighted binning: outer [0, 100us] enclosing inner [10, 90us],
+    # plus 8 tiny 0.1us spans on warp 1 inside a 9us compute span on warp 0.
+    warps = np.zeros(2, dtype=decode.WARP)
+    warps[0] = (0, 0, 0, 0, 0, 0.0, 100_000.0, True, 0, 2, 1, False, False, 0, 1.0, 1)
+    warps[1] = (1, 0, 1, 0, 0, 0.0, 100_000.0, True, 0, 2, 1, False, False, 0, 1.0, 1)
+    tiny_loads = [(1, float(k * 1_000), float(k * 1_000 + 100), 1, -1) for k in range(8)]
+    tl_nest = decode.Timeline(
+        warps_per_cta=2, warps=warps,
+        spans={
+            "/regions/0": np.array([(0, 0.0, 100_000.0, 0, -1)], dtype=decode.SPAN),
+            "/regions/1": np.array([(0, 10_000.0, 90_000.0, 1, -1), *tiny_loads], decode.SPAN),
+        },
+        nested=np.zeros(0, dtype=decode.NEST), refs=("/regions/0", "/regions/1"),
+        issues={}, unpaired=0, out_of_order=0, unknown_tags=0,
+        waits_without_issue=0, first_out_of_order=None, back_to_back_issues=0,
+        grid=(1, 1, 1), block=(64, 1, 1), n_segments=2, dynamic_shared=0,
+    )
+    _, _, shares, _ = figure._timeline_gpu_overview_stats(tl_nest, PROBE)
+    sh_map = dict(shares)
+    # Total warp lifetime = 200us; outer self = 20us (0.10), inner + 0.8us = 80.8us (0.404)
+    assert sh_map[0] == pytest.approx(0.10) and sh_map[1] == pytest.approx(0.404)
+    segs = figure._timeline_gpu_segments(tl_nest, PROBE, 0.0, 100.0, n_bins=10)
+    # Bin 0 ([0, 10us]): 10us of region 0 beats 8 * 0.1us = 0.8us of region 1!
+    assert segs[0][2] == 0 and any(k == 1 for _, _, k in segs)
+
+
+def test_multi_gpu_layout_64_gpu_compact_renders_and_aligns(tmp_path, monkeypatch):
+    """64-GPU compact multi-GPU layer renders cleanly with zero Fleet or fake N0· node naming."""
+    from matplotlib.figure import Figure
+
+    tls = [
+        _make_multi_gpu_timeline(
+            200_000 + (i % 8) * 2_000 + (40_000 if i == 51 else 0),
+            wait_ns=15_000 if i == 51 else 2_000,
+        )
+        for i in range(64)
+    ]
+    labels = [str(i) for i in range(64)]
+    seen_yticks: list[str] = []
+    seen_titles: list[str] = []
+    real_savefig = Figure.savefig
+
+    def spy_savefig(self, *args, **kwargs):
+        for ax in self.axes:
+            seen_titles.append(ax.get_title())
+            if ax.get_ylabel().startswith("GPUs"):
+                seen_yticks.extend(t.get_text() for t in ax.get_yticklabels())
+        return real_savefig(self, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", spy_savefig)
+    out = tmp_path / "overview_64gpu.png"
+    meta = figure.write(
+        tls, PROBE, None, Selection(sms=(0,), ctas=(0,)), out,
+        sm_count=1, n_gpus=64, gpu_index=0, gpu_labels=labels,
+    )
+    assert out.exists() and out.stat().st_size > 20_000
+    assert meta["panel_gpus"]["n_gpus"] == 64 and meta["panel_gpus"]["slowest_gpu"] == "51"
+    assert seen_yticks and all(lbl.startswith("GPU ") for lbl in seen_yticks)
+    assert not any("N0·" in s or "Fleet" in s for s in [*seen_yticks, *seen_titles])
+
+
+@pytest.mark.parametrize("count", [None, 3, 80])
+def test_sparse_cu_numbers_are_identifiers_not_row_counts(count):
+    tl = five_ctas()
+    tl.warps["sm"] = np.array([0, 33, 245])[tl.warps["sm"]]
+    shown = Selection((33,), (3,))
+    panels = figure.layout(
+        tl, PROBE, shown, sm_count=count, unit_name="CU", zoom_window=(.31, .41)
+    )
+    b, c, d = panels
+    assert b.rows == ("Row 1", "Row 2", "Row 3")
+    assert b.unit_ids == (0, 33, 245)
+    assert sorted(b.bars["row"]) == [0, 1, 1, 1, 2]
+    assert "Row 2 · CU ID 33" in c.title and "Row 2 · CU ID 33" in d.title
+    meta = figure._build_figure_metadata(panels, shown)
+    assert meta["panel_b"] == {"first_row": 1, "row_unit_ids": [0, 33, 245]}
+    assert meta["panel_c"]["sm"] == meta["panel_d"]["sm"] == 33
+
+
+def test_dense_cu_and_standard_sm_labels_keep_physical_ids():
+    for unit in ("SM", "CU"):
+        panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), 4, unit_name=unit)[0]
+        assert panel.rows == tuple(f"{unit} {i}" for i in range(4))
+        assert not panel.unit_ids
+
+
+def test_hbm_total_and_compute_share_one_axis_without_duplicate_directions():
+    from matplotlib.figure import Figure
+
+    names = ("tensor_active_pct", "sm_active_pct", "memory_bw_pct",
+             "hbm_read_pct", "hbm_write_pct")
+    data = np.array([(0, 61, 98, 30, 22, 8), (1000, 52, 97, 50, 37, 13)],
+                    dtype=[("time", "i8")] + [(n, "f8") for n in names])
+    original = data.copy()
+    curves = figure._prepare_hardware_curves(data)
+    assert {c.name for c in curves} == set(names[:3])
+    fig = Figure()
+    ax = fig.subplots()
+    figure._draw_curves(ax, curves, (0.0, 1.0))
+    assert fig.axes == [ax] and ax.get_ylim()[1] >= 100
+    for line, curve in zip(ax.lines[:3], curves, strict=True):
+        np.testing.assert_array_equal(line.get_ydata(), data[curve.name])
+    np.testing.assert_array_equal(original, data)
+    data["memory_bw_pct"] = np.nan
+    assert {c.name for c in figure._prepare_hardware_curves(data)} == set(names) - {names[2]}
+
+
+def test_compute_and_directional_dram_share_one_percent_axis():
+    from matplotlib.figure import Figure
+
+    names = ("fp32_pipe_pct", "sm_active_pct", "dram_read_pct", "dram_write_pct")
+    data = np.array([(0, 47, 98, 1.1, .3), (1000, 33, 77, .6, 1.2)],
+                    dtype=[("time", "i8")] + [(n, "f8") for n in names])
+    fig = Figure()
+    compute = fig.subplots()
+    curves = figure._prepare_hardware_curves(data)
+    figure._draw_curves(compute, curves, (0.0, 1.0), zoom_span=(0.1, 0.2))
+    assert fig.axes == [compute]
+    assert compute.get_ylim()[1] >= 100
+    assert len({c.color for c in curves}) == 4
+    for line, curve in zip(compute.lines[:4], curves, strict=True):
+        np.testing.assert_allclose(line.get_ydata(), data[curve.name])
+    labels = {text.get_text() for text in compute.get_legend().get_texts()}
+    assert len(labels) == 4
+    assert {"DRAM Read %", "DRAM Write %"} <= labels
+    assert {"DRAM Read", "DRAM Write"} <= {c.short for c in curves}
