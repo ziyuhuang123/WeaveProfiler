@@ -1263,3 +1263,434 @@ def _draw_multi_gpu_panel(
     cues.append(f"★ G{mg.shown_gpu} unfolded in (C)")
     ax.text(1.0, 1.03, " · ".join(cues), transform=ax.transAxes, ha="right", va="bottom",
             fontsize=7.5, color="#475569")
+
+
+def _draw_panel_b(
+    ax: Any, panel: Panel, conc_ax: Any | None = None,
+    xlim_span: tuple[float, float] | None = None, unit_name: str = "SM",
+) -> None:
+    """Panel B: top aligned CTAs/SM concurrency waveform strip + 1-row-per-SM waterfall."""
+    from matplotlib.collections import LineCollection
+
+    if (
+        panel.raster is not None
+        and panel.raster_extent is not None
+        and panel.raster_extent[1] > panel.raster_extent[0]
+    ):
+        ax.imshow(
+            panel.raster, aspect="auto", interpolation="nearest",
+            extent=panel.raster_extent, zorder=2,
+        )
+    n_rows = len(panel.rows)
+    if n_rows >= 2 and panel.span[1] > panel.span[0]:
+        x0_b, x1_b = panel.span
+        if n_rows <= 32:
+            sep_lw, major_lw = 1.15, 1.55
+        elif n_rows <= 80:
+            sep_lw, major_lw = 0.85, 1.25
+        elif n_rows <= 160:
+            sep_lw, major_lw = 0.65, 1.05
+        else:
+            sep_lw, major_lw = 0.45, 0.80
+        n_lanes = (
+            max(1, panel.raster.shape[0] // n_rows)
+            if panel.raster is not None and panel.raster.ndim >= 2
+            else 1
+        )
+        ax_h_px = ax.get_position().height * ax.figure.get_figheight() * ax.figure.dpi
+        lane_px = ax_h_px / max(n_rows * n_lanes, 1)
+        max_sep_pt = max(0.25, 0.30 * lane_px * 72.0 / ax.figure.dpi)
+        max_major_pt = max(0.35, 0.45 * lane_px * 72.0 / ax.figure.dpi)
+        sep_lw = min(sep_lw, max_sep_pt)
+        major_lw = min(major_lw, max_major_pt)
+        step = _nice_sm_tick_step(n_rows)
+        major_ys = {tick - 0.5 for tick in range(step, n_rows, step)}
+        minor_seps: list[list[tuple[float, float]]] = []
+        major_seps: list[list[tuple[float, float]]] = []
+        for r in range(n_rows - 1):
+            y_sep = r + 0.5
+            seg = [(x0_b, y_sep), (x1_b, y_sep)]
+            if y_sep in major_ys:
+                major_seps.append(seg)
+            else:
+                minor_seps.append(seg)
+        if minor_seps:
+            ax.add_collection(
+                LineCollection(minor_seps, colors="#FFFFFF", linewidths=sep_lw, zorder=2.6)
+            )
+        if major_seps:
+            ax.add_collection(
+                LineCollection(major_seps, colors="#FFFFFF", linewidths=major_lw, zorder=2.65)
+            )
+    if panel.span[1] > panel.span[0]:
+        ax.axvline(
+            panel.span[1], color="#64748B", linestyle="--", linewidth=0.8, alpha=0.75, zorder=3
+        )
+    if panel.zoom_span is not None and n_rows > 0:
+        _draw_zoom_box(
+            ax, panel.zoom_span[0], panel.zoom_span[1], -0.5, n_rows, lw=1.55, fill=False
+        )
+    ax.set_ylim(max(n_rows, 1) - 0.5, -0.5)
+    if n_rows > 0:
+        locs = list(range(0, n_rows, _nice_sm_tick_step(n_rows)))
+        if panel.unit_ids and locs[-1] != n_rows - 1:
+            if len(locs) > 1 and n_rows - 1 - locs[-1] < _nice_sm_tick_step(n_rows) / 2:
+                locs.pop()
+            locs.append(n_rows - 1)
+        ax.set_yticks(locs, [panel.rows[i] for i in locs], fontsize=8.2)
+    else:
+        ax.set_yticks([])
+    final_xlim = _eff_xlim(panel.span, xlim_span)
+    ax.set_xlim(*final_xlim)
+    ax.tick_params(axis="x", labelsize=8.3, colors="#334155")
+    ax.tick_params(axis="y", colors="#334155")
+    ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
+    for s in ("top", "right"):
+        ax.spines[s].set_color("#E2E8F0")
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color("#94A3B8")
+
+    if conc_ax is not None:
+        max_c = max(1.0, float(panel.max_concurrency))
+        top_tick = max(1, int(round(max_c)))
+        if (
+            panel.concurrency is not None
+            and len(panel.concurrency)
+            and panel.span[1] > panel.span[0]
+        ):
+            t_edges = np.linspace(
+                panel.span[0], panel.span[1], len(panel.concurrency) + 1
+            )
+            conc_ext = np.append(panel.concurrency, panel.concurrency[-1])
+            conc_ax.fill_between(
+                t_edges, 0.0, conc_ext, step="post", color="#64748B", alpha=0.26, zorder=2
+            )
+            conc_ax.step(
+                t_edges, conc_ext, where="post", color="#334155", linewidth=0.95, zorder=3
+            )
+        if panel.zoom_span is not None:
+            _draw_zoom_box(
+                conc_ax, panel.zoom_span[0], panel.zoom_span[1], 0.0,
+                max_c * 1.18, lw=1.30, fill=True,
+            )
+        conc_ax.set_ylim(0.0, max_c * 1.18)
+        conc_ax.set_yticks([0, top_tick])
+        conc_ax.tick_params(axis="y", labelsize=6.8, colors="#475569")
+        conc_ax.tick_params(axis="x", bottom=False, labelbottom=False)
+        conc_ax.set_ylabel("CTAs", fontsize=7.0, fontweight="bold", color="#475569", labelpad=5)
+        for s in ("top", "right"):
+            conc_ax.spines[s].set_color("#E2E8F0")
+        for s in ("left", "bottom"):
+            conc_ax.spines[s].set_color("#94A3B8")
+        conc_ax.set_xlim(*final_xlim)
+        if top_tick <= 1:
+            cue = f"Hue = stage · 1 CTA/{unit_name} max"
+        elif top_tick <= PANEL_B_MAX_SUBLANES:
+            cue = f"Hue = stage · {top_tick} stacked CTA lanes/{unit_name}"
+        else:
+            cue = (
+                f"Hue = stage · {PANEL_B_MAX_SUBLANES - 1} CTA lanes"
+                f" + overflow ({top_tick} max)"
+            )
+        conc_ax.text(
+            1.0, 1.08, cue, transform=conc_ax.transAxes,
+            ha="right", va="bottom", fontsize=7.6, color="#475569",
+        )
+        conc_ax.set_title(
+            panel.title, loc="left", fontsize=10.3, fontweight="bold", color="#0F172A", pad=6
+        )
+    else:
+        ax.set_title(
+            panel.title, loc="center", fontsize=10.5, fontweight="bold", color="#0F172A", pad=6
+        )
+
+
+def _flatten_and_segment_row_bars(
+    row_bars: np.ndarray, *, n_bins: int = PANEL_C_DENSE_BINS, gap_tol: float = 0.0
+) -> tuple[list[list[tuple[float, float, int]]], float]:
+    """Flatten nested bars on one warp row to innermost self-time intervals and split on gaps."""
+    if not len(row_bars) or n_bins <= 0:
+        return [], 0.0
+    order = np.argsort(row_bars["start"], kind="mergesort")
+    rb = row_bars[order]
+    starts = rb["start"].tolist()
+    ends = rb["end"].tolist()
+    kinds = rb["kind"].tolist()
+    levels = rb["level"].tolist()
+    max_lvl = int(rb["level"].max())
+
+    if max_lvl == 0 and all(starts[i] >= ends[i - 1] - 1e-12 for i in range(1, len(starts))):
+        inner = [(s, e, k) for s, e, k in zip(starts, ends, kinds, strict=True) if e > s]
+    else:
+        evs: list[tuple[float, int, int, int, int]] = []
+        for idx, (s, e, lvl, k) in enumerate(zip(starts, ends, levels, kinds, strict=True)):
+            if e > s:
+                evs.append((s, 1, lvl, idx, k))
+                evs.append((e, -1, lvl, idx, k))
+        evs.sort(key=lambda item: (item[0], item[1]))
+        active: dict[tuple[int, int], int] = {}
+        inner = []
+        prev_t = evs[0][0] if evs else 0.0
+        i, n_ev = 0, len(evs)
+        while i < n_ev:
+            t = evs[i][0]
+            if t > prev_t and active:
+                inner.append((prev_t, t, active[max(active)]))
+            while i < n_ev and evs[i][0] == t:
+                _, delta, lvl, idx, k = evs[i]
+                if delta > 0:
+                    active[(lvl, idx)] = k
+                else:
+                    active.pop((lvl, idx), None)
+                i += 1
+            prev_t = t
+    if not inner:
+        return [], 0.0
+
+    t0, t1 = inner[0][0], max(e for _, e, _ in inner)
+    span = t1 - t0
+    if span <= 0.0:
+        return [], 0.0
+    target_bin_w = max(span / float(n_bins), 1e-9)
+    cut_tol = max(gap_tol, 1e-9)
+
+    segments: list[list[tuple[float, float, int]]] = [[inner[0]]]
+    seg_end = inner[0][1]
+    for iv in inner[1:]:
+        if iv[0] - seg_end > cut_tol:
+            segments.append([iv])
+            seg_end = iv[1]
+        else:
+            segments[-1].append(iv)
+            if iv[1] > seg_end:
+                seg_end = iv[1]
+    return segments, target_bin_w
+
+
+def _is_sparse_segment(
+    seg: Sequence[tuple[float, float, int]], seg_bins: int, gap_tol: float, min_bins: int = 5
+) -> bool:
+    if len(seg) < 8 or seg_bins < min_bins:
+        return True
+    if gap_tol > 0.0:
+        seg_p25 = float(np.percentile([e - s for s, e, _ in seg], 25))
+        return seg_p25 >= 2.5 * gap_tol
+    return False
+
+
+def _aggregate_dense_row_bars(
+    row_bars: np.ndarray, *, n_bins: int = PANEL_C_DENSE_BINS, gap_tol: float = 0.0
+) -> list[tuple[float, float, int]]:
+    """Coalesce an ultra-dense single warp row into clean innermost-dominant macro runs.
+
+    Hard-segments the flattened self-time intervals by `gap_tol` first so short or isolated
+    bursts separated by visible gaps are never blurred or swallowed across empty space.
+    """
+    segments, target_bin_w = _flatten_and_segment_row_bars(
+        row_bars, n_bins=n_bins, gap_tol=gap_tol
+    )
+    if not segments:
+        return []
+
+    kern = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64)
+    runs: list[tuple[float, float, int]] = []
+
+    for seg in segments:
+        seg_s = seg[0][0]
+        seg_e = max(e for _, e, _ in seg)
+        seg_span = seg_e - seg_s
+        if seg_span <= 0.0:
+            continue
+        seg_bins = int(round(seg_span / target_bin_w))
+        if _is_sparse_segment(seg, seg_bins, gap_tol, min_bins=len(kern)):
+            for s, e, k in seg:
+                if runs and runs[-1][2] == k and abs(s - runs[-1][1]) <= 1e-9:
+                    runs[-1] = (runs[-1][0], max(runs[-1][1], e), k)
+                else:
+                    runs.append((s, e, k))
+            continue
+
+        uniq_k = sorted({k for _, _, k in seg})
+        k_to_i = {k: idx for idx, k in enumerate(uniq_k)}
+        acc = np.zeros((len(uniq_k), seg_bins), dtype=np.float64)
+        _accumulate_intervals(
+            acc,
+            np.array([k_to_i[k] for _, _, k in seg], dtype=np.int64),
+            np.array([s for s, _, _ in seg], dtype=np.float64),
+            np.array([e for _, e, _ in seg], dtype=np.float64),
+            seg_s,
+            seg_span,
+        )
+        act = acc.sum(axis=0) > 1e-12
+        sm = acc.copy()
+        b = 0
+        while b < seg_bins:
+            if not act[b]:
+                b += 1
+                continue
+            be = b + 1
+            while be < seg_bins and act[be]:
+                be += 1
+            if be - b >= len(kern):
+                for ki in range(len(uniq_k)):
+                    sm[ki, b:be] = np.convolve(acc[ki, b:be], kern, mode="same")
+            b = be
+
+        dom_k = np.full(seg_bins, -1, dtype=np.int64)
+        prev_ki = -1
+        for bi in range(seg_bins):
+            if not act[bi]:
+                prev_ki = -1
+                continue
+            col = sm[:, bi]
+            best_ki = int(np.argmax(col))
+            if prev_ki >= 0 and col[best_ki] <= col[prev_ki] * 1.12:
+                best_ki = prev_ki
+            dom_k[bi] = uniq_k[best_ki]
+            prev_ki = best_ki
+
+        seg_bin_w = seg_span / float(seg_bins)
+        b = 0
+        while b < seg_bins:
+            k = int(dom_k[b])
+            if k < 0:
+                b += 1
+                continue
+            be = b + 1
+            while be < seg_bins and int(dom_k[be]) == k:
+                be += 1
+            a = seg_s + b * seg_bin_w
+            c = seg_e if be == seg_bins else (seg_s + be * seg_bin_w)
+            if c > a + 1e-9:
+                runs.append((a, c, k))
+            b = be
+    return runs
+
+
+def _proportional_pixel_heights(col: np.ndarray, height_px: int) -> list[int]:
+    """Allocate `height_px` vertical pixels strictly proportional to positive shares in `col`.
+
+    Weights are filtered (non-finite or `<= 1e-12`) *before* summing, so the total always
+    describes exactly the weights that can receive pixels and every allocated column keeps
+    all `height_px` pixels instead of silently dropping sub-threshold ones.
+    """
+    vals = [float(v) if math.isfinite(v) and v > 1e-12 else 0.0 for v in col.tolist()]
+    tot = sum(vals)
+    if tot <= 0.0 or height_px <= 0:
+        return [0] * len(col)
+    raw = [height_px * v / tot for v in vals]
+    px = [int(math.floor(r)) for r in raw]
+    # Keep any stage holding >= 1 pixel's share visible even under rounding.
+    for i, r in enumerate(raw):
+        if r >= 1.0 and px[i] == 0:
+            px[i] = 1
+    rem = height_px - sum(px)
+    if rem > 0:
+        order = sorted(
+            (i for i, r in enumerate(raw) if r > 0.0),
+            key=lambda i: (-(raw[i] - px[i]), i),
+        )
+        for i in order[:rem]:
+            px[i] += 1
+    elif rem < 0:
+        for _ in range(-rem):
+            tall = max((i for i, h in enumerate(px) if h > 1), key=lambda i: (px[i], -i))
+            px[tall] -= 1
+    return px
+
+
+def _ribbon_target_height_px(
+    ax: Any, bar_h: float, n_rows: int, *, save_dpi: float | None = None
+) -> int:
+    """Vertical pixel budget one row bar occupies in the exported image.
+
+    Derived from the axes' fractional position (available without a renderer) and the DPI the
+    figure is saved at, so the ribbon is allocated directly at its final pixel resolution
+    instead of being quantized twice by a fixed buffer plus `imshow` rescaling.
+    """
+    fig = ax.figure
+    dpi = float(fig.dpi if save_dpi is None else save_dpi)
+    ax_h_in = float(ax.get_position().height) * float(fig.get_figheight())
+    px = dpi * ax_h_in * (float(bar_h) / float(max(1, n_rows)))
+    return max(1, int(round(px)))
+
+
+def _colour_to_rgb_u8(colour: Any) -> tuple[int, int, int]:
+    if isinstance(colour, str):
+        return _hex_to_rgb_u8(colour)
+    r, g, b = colour[:3]
+    return (
+        int(round(max(0.0, min(1.0, float(r))) * 255.0)),
+        int(round(max(0.0, min(1.0, float(g))) * 255.0)),
+        int(round(max(0.0, min(1.0, float(b))) * 255.0)),
+    )
+
+
+def _aggregate_dense_row_ribbon(
+    row_bars: np.ndarray,
+    region_colours: Sequence[Any],
+    *,
+    n_bins: int = PANEL_C_DENSE_BINS,
+    gap_tol: float = 0.0,
+    height_px: int,
+) -> tuple[list[tuple[float, float, int]], list[tuple[float, float, np.ndarray]]]:
+    """Summarize an ultra-dense warp row without `argmax` single-color erasure.
+
+    Sparse isolated bursts remain exact vector runs `(s, e, kind)`. Dense contiguous
+    segments become `(seg_s, seg_e, rgba)` stacked stage-share ribbons where every bin
+    column stacks present stages vertically in proportion to their exact self-time share.
+    `height_px` MUST be the row bar's pixel budget at the exported resolution
+    (`_ribbon_target_height_px`), never an arbitrary intermediate buffer height.
+    """
+    segments, target_bin_w = _flatten_and_segment_row_bars(
+        row_bars, n_bins=n_bins, gap_tol=gap_tol
+    )
+    if not segments:
+        return [], []
+    sparse_runs: list[tuple[float, float, int]] = []
+    ribbons: list[tuple[float, float, np.ndarray]] = []
+    for seg in segments:
+        seg_s = seg[0][0]
+        seg_e = max(e for _, e, _ in seg)
+        seg_span = seg_e - seg_s
+        if seg_span <= 0.0:
+            continue
+        seg_bins = max(1, int(round(seg_span / target_bin_w)))
+        if _is_sparse_segment(seg, seg_bins, gap_tol):
+            for s, e, k in seg:
+                if sparse_runs and sparse_runs[-1][2] == k and abs(s - sparse_runs[-1][1]) <= 1e-9:
+                    sparse_runs[-1] = (sparse_runs[-1][0], max(sparse_runs[-1][1], e), k)
+                else:
+                    sparse_runs.append((s, e, k))
+            continue
+
+        uniq_k = sorted({k for _, _, k in seg if 0 <= k < len(region_colours)})
+        if not uniq_k:
+            continue
+        k_to_i = {k: idx for idx, k in enumerate(uniq_k)}
+        acc = np.zeros((len(uniq_k), seg_bins), dtype=np.float64)
+        valid_seg = [(s, e, k) for s, e, k in seg if k in k_to_i]
+        _accumulate_intervals(
+            acc,
+            np.array([k_to_i[k] for _, _, k in valid_seg], dtype=np.int64),
+            np.array([s for s, _, _ in valid_seg], dtype=np.float64),
+            np.array([e for _, e, _ in valid_seg], dtype=np.float64),
+            seg_s,
+            seg_span,
+        )
+        rgbs = [_colour_to_rgb_u8(region_colours[k]) for k in uniq_k]
+        rgba = np.zeros((height_px, seg_bins, 4), dtype=np.uint8)
+        for bi in range(seg_bins):
+            heights = _proportional_pixel_heights(acc[:, bi], height_px)
+            if not any(heights):
+                continue
+            y = 0
+            for ki, h_k in enumerate(heights):
+                if h_k <= 0:
+                    continue
+                y_end = min(height_px, y + h_k)
+                rgba[y:y_end, bi, :3] = rgbs[ki]
+                rgba[y:y_end, bi, 3] = 255
+                y = y_end
+        ribbons.append((seg_s, seg_e, rgba))
+    return sparse_runs, ribbons
