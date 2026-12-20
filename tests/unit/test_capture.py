@@ -624,6 +624,52 @@ def test_as_root_sudo_mode_runs_collector_directly_without_sudo(tmp_path, tools,
     assert not Path(launched["collector_tmp"]).exists()
 
 
+def test_launch_gives_the_collector_the_vendors_own_sampling_environment(tmp_path, monkeypatch):
+    """A vendor that samples counters from inside the target needs its tool variables in
+    the collector's environment, pointed at the same private scratch dir the trace goes to."""
+    seen = tmp_path / "env.json"
+
+    class SamplingVendor:
+        name = "nvidia"
+        devices_variable = "CUDA_VISIBLE_DEVICES"
+        collector_variables = ("WP_DCS_", "ROCP_TOOL_LIBRARIES")
+
+        def hardware_devices(self, env):
+            return [(0, "GPU-aaaa0000-1111")]
+
+        def collector_command(self, mode, trace_only, env, raw_dir, platform, devices=(), **kw):
+            script = f"import json, os; json.dump(dict(os.environ), open({str(seen)!r}, 'w'))"
+            return [sys.executable, "-c", script]
+
+        def collector_environment(
+            self, mode, trace_only, env, raw_dir, platform, devices=(), output_dir=None
+        ):
+            assert mode == HardwareMode.DIRECT and not trace_only
+            assert devices == [(0, "GPU-aaaa0000-1111")]
+            return {
+                "WP_DCS_OUT": str(output_dir / "wp_dcs.txt"),
+                "ROCP_TOOL_LIBRARIES": "libtool.so",
+            }
+
+    monkeypatch.setattr(capture, "vendor_of", lambda p: SamplingVendor())
+    raw = tmp_path / "out" / capture.RAW_DIR
+    child = os.fork()
+    if child == 0:
+        try:
+            capture.launch(H20, HardwareMode.DIRECT, False, raw, ["true"])
+        finally:
+            os._exit(99)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    env = json.loads(seen.read_text())
+    launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
+    assert env["ROCP_TOOL_LIBRARIES"] == "libtool.so"
+    assert env["WP_DCS_OUT"] == str(Path(launched["collector_tmp"]) / "wp_dcs.txt")
+    assert env["TMPDIR"] == launched["collector_tmp"]
+    capture._cleanup_raw(raw, tmp_path / "out", False)
+    assert not Path(launched["collector_tmp"]).exists()
+
+
 GPU4, GPU6 = 0x1000100000004, 0x1000100000006
 
 
@@ -1883,3 +1929,342 @@ def test_check_metric_set_parses_nsys_help_formats_whole_word_and_handles_errors
         "supported": None,
         "why": "metric set check not supported by vendor",
     }
+
+
+def test_vendor_neutral_platform_defaults_and_backward_compatible_labels():
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export, platforms
+    from weaveprof.export import Selection, figure
+    from weaveprof.model import RunPlan
+
+    h20 = platforms.load("h20")
+    assert (h20.unit_name, h20.lane_group_name, h20.hardware_resolution) == (
+        "SM",
+        "warp",
+        "time_series",
+    )
+    assert HardwareData("src", 1000, {}, {}, ()).resolution == "time_series"
+    assert RunPlan(calls=1).backend is None
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    every_sm, one_sm = figure.layout(timeline, PROBE, shown)
+    assert every_sm.rows == ("SM 0",)
+    assert "per-SM" in every_sm.title
+    assert one_sm.y_label == "SM 0 warp"
+    assert "warps" in one_sm.title
+
+
+def test_custom_unit_lane_labels_reach_layout_and_figure(tmp_path):
+    pytest.importorskip("matplotlib")
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export
+    from weaveprof.export import Selection, figure
+    from weaveprof.platforms.base import HardwareCurve
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    panels = figure.layout(
+        timeline, PROBE, shown, zoom_window=(0.0, 0.2), unit_name="CU", lane_group_name="wave"
+    )
+    assert panels[0].rows == ("CU 0",)
+    assert "per-CU" in panels[0].title and "CU" in panels[0].y_label
+    assert "waves" in panels[1].title
+    assert panels[1].y_label == "CU 0 wave"
+    assert "on CU 0" in panels[2].title and panels[2].y_label == "CU 0 zoom"
+
+    samples = np.zeros(5, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    samples["time"] = np.linspace(0, float(timeline.warps["end"].max()), 5).astype(int)
+    samples["tensor_active_pct"] = [10.0, 20.0, 30.0, 40.0, 50.0]
+    curves = (HardwareCurve(name="tensor_active_pct", metrics=(), label="MFMA %", short="MFMA"),)
+    meta = figure.write(
+        [timeline],
+        PROBE,
+        None,
+        shown,
+        tmp_path / "custom.png",
+        4,
+        samples,
+        curves=curves,
+        unit_name="CU",
+        lane_group_name="wave",
+    )
+    assert meta["unit_name"] == "CU" and meta["lane_group_name"] == "wave"
+    assert "Physical CUs" in meta["main_title"]
+    assert "CUs × 2 waves/CTA" in meta["subtitle"]
+
+
+def _per_dispatch_samples(rows):
+    """`(start, end, pid, dispatch, correlation, value)` rows as one PMC aggregate table."""
+    dtype = np.dtype(
+        [("time", "<i8"), ("tensor_active_pct", "<f8"), ("pid", "<i8"), ("end_time", "<i8"),
+         ("dispatch_id", "<i8"), ("correlation_id", "<i8")]
+    )
+    table = np.zeros(len(rows), dtype)
+    for i, row in enumerate(rows):
+        table[i] = (row[0], row[5], row[2], row[1], row[3], row[4])
+    return table
+
+
+def test_align_hardware_per_dispatch_binds_one_exact_dispatch_identity():
+    from tests.unit.test_decode import PLAN, two_warps
+    from weaveprof import decode
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    # Adjacent dispatches [0,200] at 90% and [200,400] at 10%: a right-closed membership
+    # test adopts the neighbour's start and averages both to 50% (P0-4).
+    samples = _per_dispatch_samples(
+        [(0, 200, 4242, 1, 7, 90.0), (200, 400, 4242, 2, 8, 10.0)]
+    )
+    aligned, block = decode.align_hardware(
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=4242,
+        dispatch_identity=(1, 7),
+    )
+    assert aligned is not None and len(aligned) == 2
+    assert list(aligned["time"]) == [0, 200]
+    assert aligned["tensor_active_pct"].tolist() == [90.0, 90.0]
+    assert block["resolution"] == "per_dispatch"
+    assert block["sample_period_ns"] is None
+    assert block["available"] is True and block["samples_in_window"] == 1
+    assert block["dispatch_pid"] == 4242
+    assert set(aligned.dtype.names) == {"time", "tensor_active_pct"}  # identity is not a curve
+    second, block2 = decode.align_hardware(
+        timeline, (200, 400), samples, "collector", resolution="per_dispatch", dispatch_pid=4242,
+        dispatch_identity=(2, 8),
+    )
+    assert second is not None and second["tensor_active_pct"].tolist() == [10.0, 10.0]
+    assert block2["samples_in_window"] == 1
+    # A launch whose dispatch identity has no exact aggregate is refused, never averaged.
+    rejected, bad = decode.align_hardware(
+        timeline, (0, 600), samples, "collector", resolution="per_dispatch", dispatch_pid=4242,
+        dispatch_identity=(3, 9),
+    )
+    assert rejected is None and bad["not_collected"] is True
+    assert "no per-dispatch aggregate exactly matches" in bad["why"]
+    # Another process's aggregate is never adopted for this dispatch (P0-2).
+    other, why = decode.align_hardware(
+        timeline, (0, 200), samples, "collector", resolution="per_dispatch", dispatch_pid=99,
+        dispatch_identity=(1, 7),
+    )
+    assert other is None and why["not_collected"] is True
+
+
+def test_per_dispatch_region_hardware_is_unavailable_not_the_dispatch_mean():
+    from tests.unit.test_decode import PLAN, two_warps
+    from weaveprof import decode
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    aligned = np.zeros(2, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    aligned["time"] = [0, 200]
+    aligned["tensor_active_pct"] = [42.0, 42.0]
+    per_region = decode.region_hardware(timeline, aligned, "per_dispatch")
+    assert set(per_region) == set(timeline.refs)
+    # A whole-dispatch aggregate has no region-level time resolution: it is reported as
+    # unavailable, never copied onto every region as if each had been measured (P0-4).
+    assert all(row["tensor_active_pct"] is None for row in per_region.values())
+
+
+def test_figure_draws_per_dispatch_as_annotated_constant_band_without_khz(tmp_path):
+    pytest.importorskip("matplotlib")
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export
+    from weaveprof.export import Selection, figure
+    from weaveprof.platforms.base import HardwareCurve
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    samples = np.zeros(4, [("time", "<i8"), ("tensor_active_pct", "<f8"), ("sm_clock_mhz", "<f8")])
+    samples["time"] = [0, 60, 120, 200]
+    samples["tensor_active_pct"] = [70.0, 80.0, 80.0, 70.0]
+    samples["sm_clock_mhz"] = [2000.0, 2000.0, 2000.0, 2000.0]
+    curves = (
+        HardwareCurve(name="tensor_active_pct", metrics=(), label="MFMA Active %", short="MFMA"),
+        HardwareCurve(
+            name="sm_clock_mhz", metrics=(), label="CU Clock (MHz)", short="CU Clock", unit="mhz"
+        ),
+    )
+    meta = figure.write(
+        [timeline],
+        PROBE,
+        None,
+        shown,
+        tmp_path / "per_dispatch.png",
+        4,
+        samples,
+        curves=curves,
+        hw_freq_hz=200_000,
+        unit_name="CU",
+        lane_group_name="wave",
+        hardware_resolution="per_dispatch",
+    )
+    assert meta["hardware_resolution"] == "per_dispatch"
+    assert meta["panel_a_title"] == "(A) Per-Dispatch Hardware Aggregate (constant band)"
+    assert "per-dispatch HW aggregate" in meta["subtitle"]
+    assert "kHz" not in meta["subtitle"]
+    assert any("per-dispatch aggregate" in text for text in meta["hw_card_texts"])
+    assert not any("kHz" in text for text in meta["hw_card_texts"])
+    assert meta["clock_drawn"] is True
+    prepared = figure._prepare_hardware_curves(
+        samples, curves, span=(0.0, 0.2), resolution="per_dispatch"
+    )
+    curve = next(c for c in prepared if c.name == "tensor_active_pct")
+    assert "per-dispatch aggregate" in curve.label
+    assert list(curve.times_us) == [0.0, 0.2]
+    assert curve.values.tolist() == [75.0, 75.0] and curve.sample_count == 1
+
+
+def test_measured_resolution_outranks_the_platform_default_in_the_figure(tmp_path):
+    pytest.importorskip("matplotlib")
+    from tests.unit.test_decode import PLAN, PROBE, two_warps
+    from weaveprof import decode, export
+    from weaveprof.export import Selection, figure
+    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.platforms.base import HardwareCurve
+
+    timeline = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([timeline], Selection(None, None))
+    samples = np.zeros(2, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+    samples["time"] = [0, 200]
+    samples["tensor_active_pct"] = [70.0, 70.0]
+    curves = (
+        HardwareCurve(name="tensor_active_pct", metrics=(), label="MFMA Active %", short="MFMA"),
+    )
+    kernels = np.zeros(
+        0, [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
+    )
+
+    def draw(resolution, default, name):
+        hw = HardwareData(
+            "collector", 200_000, {0: samples}, {0: "GPU-0"}, (), resolution=resolution
+        )
+        capture = CaptureData("collector", "0", kernels, (), (), hw, 0, 0)
+        return figure.write(
+            [timeline], PROBE, capture, shown, tmp_path / name, 4, samples,
+            curves=curves, hw_freq_hz=200_000, unit_name="CU", lane_group_name="wave",
+            hardware_resolution=default,
+        )
+
+    # What this run actually measured wins over the platform's description (P0-3): a
+    # per-dispatch capture is never drawn or labelled as a kHz time series.
+    meta = draw("per_dispatch", "time_series", "measured_per_dispatch.png")
+    assert meta["hardware_resolution"] == "per_dispatch"
+    assert "kHz" not in meta["subtitle"]
+    assert not any("kHz" in text for text in meta["hw_card_texts"])
+    # The reverse direction too: a sampled series stays a series even if the description
+    # defaults to per-dispatch aggregates.
+    sampled = draw("time_series", "per_dispatch", "measured_time_series.png")
+    assert sampled["hardware_resolution"] == "time_series"
+
+
+# --- Astra R5 P1-1: a lost target identity is refused, never degraded --------------
+
+
+def _process_dir(out_dir: Path, name: str) -> Path:
+    proc = out_dir / name
+    proc.mkdir(exist_ok=True)
+    return proc
+
+
+def test_a_string_pid_is_refused_instead_of_dropping_the_target(tmp_path):
+    """The run's real target was pid 123, but result.json holds the string "123".
+    Skipping it would leave `targets` empty and let the reader accept pid 987's report
+    on the same card through a device-only intersection."""
+    proc = _process_dir(tmp_path, "process-0")
+    (proc / "result.json").write_text(json.dumps({"pid": "123", "device": {"uuid": "GPU-a"}}))
+    with pytest.raises(ValueError, match="process-0"):
+        capture._run_process_targets(tmp_path)
+    # The same identity as a strict int is read, card and all.
+    (proc / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    assert capture._run_process_targets(tmp_path) == [("GPU-a", 123)]
+
+
+@pytest.mark.parametrize(
+    "text, match",
+    [
+        (None, "wrote no result.json"),
+        ('{"pid": ', "unreadable or corrupt"),
+        ("[123]", "not a JSON object"),
+        ('"123"', "not a JSON object"),
+        (json.dumps({"pid": "123"}), "not a positive int"),
+        (json.dumps({"pid": True}), "not a positive int"),
+        (json.dumps({"pid": 0}), "not a positive int"),
+        (json.dumps({"pid": -123}), "not a positive int"),
+        (json.dumps({"pid": 123.0}), "not a positive int"),
+        (json.dumps({"device": {"uuid": "GPU-a"}}), "not a positive int"),
+    ],
+)
+def test_a_missing_corrupt_or_mistyped_target_identity_is_refused(tmp_path, text, match):
+    proc = _process_dir(tmp_path, "process-0")
+    if text is not None:
+        (proc / "result.json").write_text(text)
+    with pytest.raises(ValueError, match=match):
+        capture._run_process_targets(tmp_path)
+
+
+@pytest.mark.parametrize("broken", ["missing", "corrupt", "string"])
+def test_one_broken_process_dir_refuses_the_whole_target_set(tmp_path, broken):
+    """Two processes ran and the second one's identity is unreadable. Returning only the
+    first would silently shrink the verified target set to a subset of the capture."""
+    good = _process_dir(tmp_path, "process-0")
+    (good / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    bad = _process_dir(tmp_path, "process-1")
+    if broken == "corrupt":
+        (bad / "result.json").write_text('{"pid": ')
+    elif broken == "string":
+        (bad / "result.json").write_text(json.dumps({"pid": "456"}))
+    with pytest.raises(ValueError, match="process-1"):
+        capture._run_process_targets(tmp_path)
+
+
+def test_every_honest_identity_is_read_including_a_process_that_named_no_card(tmp_path):
+    first = _process_dir(tmp_path, "process-0")
+    (first / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    second = _process_dir(tmp_path, "process-1")
+    (second / "result.json").write_text(json.dumps({"pid": 456}))
+    assert capture._run_process_targets(tmp_path) == [("GPU-a", 123), ("", 456)]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert capture._run_process_targets(empty) == []
+
+
+def test_capture_read_refuses_a_corrupt_target_identity_and_still_cleans_up(tmp_path):
+    """The refusal reaches the production reader: `capture.read` cannot hand an empty
+    target set to the backend, and the raw collection is still removed."""
+    raw = tmp_path / capture.RAW_DIR
+    make_export(raw)
+    proc = _process_dir(tmp_path, "process-0")
+    (proc / "result.json").write_text(json.dumps({"pid": "123"}))
+    with pytest.raises(ValueError, match="process-0"):
+        capture.read(H20, tmp_path)
+    assert not raw.exists()
+
+
+def test_the_read_hands_every_verified_target_to_the_backend(tmp_path, monkeypatch):
+    raw = tmp_path / capture.RAW_DIR
+    make_export(raw)
+    proc = _process_dir(tmp_path, "process-0")
+    (proc / "result.json").write_text(json.dumps({"pid": 123, "device": {"uuid": "GPU-a"}}))
+    real = capture.vendor_of(H20)
+    seen = {}
+
+    class Recording:
+        def read(self, *args, **kwargs):
+            seen["targets"] = kwargs.get("targets")
+            return real.read(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "vendor_of", lambda platform: Recording())
+    data = capture.read(H20, tmp_path)
+    assert seen["targets"] == [("GPU-a", 123)]
+    assert data.names == ("gemm", "reduce")
+
+def test_explicit_collector_root_is_independent_of_program_tmpdir(tmp_path, monkeypatch):
+    root = tmp_path / "collector"
+    root.mkdir()
+    monkeypatch.setenv("WEAVEPROF_COLLECTOR_ROOT", str(root))
+    assert capture._local_tmp_root() == root.resolve()
+    assert runner._allowed("WEAVEPROF_COLLECTOR_ROOT")
+    link = tmp_path / "link"
+    link.symlink_to(root, target_is_directory=True)
+    for bad in ("relative", str(tmp_path / "missing"), str(link)):
+        monkeypatch.setenv("WEAVEPROF_COLLECTOR_ROOT", bad)
+        with pytest.raises(ValueError, match="absolute directory"):
+            capture._local_tmp_root()
