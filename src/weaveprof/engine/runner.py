@@ -20,13 +20,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 import weaveprof
-from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.probe import FILE_NAME as PROBE_FILE
-from weaveprof.formats.run import FILE_NAME as RUN_FILE
-from weaveprof.formats.run import RunSpec
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.model import RunOutcome, RunPlan
-from weaveprof.platforms import VENDORS
+from weaveprof.backends import VENDORS
+from weaveprof.engine.formats.feedback import Problem, Rejected
+from weaveprof.engine.formats.probe import FILE_NAME as PROBE_FILE
+from weaveprof.engine.formats.run import FILE_NAME as RUN_FILE
+from weaveprof.engine.formats.run import RunSpec
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.model import RunOutcome, RunPlan
 
 # Environment allow-list: base names plus vendor-declared variables (prefix ends in "_").
 ALLOWED = (

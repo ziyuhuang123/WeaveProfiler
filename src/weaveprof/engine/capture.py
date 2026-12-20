@@ -25,10 +25,10 @@ from typing import Any, NoReturn
 import numpy as np
 
 import weaveprof
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, CapturePlan
-from weaveprof.platforms import vendor_of
-from weaveprof.platforms.base import Platform
+from weaveprof.backends import vendor_of
+from weaveprof.backends.base import Platform
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.engine.model import CaptureData, CapturePlan
 
 LAUNCH_FILE = "launch.json"  # inside raw/: what the launcher saw inside the run
 ENV_FILE = "env.json"  # inside raw/, mode 0600: restored by _restore_env under sudo
@@ -163,7 +163,7 @@ def command_prefix(
     process (without touching disk until `launch` runs) so cleanup stays bound to this
     run even if the child exits before writing `launch.json`.
     """
-    starter = _prologue("from weaveprof import capture; capture._main()")
+    starter = _prologue("from weaveprof.engine import capture; capture._main()")
     flags = ["--trace-only"] if trace_only else []
     valid_freq = _positive_int(freq_override_hz)
     if valid_freq is not None:
@@ -580,7 +580,7 @@ def launch(
                 )
             else:
                 frequency_hz = valid_override or platform.metric_frequency_hz
-        restore = _prologue("from weaveprof import capture; capture._restore_env()")
+        restore = _prologue("from weaveprof.engine import capture; capture._restore_env()")
         if elevate:
             env_file = raw_dir / ENV_FILE
             _write_no_follow(env_file, json.dumps(orig_env), mode=0o600, excl=True)

@@ -70,14 +70,14 @@ from importlib import metadata
 from pathlib import Path
 
 import weaveprof
-from weaveprof.formats import artifacts, declared, paths
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats import run as run_format
-from weaveprof.formats.feedback import Problem, Rejected, pointer, read_json, validate
-from weaveprof.formats.run import Tolerance
-from weaveprof.formats.seal import Dependency, SealFile, Status, VerifyResult
-from weaveprof.formats.vocab import Action, Check, HardwareMode
-from weaveprof.hosts.base import NAME
+from weaveprof.engine.formats import artifacts, declared, paths
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats import run as run_format
+from weaveprof.engine.formats.feedback import Problem, Rejected, pointer, read_json, validate
+from weaveprof.engine.formats.run import Tolerance
+from weaveprof.engine.formats.seal import Dependency, SealFile, Status, VerifyResult
+from weaveprof.engine.formats.vocab import Action, Check, HardwareMode
+from weaveprof.integrations.hosts.base import NAME
 
 VERSION = 1  # the shape of seal.json this code writes and reads
 
@@ -454,7 +454,7 @@ def _engine_hash(root: Path | None = None) -> str:
     between files changes it even when every byte is still somewhere. Compiled caches
     are left out: they are derived from these files and are not what anyone would check.
     """
-    base = root or Path(__file__).resolve().parent
+    base = root or Path(weaveprof.__file__).resolve().parent
     digest = hashlib.sha256()
     assets = sorted(
         (
