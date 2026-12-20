@@ -678,6 +678,78 @@ def test_hardware_off_says_so_and_changes_nothing(call):
     assert hardware == {"available": False, "why": "not asked for (hardware off)"}
 
 
+@pytest.mark.parametrize("mode", [HardwareMode.DIRECT, HardwareMode.SUDO])
+def test_hardware_requested_without_a_curve_never_draws_the_figure(call, monkeypatch, mode):
+    """A caller who asked for hardware counters gets no overview.png when the shown GPU
+    has no aligned curve: figure.write is never called, and notices/feedback say why."""
+    source, inputs, out, _ = call
+    def available(platform, requested):
+        return False, ("counters unavailable" if requested == mode else "no collector here")
+
+    monkeypatch.setattr(pipeline.capture, "available", available)
+
+    def never_write(*args, **kwargs):
+        raise AssertionError("figure.write must not run without an aligned hardware curve")
+
+    monkeypatch.setattr(pipeline.figure, "write", never_write)
+    result = pipeline.profile(source, inputs, mode, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    assert not (out / "overview.png").exists()
+    summary = json.loads((out / "summary.json").read_text())
+    assert any("overview.png was not drawn" in n for n in summary["notices"])
+    assert "panel_c" not in summary["shown_in_figure"]
+    feedback = json.loads((out / "feedback.json").read_text())
+    refusal = next(p for p in feedback["problems"] if "overview.png was not drawn" in p["what"])
+    assert refusal["who"] == "user" and refusal["measured"]["hardware_mode"] == mode.value
+    assert "--hardware off" in feedback["next"]
+
+
+def test_hardware_off_draws_the_software_figure_without_a_hardware_curve(call, monkeypatch):
+    """Only an explicit --hardware off asks for the software-only picture: it is drawn,
+    with hardware=None, and the call passes."""
+    source, inputs, out, _ = call
+    seen: list[dict] = []
+    real_write = pipeline.figure.write
+
+    def spy_write(*args, **kwargs):
+        seen.append(dict(kwargs))
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline.figure, "write", spy_write)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.PASS, result.error
+    assert (out / "overview.png").is_file() and seen[-1]["hardware"] is None
+
+
+def test_a_stale_figure_is_removed_when_the_shown_gpu_has_no_hardware_curve(tmp_path):
+    """A picture an earlier call left beside this call's summary would be read as this
+    call's, so refusing the figure removes it."""
+    artifacts = tmp_path / "art"
+    artifacts.mkdir()
+    stale = artifacts / "overview.png"
+    stale.write_bytes(b"an earlier call's picture")
+    probe = probe_format.ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "work", "file": "k.cu", "lines": [3, 4]}],
+        }
+    )
+    one = pipeline._Call(
+        tmp_path / "src", tmp_path / "in", HardwareMode.DIRECT, artifacts, tmp_path / "work"
+    )
+    problem = one._draw(
+        [], probe, None, Selection(None, None), platforms.load("h20"),
+        {"0": (None, {"available": False, "why": "no samples in the kernel window"})},
+        chosen_gpu="0",
+    )
+    assert problem is not None and problem.who == "user"
+    assert problem.measured["why"] == "no samples in the kernel window"
+    assert not stale.exists()
+    assert any("overview.png was not drawn" in n for n in one.notices)
+    assert one.figure_next == pipeline.FIGURE_NO_HARDWARE_NEXT
+
+
 def test_a_program_that_did_not_run_as_the_caller_is_refused(call):
     """The tested program must run as the caller, never elevated."""
     source, inputs, out, _ = call
@@ -1708,6 +1780,58 @@ def test_high_freq_missed_window_retries_once_at_secondary_freq_and_passes(call,
     )
     assert summary["per_gpu"][0]["hardware"]["available"] is True
     assert draw_kwargs[-1]["hw_freq_hz"] == 20000
+
+
+def test_capture_and_low_freq_retry_decode_through_one_path(call, monkeypatch):
+    """The first capture and the low-frequency retry read timelines, recorded windows and
+    hardware rows through the same helper, over the same GPU labels, so the two cannot
+    drift apart."""
+    source, inputs, out, _ = call
+    monkeypatch.setattr(
+        pipeline.capture,
+        "available",
+        lambda platform, mode: (mode == HardwareMode.SUDO, "sudo ready"),
+    )
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    real_runner_run = pipeline.runner.run
+
+    def fake_runner(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+        outcome = real_runner_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+        if out_dir.name in ("run6-record", "run6-record-lowfreq"):
+            raw = out_dir / pipeline.capture.RAW_DIR
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+        return outcome
+
+    def fake_read(platform, out_dir, sudo_cleanup=False):
+        (proc_dir,) = out_dir.glob("process-*")
+        pid = json.loads((proc_dir / "result.json").read_text())["pid"]
+        low = out_dir.name == "run6-record-lowfreq"
+        return _make_hw_capture([(pid, "u0")], 20000 if low else 200000, in_window=low)
+
+    real_decode = pipeline._Call._decode_recording_run
+    decoded: list[dict] = []
+
+    def spy_decode(self, run6, *args, **kwargs):
+        timelines, windows, rows = real_decode(self, run6, *args, **kwargs)
+        assert set(timelines) == set(rows) and set(windows) <= set(timelines)
+        decoded.append(
+            {
+                "gpus": sorted(timelines),
+                "available": [r[1].get("available") for _, r in sorted(rows.items())],
+            }
+        )
+        return timelines, windows, rows
+
+    monkeypatch.setattr(pipeline.runner, "run", fake_runner)
+    monkeypatch.setattr(pipeline.capture, "read", fake_read)
+    monkeypatch.setattr(pipeline._Call, "_decode_recording_run", spy_decode)
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert result.code == ExitCode.PASS, result.error
+    assert len(decoded) == 2
+    assert decoded[0]["gpus"] == decoded[1]["gpus"] == ["0"]
+    assert decoded[0]["available"] == [False]  # 200 kHz missed the window
+    assert decoded[1]["available"] == [True]  # 20 kHz aligned
 
 
 def test_low_freq_retry_skips_at_secondary_and_does_not_loop_when_still_empty(call, monkeypatch):

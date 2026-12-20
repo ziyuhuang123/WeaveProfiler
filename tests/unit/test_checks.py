@@ -182,6 +182,26 @@ def test_runs_of_the_original_that_differ_are_the_users_to_judge(tmp_path):
     assert problem.where == "run.json:/tolerance" and problem.measured["at"] == [2, 3]
 
 
+def test_each_saved_output_is_read_once_per_name_not_once_per_question(tmp_path, monkeypatch):
+    """The run-to-run comparison and the stateful-call agreement check ask about the same
+    saved files. An output can be hundreds of megabytes, so each is read from disk once
+    per name, and the answer is unchanged."""
+    found = evidence(tmp_path)
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def counting(self):
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    result = checks.output(found)
+    assert result.passed
+    twice = sorted({p.name for p in reads if reads.count(p) > 1})
+    assert twice == [], f"read more than once: {twice}"
+    assert len(reads) == 6  # two original runs x two calls, plus the instrumented run
+
+
 def test_outputs_flipping_between_two_results_are_not_called_stateful(tmp_path):
     """UI 1.6: a kernel jumping between two results (AMD MegaMoE) must not be
     taken for a stateful call; that needs both runs to agree call for call."""
@@ -1191,6 +1211,153 @@ def test_records_launch_shape_uses_platform_warp_size(tmp_path):
     )
     (problem,) = checks.records(bad).problems
     assert problem.measured["warps_per_cta"] == 3 and problem.measured["built_for"] == 2
+
+
+def test_records_rejects_outer_loop_monolith_shell_with_agent_move_and_allows_per_tile(tmp_path):
+    """Option A: a loop-depth-0 region wrapping a loop into 1 full-warp monolith span with no inner
+    probes fails Check.RECORDS (`who='agent'`, `action=Action.MOVE`), while per-tile probes inside
+    the loop pass cleanly."""
+    import hashlib
+
+    from weaveprof.formats.probe import ProbeSpec
+    from weaveprof.frontends import get as frontend_of
+
+    cu = (
+        "__global__ void tile_kern(float* out, int n) {\n"
+        "    int tid = threadIdx.x;\n"
+        "    float acc = 0.0f;\n"
+        "    while (tid < n) {\n"
+        "        for (int k = 0; k < 64; ++k) {\n"
+        "            acc += out[k];\n"
+        "        }\n"
+        "        out[tid] = acc;\n"
+        "        tid += blockDim.x;\n"
+        "    }\n"
+        "}\n"
+    )
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "k.cu").write_text(cu, encoding="utf-8")
+    digest = "sha256:" + hashlib.sha256(cu.encode("utf-8")).hexdigest()
+
+    # 1. Bad outer-loop shell: lines [4, 10] wrap the outer `while` loop -> 1 execution spanning 95%
+    bad_spec = ProbeSpec.model_validate(
+        {
+            "kernel": "tile_kern",
+            "sources": {"k.cu": digest},
+            "regions": [{"name": "whole_loop", "file": "k.cu", "lines": [4, 10]}],
+        }
+    )
+    bad_plan = frontend_of("cuda_cpp").plan(bad_spec, src_dir)
+    assert bad_plan.enclosed_loops == {"/regions/0": (4, 10)}
+    bad_buf = make(
+        {
+            0: {
+                "t0": 0, "c0": 0, "rate": 1.0, "end": 200_000, "sm": 0,
+                "records": [(2_000, 1, 0), (196_000, 2 | END, 0)],
+            }
+        },
+        1,
+        grid=(1, 1, 1),
+        block=(32, 1, 1),
+    )
+    bad_ev = dataclasses_replace(
+        evidence(tmp_path / "shell_bad", gpus={"0": decode.timeline_of(bad_buf, 1, bad_plan)}),
+        probe=bad_spec,
+        plan=bad_plan,
+    )
+    res_bad = checks.records(bad_ev)
+    assert not res_bad.passed
+    (prob,) = res_bad.problems
+    assert (prob.check, prob.action, prob.who, prob.where) == (
+        Check.RECORDS, Action.MOVE, "agent", "probe.json:/regions/0/lines"
+    )
+    assert prob.measured["enclosed_loop_lines"] == [4, 10]
+
+    # 2. Good per-tile probe: lines [5, 7] wrap the inner K-loop INSIDE `while (tid < n)` -> passes!
+    good_spec = ProbeSpec.model_validate(
+        {
+            "kernel": "tile_kern",
+            "sources": {"k.cu": digest},
+            "regions": [{"name": "tile_k_loop", "file": "k.cu", "lines": [5, 7]}],
+        }
+    )
+    good_plan = frontend_of("cuda_cpp").plan(good_spec, src_dir)
+    assert good_plan.enclosed_loops == {}
+    good_recs = [
+        pt
+        for it in range(16)
+        for pt in ((it * 12_000 + 500, 1, 0), (it * 12_000 + 11_000, 2 | END, 0))
+    ]
+    good_buf = make(
+        {0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 200_000, "sm": 0, "records": good_recs}},
+        1,
+        grid=(1, 1, 1),
+        block=(32, 1, 1),
+    )
+    good_ev = dataclasses_replace(
+        evidence(tmp_path / "shell_good", gpus={"0": decode.timeline_of(good_buf, 1, good_plan)}),
+        probe=good_spec,
+        plan=good_plan,
+    )
+    assert checks.records(good_ev).passed
+
+    # 3. No false positive on `small_loop + expensive_call()` or cross-function inner helper probes
+    cu_helper = (
+        "__device__ void do_tile(float* out, int tid) {\n"
+        "    out[tid] += 1.0f;\n"
+        "}\n"
+        "__global__ void helper_kern(float* out, int n) {\n"
+        "    int tid = threadIdx.x;\n"
+        "    for (int i = 0; i < 4; ++i) {\n"
+        "        out[tid] += 0.5f;\n"
+        "    }\n"
+        "    do_tile(out, tid);\n"
+        "    while (tid < n) {\n"
+        "        do_tile(out, tid);\n"
+        "        tid += blockDim.x;\n"
+        "    }\n"
+        "}\n"
+    )
+    h_dir = tmp_path / "src_h"
+    h_dir.mkdir()
+    (h_dir / "h.cu").write_text(cu_helper, encoding="utf-8")
+    h_sha = "sha256:" + hashlib.sha256(cu_helper.encode("utf-8")).hexdigest()
+    h_spec = ProbeSpec.model_validate(
+        {
+            "kernel": "helper_kern",
+            "sources": {"h.cu": h_sha},
+            "regions": [
+                {"name": "loop_plus_call", "file": "h.cu", "lines": [6, 9]},
+                {"name": "outer_with_helper", "file": "h.cu", "lines": [10, 13]},
+                {"name": "inner_helper", "file": "h.cu", "lines": [2, 2]},
+            ],
+        }
+    )
+    h_plan = frontend_of("cuda_cpp").plan(h_spec, h_dir)
+    # `loop_plus_call` has a sibling call outside the loop -> NOT in enclosed_loops!
+    assert "/regions/0" not in h_plan.enclosed_loops
+    assert h_plan.enclosed_loops == {"/regions/1": (10, 13)}
+    # At runtime `inner_helper` executes inside `outer_with_helper` -> NOT rejected!
+    h_recs = [
+        (500, 1, 0), (5_000, 5, 0), (8_000, 6 | END, 0), (9_000, 2 | END, 0),
+        (10_000, 3, 0),
+        (12_000, 5, 0), (50_000, 6 | END, 0),
+        (52_000, 5, 0), (90_000, 6 | END, 0),
+        (195_000, 4 | END, 0),
+    ]
+    h_buf = make(
+        {0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 200_000, "sm": 0, "records": h_recs}},
+        1,
+        grid=(1, 1, 1),
+        block=(32, 1, 1),
+    )
+    h_ev = dataclasses_replace(
+        evidence(tmp_path / "shell_helper", gpus={"0": decode.timeline_of(h_buf, 1, h_plan)}),
+        probe=h_spec,
+        plan=h_plan,
+    )
+    assert checks.records(h_ev).passed
 
 
 # --- Diagnostic checks: launches, overhead, and binary inspection -----------
