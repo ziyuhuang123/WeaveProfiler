@@ -11,10 +11,11 @@ import numpy as np
 import pytest
 
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.platforms import VENDORS, detect, load
+from weaveprof.platforms import VENDORS, detect, load, tools
 from weaveprof.platforms.base import Gpu, HardwareCurve
 from weaveprof.platforms.ppu import (
     Ppu,
+    _dispatch_offset,
     _functions,
     _hardware,
     _mnemonic,
@@ -453,3 +454,480 @@ def test_the_memory_curve_is_the_collectors_allocated_memory_fraction(tmp_path, 
     assert table["time"].tolist() == [t + REAL_OFFSET for t in times]
     assert table["memory_allocated_pct"].tolist() == [30.0, 40.0, 40.0, 40.0]
     assert table["sm_active_pct"].tolist() == [80.0, 80.0, 80.0, 80.0]
+
+
+def test_the_kernel_report_device_column_is_read_under_either_spelling(tmp_path, monkeypatch):
+    """asys 2.1.2 writes `DevId` in the kernel report and `Device ID` in the metric
+    report; both name the same physical index, so both must align."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(347322 << 24, 2, 1000000, 1000100), (347322 << 24, 2, 1200000, 1200100)])
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    metric_rows = [
+        {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_cu_clock_frequency",
+         "Value": "1300000000.0", "Unit": "Hz"},
+        {"Device ID": "2", "Start (ns)": "0", "Name": "device__state_compute_utilization",
+         "Value": "0.42"},
+        {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_cu_clock_frequency",
+         "Value": "1300000000.0", "Unit": "Hz"},
+        {"Device ID": "2", "Start (ns)": "100000", "Name": "device__state_compute_utilization",
+         "Value": "0.55"},
+    ]
+    for column in ("DevId", "Device ID"):
+        kernel_rows = [
+            {column: "2", "PID": "347322", "Kernel Name": "tiled_gemm",
+             "Kernel Start (ns)": "200500"},
+            {column: "2", "PID": "347322", "Kernel Name": "tiled_gemm",
+             "Kernel Start (ns)": "500"},
+        ]
+        monkeypatch.setattr(
+            "weaveprof.platforms.ppu._stats_csv",
+            lambda _report, stem, _rule, rows=kernel_rows: (
+                metric_rows if stem == "metrics" else rows
+            ),
+        )
+        hardware = _hardware(
+            report, database, _device_metrics(), [(2, "GPU-a")], 10000
+        )
+        assert hardware is not None
+        table = hardware.samples[2]
+        assert table["time"].tolist() == [999500, 1099500]
+        assert table["sm_active_pct"].tolist() == pytest.approx([42.0, 55.0])
+
+
+def _clock_hardware(tmp_path, monkeypatch, value_column, unit, raw):
+    report = tmp_path / "collect-x.asysrep"
+    database = tmp_path / "collect-x.sqlite"
+    report.write_bytes(b"")
+    database.write_bytes(b"")
+    row = {
+        "Device ID": "2", "Start (ns)": "0",
+        "Name": "device__state_cu_clock_frequency", value_column: raw,
+    }
+    if unit is not None:
+        row["Unit"] = unit
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: [row] if stem == "metrics" else [_kern_row(2, 347322, 0)],
+    )
+    monkeypatch.setattr("weaveprof.platforms.ppu._dispatch_offset", lambda *_args: 0)
+    return _hardware(report, database, _device_metrics(), [(2, "GPU-a")], 10000)
+
+
+@pytest.mark.parametrize(
+    "value_column, unit, raw",
+    [
+        ("Value", "Hz", "1300000000"),
+        ("Value", "kHz", "1300000"),
+        ("Value (MHz)", None, "1300"),
+        ("Value", "GHz", "1.3"),
+        ("Value [kHz]", None, "1300000"),
+    ],
+)
+def test_the_clock_curve_uses_only_its_declared_frequency_unit(
+    tmp_path, monkeypatch, value_column, unit, raw
+):
+    """P1-5: explicit Hz/kHz/MHz/GHz metadata, not the values' magnitude, sets the scale."""
+    hardware = _clock_hardware(tmp_path, monkeypatch, value_column, unit, raw)
+    assert hardware is not None
+    assert hardware.samples[2]["sm_clock_mhz"].tolist() == [pytest.approx(1300.0)]
+
+
+@pytest.mark.parametrize(
+    "value_column, unit, match",
+    [
+        ("Value", None, "does not declare"),
+        ("Value", "THz", "unsupported frequency unit"),
+        ("Value (MHz)", "GHz", "conflicting frequency units"),
+    ],
+)
+def test_the_clock_curve_refuses_missing_unknown_or_conflicting_units(
+    tmp_path, monkeypatch, value_column, unit, match
+):
+    with pytest.raises(ValueError, match=match):
+        _clock_hardware(tmp_path, monkeypatch, value_column, unit, "1300000000")
+
+
+@pytest.mark.parametrize(
+    "kernel_rows, match",
+    [
+        # No common (device, pid, kernel): a different process's report.
+        ([_kern_row(2, 999, 500)], "no common"),
+        # Same pid/device and counts, but a different kernel name.
+        ([_kern_row(2, 347322, 500, name="other_kernel"),
+          _kern_row(2, 347322, 200500, name="other_kernel")], "does not match"),
+        # The offset disagrees between the two matched dispatches.
+        ([_kern_row(2, 347322, 500), _kern_row(2, 347322, 200700)], "disagree"),
+        # One dispatch missing from the report: counts differ.
+        ([_kern_row(2, 347322, 500)], "not the same capture"),
+        # A report row without the dispatch identity cannot be aligned at all.
+        ([{"Kernel Start (ns)": "500"}], "lacks Device ID"),
+    ],
+)
+def test_the_dispatch_offset_refuses_unmatched_or_inconsistent_events(
+    tmp_path, monkeypatch, kernel_rows, match
+):
+    """P1-2: never 'DB min start minus CSV first row' -- mismatched or absent common
+    dispatches refuse the hardware alignment explicitly."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(347322 << 24, 2, 1000000, 1000100), (347322 << 24, 2, 1200000, 1200100)])
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: [{"Device ID": "2", "Start (ns)": "0",
+                                       "Name": "device__state_compute_utilization", "Value": "1"}]
+        if stem == "metrics" else kernel_rows,
+    )
+    with pytest.raises(ValueError, match=match):
+        _hardware(report, database, _device_metrics(), [(2, "GPU-a")], 10000)
+
+
+def test_the_dispatch_offset_matches_each_process_and_device_separately(tmp_path, monkeypatch):
+    """P1-2: multi-process, multi-device, interleaved and shuffled rows still pair
+    k-th-with-k-th inside each (device, pid, kernel) group."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(
+        database,
+        [
+            (100 << 24, 0, 5000, 5100), (200 << 24, 1, 9000, 9100),
+            (100 << 24, 0, 7000, 7100), (200 << 24, 1, 11000, 11100),
+        ],
+    )
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    kernel_rows = [
+        _kern_row(1, 200, 5000), _kern_row(0, 100, 1000),
+        _kern_row(1, 200, 7000), _kern_row(0, 100, 3000),
+    ]
+    metric_rows = [
+        {"Device ID": str(d), "Start (ns)": "0",
+         "Name": "device__state_compute_utilization", "Value": "0.08"}
+        for d in (0, 1)
+    ]
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: metric_rows if stem == "metrics" else kernel_rows,
+    )
+    hardware = _hardware(report, database, _device_metrics(), [(0, "GPU-a"), (1, "GPU-b")], 10000)
+    assert hardware is not None
+    # Every pair agrees on offset 4000; each device's samples land on its own axis.
+    assert hardware.samples[0]["time"].tolist() == [4000]
+    assert hardware.samples[1]["time"].tolist() == [4000]
+
+
+def test_dispatch_alignment_groups_interleaved_kernels_before_pairing(tmp_path):
+    """P1-2: k-th means k-th dispatch of that kernel, not of the whole process."""
+    import sqlite3
+
+    database = tmp_path / "collect-x.sqlite"
+    pid = 100 << 24
+    _kernel_db(database, [(pid, 0, 1000, 1100), (pid, 0, 3000, 3100)])
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO StringIds VALUES (3, '_Z5otherv')")
+        db.execute("INSERT INTO StringIds VALUES (4, 'other')")
+        db.execute(
+            "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, 0, 2000, 2100, 3, 4)", (pid,)
+        )
+        db.execute(
+            "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, 0, 4000, 4100, 3, 4)", (pid,)
+        )
+    reported = [
+        _kern_row(0, 100, 3500, "other"),
+        _kern_row(0, 100, 500),
+        _kern_row(0, 100, 1500, "other"),
+        _kern_row(0, 100, 2500),
+    ]
+    assert _dispatch_offset(database, reported) == 500
+
+
+def test_a_report_and_an_export_of_different_stems_are_refused(tmp_path, monkeypatch):
+    """P1-2: A.asysrep must never be blindly paired with B.sqlite."""
+    _kernel_db(tmp_path / "collect-b.sqlite", [(347322 << 24, 2, 100, 200)])
+    (tmp_path / "collect-a.asysrep").write_bytes(b"")
+    monkeypatch.setattr(Ppu, "hardware_devices", lambda self, env: [(2, "GPU-a")])
+    with pytest.raises(ValueError, match="not the same collection"):
+        Ppu().read(tmp_path, load("zw_m890p"), None)
+
+
+def test_an_unseen_physical_device_is_isolated_not_collided_onto_ordinal_zero(
+    tmp_path, monkeypatch
+):
+    """P0-2: only physical GPU 2 is visible (ordinal 0). An interfering event on
+    physical GPU 0 must not fall back to ordinal 0 and steal the run's attribution."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(
+        database,
+        [(347322 << 24, 2, 100, 200), (347322 << 24, 0, 150, 250)],
+    )
+    monkeypatch.setattr(Ppu, "hardware_devices", lambda self, env: [(2, "GPU-2")])
+    vendor = Ppu()
+    scoped = vendor.read(tmp_path, load("zw_m890p"), "2")
+    assert scoped.kernels["device"].tolist() == [0, -1]
+    # Launch attribution on the run's ordinal sees only the visible device's launch.
+    from weaveprof import capture
+
+    assert capture.process_durations(scoped, "_Z10tiled_gemmPK6__halfS1_Pfiii", 347322, device=0) \
+        .tolist() == [100]
+    assert capture.process_durations(scoped, "_Z10tiled_gemmPK6__halfS1_Pfiii", 347322, device=1) \
+        .tolist() == []
+
+
+def test_the_tools_merge_prefers_the_ppu_disassembler():
+    listed = {t.role: t for t in tools()}
+    assert listed["disassembler"].name in {"hgobjdump", "cuobjdump", "nvdisasm"}
+
+
+def _handshake_rounds(offset: int = 5000, n: int = 16):
+    """(t0_a, t1, t0_b) triples: domain 1's timer reads `offset` ticks late, round i's
+    round trip is 20000 + 1000*i ticks, so round 0 is the minimum-RTT one."""
+    rounds = []
+    for i in range(n):
+        a = 1_000_000 + i * 100_000
+        rtt = 20_000 + 1000 * i
+        rounds.append((a, a + rtt // 2 + offset, a + rtt))
+    return rounds
+
+
+def test_the_pingpong_estimator_intersects_every_rounds_feasible_interval():
+    from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS, _pingpong_offset
+
+    assert _CALIBRATION_ROUNDS == 16
+    offset, uncertainty = _pingpong_offset(_handshake_rounds(), 866_666_667)
+    assert offset == 5000
+    # The tightest round (round 0) bounds the intersection to [-5000, 15000]: its
+    # midpoint is 5000 and half its width (10000 ticks) is the error, in ns, rounded up.
+    assert uncertainty == (10_000 * 1_000_000_000 + 866_666_666) // 866_666_667
+    # A tighter round narrows the intersection, and its own asymmetry sets the midpoint.
+    rounds = _handshake_rounds()
+    rounds[7] = (500, 500 + 9500 + 5003, 500 + 19000)
+    offset, uncertainty = _pingpong_offset(rounds, 1_000_000_000)
+    assert offset == 5003 and uncertainty == 9500
+
+
+@pytest.mark.parametrize(
+    "rounds",
+    [
+        [],
+        [(100, 150, 50)],  # b < a: the round's own readings are unordered
+        [(100, 150.0, 200)],  # not integer ticks
+        [(100, True, 200)],  # a bool is not a tick count
+        [(0, 9, 10), (10, 30, 20)],  # feasible [-1,9] vs [10,20]: empty intersection
+    ],
+)
+def test_unordered_or_contradictory_handshakes_are_refused_not_averaged(rounds):
+    from weaveprof.platforms.ppu import _pingpong_offset
+
+    assert _pingpong_offset(rounds, 1_000_000_000) is None
+
+
+def test_a_legal_offset_outside_the_raw_readings_is_calibrated_not_refused():
+    """P1-1: `a=1000, t=1105, b=1010` is causal for d=100 (1000 <= 1105-100 <= 1010) even
+    though t lies outside [a, b]: comparing the two uncalibrated clocks directly would
+    demand a zero offset and refuse every real one."""
+    from weaveprof.platforms.ppu import _pingpong_offset
+
+    assert _pingpong_offset([(1000, 1105, 1010)], 1_000_000_000) == (100, 5)
+    # A negative offset is equally legal: domain 1's timer reads behind domain 0's.
+    assert _pingpong_offset([(100, 50, 200)], 1_000_000_000) == (-100, 50)
+
+
+def test_rounds_that_contradict_each_other_are_refused_not_min_rtt_picked():
+    """P1-1: round 1 allows d in [-1,9] and round 2 only [-11,1]. The minimum-RTT round
+    would pick 4, which round 2 forbids; the intersection [-1,1] is the honest answer."""
+    from weaveprof.platforms.ppu import _pingpong_offset
+
+    round1, round2 = (0, 9, 10), (0, 1, 12)
+    assert (round1[1] - round1[2], round1[1] - round1[0]) == (-1, 9)
+    assert (round2[1] - round2[2], round2[1] - round2[0]) == (-11, 1)
+    offset, uncertainty = _pingpong_offset([round1, round2], 1_000_000_000)
+    assert offset == 0 and uncertainty == 1
+    assert -1 <= offset <= 9 and -11 <= offset <= 1
+    # Reversing the rounds cannot change the answer: the intersection is order-free.
+    assert _pingpong_offset([round2, round1], 1_000_000_000) == (offset, uncertainty)
+
+
+def _calibration_mocks(monkeypatch, stdout: str, gpus=True, devices=True):
+    """Stub the listing, compiler lookup and tool answers of a calibration attempt."""
+    from weaveprof.platforms import ppu as ppu_module
+
+    asked = []
+
+    def fake_ask(command, timeout=60, env=None):
+        asked.append((list(command), env))
+        if command[0] == "/usr/bin/nvcc":
+            return _Done("")
+        return _Done(stdout)
+
+    monkeypatch.setattr(
+        Ppu, "gpus", lambda self: [_gpu("ZW-M890P")] if gpus else []
+    )
+    monkeypatch.setattr(
+        Ppu, "hardware_devices", lambda self, env: [(2, "GPU-a")] if devices else []
+    )
+    monkeypatch.setattr(
+        ppu_module.shutil, "which", lambda name: "/usr/bin/nvcc" if name == "nvcc" else None
+    )
+    monkeypatch.setattr(ppu_module, "_ask", fake_ask)
+    return asked
+
+
+def test_calibration_measures_the_offset_on_the_device_and_pins_the_probe(monkeypatch):
+    from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS
+
+    # The stubbed device is (2, "GPU-a"); the probe self-reports that card's normalized UUID.
+    lines = ["UUID a", "SM 3 23"] + [
+        f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()
+    ]
+    asked = _calibration_mocks(monkeypatch, "\n".join(lines) + "\n")
+    platform = load("zw_m890p")
+    calibration = Ppu().calibrate_timer_domains(platform, {})
+    assert calibration is not None
+    assert calibration.offsets_ticks == {0: 0, 1: 5000}
+    assert calibration.uncertainty_ns > 0
+    assert "ping-pong" in calibration.source and "16 rounds" in calibration.source
+    # The probe was compiled for the description's architecture and run on the first
+    # visible device, with both domains' unit lists as arguments.
+    compile_cmd, _ = asked[0]
+    assert compile_cmd[0] == "/usr/bin/nvcc" and "-arch=sm_89" in compile_cmd
+    run_cmd, run_env = asked[1]
+    assert run_env["CUDA_VISIBLE_DEVICES"] == "2"
+    assert run_cmd[1] == ",".join(map(str, range(20)))
+    assert run_cmd[2] == ",".join(map(str, range(20, 40)))
+    assert _CALIBRATION_ROUNDS == 16
+
+
+def test_calibration_follows_the_callers_visible_card_when_run_json_declares_no_env(
+    monkeypatch,
+):
+    """run.json's `env` is an overlay on the caller's environment, not a replacement.
+
+    Reading it alone made `hardware_devices` fall back to the machine's FIRST card on
+    every run whose run.json sets no env: the probe then measured card 0's zeros and
+    keyed them under card 0's UUID, so a run on card 1 found no calibration for its own
+    card and its cross-domain timeline was refused.
+    """
+    from weaveprof.platforms import nvidia as nvidia_module
+    from weaveprof.platforms import ppu as ppu_module
+
+    cards = {
+        0: "GPU-00000000-0000-0000-0000-000000000000",
+        1: "GPU-11111111-1111-1111-1111-111111111111",
+    }
+    listing = "".join(f"{i}, {u}\n" for i, u in cards.items())
+    asked = []
+
+    def fake_smi(command, **_kwargs):
+        return _Done(listing)
+
+    def fake_ask(command, timeout=60, env=None):
+        asked.append((list(command), env))
+        if command[0] == "/usr/bin/nvcc":
+            return _Done("")
+        return _Done("\n".join(
+            ["UUID 11111111111111111111111111111111", "SM 3 23"]
+            + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()]
+        ) + "\n")
+
+    monkeypatch.setattr(nvidia_module.subprocess, "run", fake_smi)
+    monkeypatch.setattr(Ppu, "gpus", lambda self: [_gpu("ZW-M890P")])
+    monkeypatch.setattr(
+        ppu_module.shutil, "which", lambda name: "/usr/bin/nvcc" if name == "nvcc" else None
+    )
+    monkeypatch.setattr(ppu_module, "_ask", fake_ask)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.delenv("WEAVEPROF_HW_DEVICES", raising=False)
+
+    calibration = Ppu().calibrate_timer_domains(load("zw_m890p"), {})
+    assert calibration is not None
+    run_cmd, run_env = asked[1]
+    assert run_env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert set(calibration.by_uuid) == {cards[1]}
+    assert calibration.offsets_ticks == {0: 0, 1: 5000}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["no_device", "no_visible", "no_compiler", "compile_fails", "fault", "short",
+     "contradictory", "unordered", "uuid_mismatch", "uuid_missing"],
+)
+def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scenario):
+    """P0-1: no multi-domain device, no probe, bad readings, or an unproven card identity
+    -> None, so the gate refuses a unified timeline instead of the backend guessing an
+    offset or attributing a measurement to the wrong card."""
+    from weaveprof.platforms import ppu as ppu_module
+
+    good = "\n".join(
+        ["UUID a", "SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()]
+    )
+    stdout = good
+    if scenario == "fault":
+        stdout = "FAULT no representative on both domains\n"
+    elif scenario == "short":
+        stdout = "\n".join(
+            ["UUID a", "SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds(n=8)]
+        )
+    elif scenario == "contradictory":
+        # Round 0's feasible interval [20000, 40000] cannot meet the other rounds'
+        # [-5500, 15500]: a drifting, non-constant offset, not a measurement.
+        stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 1040000 1020000")
+    elif scenario == "unordered":
+        stdout = good.replace("ROUND 1000000 1015000 1020000", "ROUND 1000000 1015000 999000")
+    elif scenario == "uuid_mismatch":
+        # The probe self-reports a different physical card than the one it was pinned to.
+        stdout = good.replace("UUID a", "UUID deadbeefdeadbeefdeadbeefdeadbeef")
+    elif scenario == "uuid_missing":
+        stdout = "\n".join(
+            line for line in good.splitlines() if not line.startswith("UUID ")
+        ) + "\n"
+    asked = _calibration_mocks(
+        monkeypatch, stdout, gpus=scenario != "no_device", devices=scenario != "no_visible"
+    )
+    if scenario == "no_compiler":
+        monkeypatch.setattr(ppu_module.shutil, "which", lambda name: None)
+    if scenario == "compile_fails":
+
+        def failing_ask(command, timeout=60, env=None):
+            asked.append((list(command), env))
+            done = _Done("")
+            done.returncode = 1
+            return done
+
+        monkeypatch.setattr(ppu_module, "_ask", failing_ask)
+    platform = load("zw_m890p")
+    assert Ppu().calibrate_timer_domains(platform, {}) is None
+    if scenario in ("no_device", "no_visible", "no_compiler"):
+        assert asked == []  # refused before any tool was run
+    # A single-domain platform never needs calibration at all.
+    assert Ppu().calibrate_timer_domains(load("h20"), {}) is None
+
+
+def test_traced_device_ids_become_the_ordinals_the_run_reported(tmp_path, monkeypatch):
+    """The collector numbers devices physically while the helper reports the ordinal of the
+    run's own visible-devices list: launch attribution filters on (pid, device), so the
+    trace must carry the number the process itself reported."""
+    import sqlite3
+
+    database = tmp_path / "collect-x.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+        db.execute(
+            "CREATE TABLE HGPTI_ACTIVITY_KIND_KERNEL (globalPid INTEGER, deviceId INTEGER,"
+            " start INTEGER, end INTEGER, mangledName INTEGER, demangledName INTEGER)"
+        )
+        db.execute("INSERT INTO StringIds VALUES (1, '_Z10tiled_gemmPK6__halfS1_Pfiii')")
+        db.execute("INSERT INTO StringIds VALUES (2, 'tiled_gemm')")
+        db.execute(
+            "INSERT INTO HGPTI_ACTIVITY_KIND_KERNEL VALUES (?, 3, 100, 200, 1, 2)",
+            (347322 << 24,),
+        )
+    monkeypatch.setattr(Ppu, "hardware_devices", lambda self, env: [(1, "GPU-a"), (3, "GPU-b")])
+    vendor = Ppu()
+    platform = load("zw_m890p")
+    scoped = vendor.read(tmp_path, platform, "1,3")
+    assert scoped.kernels["device"].tolist() == [1]  # physical 3 is this run's ordinal 1
+    assert scoped.kernels["pid"].tolist() == [347322]
+    assert scoped.mangled == ("_Z10tiled_gemmPK6__halfS1_Pfiii",)
+    # Without a visible-devices restriction the process numbers devices as the collector does.
+    unscoped = vendor.read(tmp_path, platform, None)
+    assert unscoped.kernels["device"].tolist() == [3]
