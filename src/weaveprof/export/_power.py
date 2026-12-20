@@ -6,7 +6,7 @@ Not responsible for: collecting or aligning samples (the package does that).
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +15,7 @@ import numpy as np
 from weaveprof.export._colors import (
     _FALLBACK_HEX,
     CLOCK_COLOR,
+    POWER_COLOR,
 )
 from weaveprof.export._panel_b import (
     _draw_zoom_box,
@@ -23,6 +24,10 @@ from weaveprof.export._panel_b import (
 from weaveprof.export._typography import (
     _COMPUTE_PREFIX_RE,
     _SCALE_MULT_RE,
+    DPI,
+    _format_duration_us,
+    _format_gpu_scope,
+    _truncate_text,
 )
 
 CLOCK_CURVE = "sm_clock_mhz"
@@ -333,6 +338,262 @@ def _draw_clock_strip(
     )
 
 
+def _prepare_power_strip(
+    power: np.ndarray | None, span: tuple[float, float] | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return `(times_us, watts, limits)` for >=2 distinct finite samples inside `span`."""
+    names = set(power.dtype.names or ()) if power is not None else set()
+    if power is None or not {"time", "power_w"} <= names:
+        return None
+    times_us = np.asarray(power["time"], dtype=np.float64) / 1e3
+    watts = np.asarray(power["power_w"], dtype=np.float64)
+    limits = (
+        np.asarray(power["power_limit_w"], dtype=np.float64)
+        if "power_limit_w" in names else np.full(len(power), np.nan)
+    )
+    valid = np.isfinite(times_us) & np.isfinite(watts) & (watts > 0.0)
+    if span is not None and span[1] > span[0]:
+        valid &= (times_us >= span[0] - 1e-6) & (times_us <= span[1] + 1e-6)
+    if int(valid.sum()) < 2:
+        return None
+    t_v, w_v, l_v = times_us[valid], watts[valid], limits[valid]
+    order = np.argsort(t_v, kind="stable")
+    t_v, w_v, l_v = t_v[order], w_v[order], l_v[order]
+    _, uniq = np.unique(t_v, return_index=True)
+    return (t_v[uniq], w_v[uniq], l_v[uniq]) if len(uniq) >= 2 else None
+
+
+def _prepare_power_card_item(
+    plotted_power: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    power_block: Mapping[str, Any] | None,
+    span: tuple[float, float] | None = None,
+) -> PlottedCurve | None:
+    """Summary-card entry for in-window power curve or honest run-level board power."""
+    if plotted_power is not None:
+        t_us, watts, limits = plotted_power
+        fin_lim = limits[np.isfinite(limits) & (limits > 0.0)]
+        if not len(fin_lim):
+            lim_sfx = ""
+        elif np.allclose(fin_lim, fin_lim[0], rtol=0.0, atol=1e-3):
+            lim_sfx = f" / {float(fin_lim[0]):,.0f} W"
+        else:
+            lim_sfx = f" / {float(np.min(fin_lim)):,.0f}–{float(np.max(fin_lim)):,.0f} W"
+        first_ver_ns = (power_block or {}).get("first_verified_ns")
+        t_stat, w_stat = t_us, watts
+        if isinstance(first_ver_ns, (int, float)) and math.isfinite(first_ver_ns):
+            ver_mask = t_us >= (float(first_ver_ns) / 1e3 - 1e-6)
+            if bool(ver_mask.any()):
+                t_stat, w_stat = t_us[ver_mask], watts[ver_mask]
+        step_t = (
+            np.append(t_stat, span[1])
+            if span is not None and span[1] > float(t_stat[-1])
+            else t_stat
+        )
+        dt = np.diff(step_t)
+        tot_dt = float(np.sum(dt)) if len(dt) else 0.0
+        if tot_dt > 0.0:
+            mean_w = float(np.sum(w_stat[: len(dt)] * dt) / tot_dt)
+        else:
+            mean_w = float(np.mean(w_stat))
+        peak_w = float(np.max(w_stat))
+        return PlottedCurve(
+            name=POWER_CURVE, label=f": mean {mean_w:,.0f} W{lim_sfx}", short="Board Power",
+            times_us=t_us, values=watts, color=POWER_COLOR, linestyle="-", linewidth=1.4,
+            peak=peak_w, mean=mean_w, sample_count=0,
+        )
+    run_pw = (power_block or {}).get("run_power_w")
+    if not isinstance(run_pw, Mapping):
+        return None
+    mean_w, peak_w, lim_w = run_pw.get("mean_w"), run_pw.get("peak_w"), run_pw.get("limit_w")
+    if not isinstance(mean_w, (int, float)) or not (math.isfinite(mean_w) and mean_w > 0):
+        return None
+    lim_sfx = f" / {float(lim_w):,.0f} W" if isinstance(lim_w, (int, float)) and lim_w > 0 else ""
+    return PlottedCurve(
+        name=POWER_CURVE, label=f": {float(mean_w):,.0f} W{lim_sfx}", short="Power (run)",
+        times_us=np.zeros(0), values=np.zeros(0), color=POWER_COLOR, linestyle="-",
+        linewidth=1.4, peak=float(peak_w or mean_w), mean=float(mean_w), sample_count=0,
+    )
+
+
+def _draw_power_strip(
+    ax: Any, plotted: tuple[np.ndarray, np.ndarray, np.ndarray], span: tuple[float, float],
+    zoom_span: tuple[float, float] | None = None, limit_kind: str | None = None,
+    xlim_span: tuple[float, float] | None = None,
+) -> None:
+    """Compact board-power strip sharing Panel A's time axis and zoom highlight."""
+    times_us, watts, limits = plotted
+    step_t = np.append(times_us, span[1]) if span[1] > float(times_us[-1]) else times_us
+    step_w = np.append(watts, watts[-1]) if len(step_t) > len(watts) else watts
+    ax.step(
+        step_t, step_w, where="post", color=POWER_COLOR, linewidth=1.55,
+        label="Board Power (W)", zorder=3,
+    )
+    ax.plot(
+        times_us, watts, color=POWER_COLOR, linestyle="none", marker="o",
+        markersize=3.0, markeredgewidth=0.0, zorder=3.2,
+    )
+    lo, hi = float(np.min(watts)), float(np.max(watts))
+    lim_mask = np.isfinite(limits) & (limits > 0.0)
+    fin_lim = limits[lim_mask]
+    if len(fin_lim):
+        lo_lim, hi_lim = float(np.min(fin_lim)), float(np.max(fin_lim))
+        const_lim = bool(np.allclose(fin_lim, fin_lim[0], rtol=0.0, atol=1e-3))
+        lim_str = f"{lo_lim:,.0f} W" if const_lim else f"{lo_lim:,.0f}–{hi_lim:,.0f} W"
+        kind_tag = (
+            f" ({limit_kind}, {lim_str})"
+            if limit_kind in ("enforced", "management")
+            else f" ({lim_str})"
+        )
+        if const_lim:
+            ax.axhline(
+                lo_lim, color="#64748B", linestyle="--", linewidth=0.95, zorder=2,
+                label=f"Power limit{kind_tag}",
+            )
+        else:
+            ax.plot(
+                times_us[lim_mask], fin_lim, color="#64748B", linestyle="--",
+                linewidth=0.95, zorder=2, label=f"Power limit{kind_tag}",
+            )
+        lo, hi = min(lo, lo_lim), max(hi, hi_lim)
+    pad = max(45.0, 0.22 * max(hi - lo, 120.0))
+    y0, y1 = max(0.0, lo - pad), hi + pad
+    if zoom_span is not None:
+        _draw_zoom_box(ax, zoom_span[0], zoom_span[1], y0, y1, lw=1.30, fill=True)
+    ax.set_xlim(*_eff_xlim(span, xlim_span))
+    ax.set_ylim(y0, y1)
+    ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
+    ax.set_ylabel("Power W", fontsize=8.0, fontweight="bold", color="#1E293B")
+    ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#94A3B8")
+    ax.legend(
+        loc="lower right", bbox_to_anchor=(1.0, 1.01),
+        frameon=False, fontsize=7.4, ncols=2, handlelength=1.6, borderaxespad=0.0,
+    )
+
+
+def _prepare_run_power_strip(
+    power_block: Mapping[str, Any] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, str, int] | None:
+    """Extract verified full-run power `(times_s, watts, limits, kernel_at_s, kind, raw_n)`."""
+    run_pw = (power_block or {}).get("run_power_w")
+    trace = run_pw.get("trace") if isinstance(run_pw, Mapping) else None
+    if not isinstance(trace, Mapping) or trace.get("verified") is not True:
+        return None
+    err = (power_block or {}).get("alignment_error_pct")
+    if not isinstance(err, (int, float)) or isinstance(err, bool) or not 0.0 <= err <= 3.0:
+        return None
+    t_raw, w_raw = trace.get("time_ns"), trace.get("power_w")
+    if not isinstance(t_raw, Sequence) or not isinstance(w_raw, Sequence):
+        return None
+    if len(t_raw) < 2 or len(t_raw) != len(w_raw):
+        return None
+    kat = trace.get("kernel_at_ns")
+    if not isinstance(kat, int) or isinstance(kat, bool):
+        return None
+    if any(not isinstance(v, int) or isinstance(v, bool) for v in t_raw):
+        return None
+    t_ns = np.array(t_raw, dtype=np.int64)
+    w_vals = np.array(
+        [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else np.nan
+         for v in w_raw],
+        dtype=float,
+    )
+    l_raw = trace.get("limit_w")
+    if isinstance(l_raw, Sequence) and len(l_raw) == len(t_raw):
+        l_vals = np.array(
+            [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else np.nan
+             for v in l_raw],
+            dtype=float,
+        )
+    else:
+        l_vals = np.full(len(t_raw), np.nan, dtype=float)
+    valid = np.isfinite(w_vals) & (w_vals > 0.0)
+    if int(valid.sum()) < 2:
+        return None
+    t_v, w_v, l_v = t_ns[valid], w_vals[valid], l_vals[valid]
+    order = np.argsort(t_v, kind="stable")
+    t_v, w_v, l_v = t_v[order], w_v[order], l_v[order]
+    _, uniq = np.unique(t_v, return_index=True)
+    t_v, w_v, l_v = t_v[uniq], w_v[uniq], l_v[uniq]
+    if len(t_v) < 2 or not (int(t_v[0]) <= kat <= int(t_v[-1])) or int(t_v[-1]) <= int(t_v[0]):
+        return None
+    kind = str(run_pw.get("limit_kind") or (power_block or {}).get("limit_kind") or "")
+    canon_n = trace.get("canonical_samples") or run_pw.get("samples") or len(t_v)
+    return t_v.astype(np.float64) / 1e9, w_v, l_v, float(kat) / 1e9, kind, int(canon_n)
+
+
+def _draw_run_power_strip(
+    ax: Any,
+    run_strip: tuple[np.ndarray, np.ndarray, np.ndarray, float, str, int],
+    dur_us: float,
+    *,
+    gpu_index: int = 0,
+) -> None:
+    """Full-run board-power strip on its own independent seconds axis with verified launch pin."""
+    times_s, watts, limits, kernel_at_s, limit_kind, _raw_n = run_strip
+    ax.step(
+        times_s, watts, where="post", color=POWER_COLOR, linewidth=1.55,
+        label="Board Power (W, full run)", zorder=3,
+    )
+    if len(times_s) <= 45:
+        ax.plot(
+            times_s, watts, color=POWER_COLOR, linestyle="none", marker="o",
+            markersize=2.6, markeredgewidth=0.0, zorder=3.2,
+        )
+    lo, hi = float(np.min(watts)), float(np.max(watts))
+    lim_mask = np.isfinite(limits) & (limits > 0.0)
+    fin_lim = limits[lim_mask]
+    if len(fin_lim):
+        lo_lim, hi_lim = float(np.min(fin_lim)), float(np.max(fin_lim))
+        full_const = bool(lim_mask.all()) and bool(np.all(fin_lim == fin_lim[0]))
+        lim_str = f"{lo_lim:,.0f} W" if full_const else f"{lo_lim:,.0f}–{hi_lim:,.0f} W"
+        kind_tag = (
+            f" ({limit_kind}, {lim_str})"
+            if limit_kind in ("enforced", "management")
+            else f" ({lim_str})"
+        )
+        if full_const:
+            ax.axhline(
+                lo_lim, color="#64748B", linestyle="--", linewidth=0.95, zorder=2,
+                label=f"Power limit{kind_tag}",
+            )
+        else:
+            step_lim = np.where(lim_mask, limits, np.nan)
+            ax.step(
+                times_s, step_lim, where="post", color="#64748B", linestyle="--",
+                linewidth=0.95, zorder=2, label=f"Power limit{kind_tag}",
+            )
+        lo, hi = min(lo, lo_lim), max(hi, hi_lim)
+    pad = max(45.0, 0.22 * max(hi - lo, 120.0))
+    y0, y1 = max(0.0, lo - pad), hi + pad
+    t0, t1 = float(times_s[0]), float(times_s[-1])
+    ax.axvline(
+        kernel_at_s, color="#BE123C", linestyle="-.", linewidth=1.35, zorder=3.5,
+        label=f"Profiled launch @ {kernel_at_s:.4f}s ({_format_duration_us(dur_us)})",
+    )
+    ax.set_xlim(t0, t1)
+    ax.set_ylim(y0, y1)
+    ax.tick_params(axis="both", labelsize=7.6, colors="#334155")
+    ax.set_ylabel("Power W", fontsize=8.0, fontweight="bold", color="#1E293B")
+    ax.set_xlabel(
+        f"Full-run board power time (s) · GPU {gpu_index} "
+        "(independent axis from µs kernel panels; board-power sensor)",
+        fontsize=7.4, color="#475569", labelpad=2.0,
+    )
+    ax.grid(axis="y", color="#E2E8F0", linewidth=0.5, alpha=0.9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#94A3B8")
+    ax.legend(
+        loc="lower right", bbox_to_anchor=(1.0, 1.01),
+        frameon=False, fontsize=7.4, ncols=3, handlelength=1.6, borderaxespad=0.0,
+    )
+
+
 def _draw_curves(
     ax: Any, plotted: Sequence[PlottedCurve], span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, n_cols: int = 4,
@@ -396,3 +657,101 @@ def _draw_curves(
         title_a, loc="center", fontsize=10.5,
         fontweight="bold", color="#0F172A", pad=14 + 15 * n_rows,
     )
+
+
+def _draw_hw_summary_card(
+    fig: Any, fancy_box_cls: Any, rect_cls: Any, plotted: Sequence[PlottedCurve], dur_us: float,
+    fig_w: float, fig_h: float, card_h_in: float, *, n_gpus: int = 1, gpu_index: int = 0,
+    hw_freq_hz: int | None = None, hw_observed_freq_hz: int | None = None,
+    hardware_alignment_note: str | None = None,
+    hardware_resolution: str = "time_series",
+) -> list[str]:
+    """Unified bottom Hardware Summary Card with grid alignment & per-slot truncation."""
+    from matplotlib.text import Text as _MplText
+
+    box_x0, box_x1 = 0.03, 0.97
+    box_y0, box_h = 0.16 / fig_h, max(0.032, card_h_in / fig_h)
+    fig.patches.append(fancy_box_cls(
+        (box_x0, box_y0), box_x1 - box_x0, box_h,
+        boxstyle="round,pad=0.004,rounding_size=0.006", transform=fig.transFigure,
+        facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=1.1, zorder=10,
+    ))
+
+    n_items = len(plotted)
+    if n_items <= 4:
+        rows_items, row_ys, y_meta = [list(plotted)], [box_y0 + 0.67 * box_h], box_y0 + 0.25 * box_h
+        sw_h_frac, fs_m = 0.26, (9.8 if n_items <= 3 else 9.0)
+    else:
+        split = math.ceil(n_items / 2)
+        rows_items = [list(plotted[:split]), list(plotted[split:])]
+        row_ys, y_meta = [box_y0 + 0.78 * box_h, box_y0 + 0.48 * box_h], box_y0 + 0.18 * box_h
+        sw_h_frac, fs_m = 0.19, 9.0
+
+    sw_w = 0.0095
+    sw_h = min(box_h * sw_h_frac, (sw_w * fig_w) / fig_h)
+    inner_x0, inner_w = box_x0 + 0.016, (box_x1 - 0.016) - (box_x0 + 0.016)
+    slot_w = inner_w / max(1, max(len(r) for r in rows_items))
+    slot_budget_px = max(80.0, (slot_w - sw_w - 0.016) * fig_w * DPI)
+
+    fig.canvas.draw()
+    rnd = fig.canvas.get_renderer()
+    probe_art = _MplText(0.0, 0.0, "", fontsize=fs_m, fontweight="bold")
+    probe_art.set_figure(fig)
+
+    drawn_texts: list[str] = []
+    for row_items, y_pos in zip(rows_items, row_ys, strict=True):
+        for idx, item in enumerate(row_items):
+            ix = inner_x0 + idx * slot_w
+            fig.patches.append(rect_cls(
+                (ix, y_pos - 0.5 * sw_h), sw_w, sw_h, transform=fig.transFigure,
+                facecolor=item.color, edgecolor="#1E293B", linewidth=0.55, zorder=11,
+            ))
+            is_tensor = "tensor" in item.name.lower()
+            if item.name.endswith(("_mhz", "_w")):
+                stats_sfx = item.label
+            elif hardware_resolution == "per_dispatch":
+                stats_sfx = f": {item.mean:.1f}% (per-dispatch aggregate)"
+            elif is_tensor and item.peak == 0.0:
+                stats_sfx = ": 0.0% (no activity)"
+            elif is_tensor and item.peak < 0.05:
+                stats_sfx = ": peak <0.05%, mean <0.05%"
+            else:
+                stats_sfx = f": peak {item.peak:.1f}%, mean {item.mean:.1f}%"
+            txt = _truncate_text(
+                probe_art, rnd, f"{item.short}{stats_sfx}", slot_budget_px,
+                min_prefix=4, suffix=stats_sfx,
+            )
+            drawn_texts.append(txt)
+            fig.text(
+                ix + sw_w + 0.0055, y_pos, txt, ha="left", va="center",
+                fontsize=fs_m, fontweight="bold", color="#0F172A", zorder=11,
+            )
+
+    max_samples = max((c.sample_count for c in plotted), default=0)
+    gpu_scope = _format_gpu_scope(gpu_index, n_gpus)
+    meta_parts = [f"Hardware Summary (0–{_format_duration_us(dur_us)})", gpu_scope]
+    if hardware_resolution == "per_dispatch":
+        meta_parts.append("per-dispatch aggregate")
+    else:
+        if max_samples > 0:
+            meta_parts.append(f"{max_samples:,} samples in kernel")
+        if hw_freq_hz and hw_freq_hz > 0:
+            rate = f"{hw_freq_hz / 1000:.0f} kHz requested"
+            if hw_observed_freq_hz and hw_observed_freq_hz > 0:
+                rate += f" / {hw_observed_freq_hz / 1000:.1f} kHz observed"
+            meta_parts.append(rate)
+    align_note = str(hardware_alignment_note).strip() if hardware_alignment_note else ""
+    if align_note:
+        meta_parts.append(align_note)
+    meta_probe = _MplText(0.0, 0.0, "", fontsize=8.3)
+    meta_probe.set_figure(fig)
+    meta_budget_px = max(120.0, inner_w * fig_w * DPI)
+    meta_line = _truncate_text(
+        meta_probe, rnd, " · ".join(meta_parts), meta_budget_px, min_prefix=12
+    )
+    drawn_texts.append(meta_line)
+    fig.text(
+        inner_x0, y_meta, meta_line, ha="left", va="center",
+        fontsize=8.3, color="#475569", zorder=11,
+    )
+    return drawn_texts
