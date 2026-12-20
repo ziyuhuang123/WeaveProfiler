@@ -3916,6 +3916,246 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
     assert "stage-share ribbon" not in sp_xlabels["C"]
 
 
+def test_dense_row_ribbon_preserves_interleaved_stage_shares_without_argmax_erasure():
+    """Interleaved 60% / 25% / 15% stages inside a dense loop must all remain visible in
+    every bin column rather than collapsing to a single-colour `argmax` bar."""
+    rows = []
+    t = 0.0
+    for _ in range(180):
+        rows.append((0, t, t + 0.60, 0, 0))
+        rows.append((0, t + 0.60, t + 0.85, 1, 0))
+        rows.append((0, t + 0.85, t + 1.00, 2, 0))
+        t += 1.00
+    arr = np.array(rows, dtype=figure.BAR)
+    hex_colours = ("#3B83B8", "#2E7D5B", "#475569")
+    sparse, ribbons = figure._aggregate_dense_row_ribbon(
+        arr, hex_colours, n_bins=90, gap_tol=0.1, height_px=24
+    )
+    assert sparse == []
+    assert len(ribbons) == 1
+    seg_s, seg_e, rgba = ribbons[0]
+    assert seg_s == pytest.approx(0.0) and seg_e == pytest.approx(180.0)
+    assert rgba.shape == (24, 90, 4)
+    assert (rgba[:, :, 3] == 255).all()
+    rgbs = [figure._hex_to_rgb_u8(h) for h in hex_colours]
+    mid_col = rgba[:, 45, :3]
+    counts = [int(np.all(mid_col == rgb, axis=1).sum()) for rgb in rgbs]
+    assert sum(counts) == 24
+    # 60% -> ~14 px, 25% -> ~6 px, 15% -> ~4 px (zero stage erased!)
+    assert counts[0] >= 12 and counts[1] >= 5 and counts[2] >= 3
+
+
+def test_dense_row_ribbon_allocates_at_export_resolution_not_a_fixed_24px_buffer():
+    """The ribbon is allocated directly at the exported row-bar pixel height
+    (`save_dpi * axes_height_in * bar_h / ylim_span`), so a 98% / 2% pair keeps its 2% stage
+    instead of being quantized to `[24, 0]` in a fixed 24 px buffer before `imshow` upscaling."""
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "ribbon_resolution",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "bulk", "file": "k.cu", "lines": [1, 2], "role": "compute"},
+                {"name": "sliver", "file": "k.cu", "lines": [3, 4], "role": "store"},
+            ],
+        }
+    )
+    colours = figure._region_colours(probe.regions)
+    rows = []
+    for i in range(180):
+        t = float(i)
+        rows.append((0, t, t + 0.98, 0, 0))
+        rows.append((0, t + 0.98, t + 1.0, 1, 0))
+    arr = np.array(rows, dtype=figure.BAR)
+
+    def _render(n_rows: int) -> np.ndarray:
+        fig = Figure(figsize=(10, 4), dpi=100)
+        ax = fig.add_subplot(111)
+        ax.set_position([0.1, 0.1, 0.8, 0.8])  # 3.2 in tall axes, independent of mpl defaults
+        panel = figure.Panel(
+            title="(C) SM 0 · CTA 0",
+            rows=tuple(f"W{i:02d} · worker" for i in range(n_rows)),
+            bars=arr, ticks=figure._no_ticks(), span=(0.0, 180.0), kind="warps",
+            zoom_span=(10.0, 25.0), row_roles=("worker",) * n_rows,
+        )
+        figure._draw_warp_panel(
+            ax, panel, probe, colours, is_zoom=False, yt_fs=8.0, plot_w_px=800.0, save_dpi=220,
+        )
+        assert len(ax.images) == 1
+        return np.asarray(ax.images[0].get_array())
+
+    # 220 dpi * 3.2 in * 0.72 bar / 4 rows = 126.72 -> 127 px, never the old fixed 24.
+    rgba = _render(4)
+    assert rgba.shape == (127, 180, 4)
+    assert (rgba[:, :, 3] == 255).all()
+    rgbs = [(np.asarray(c) * 255.0).round().astype(int) for c in colours[:2]]
+    counts = [int(np.all(rgba[:, 90, :3] == rgb, axis=1).sum()) for rgb in rgbs]
+    assert sum(counts) == 127
+    assert counts[1] >= 2 and abs(counts[1] - 0.02 * 127) <= 1.0  # the 2% stage survives
+    # Shrinking direction: 24 rows -> 21 px, again the real bar height rather than 24.
+    assert _render(24).shape[0] == 21
+
+    fig = Figure(figsize=(10, 4), dpi=100)
+    ax = fig.add_subplot(111)
+    ax.set_position([0.1, 0.1, 0.8, 0.8])
+    assert figure._ribbon_target_height_px(ax, 0.72, 4, save_dpi=220) == 127
+    assert figure._ribbon_target_height_px(ax, 0.72, 4) == 58  # falls back to fig.dpi (100)
+    assert figure._ribbon_target_height_px(ax, 0.72, 10**6) == 1  # sane floor, never 0
+
+
+def test_legend_and_ribbon_agree_on_innermost_self_time_for_nested_parent_child():
+    """A parent whose child owns 99% of the window owns 1% self-time: the legend must score it
+    on that same innermost self-time basis the ribbon paints, not on the merged 100%."""
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "nested_self_time",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": f"r{i}", "file": "k.cu", "lines": [2 * i + 1, 2 * i + 2]}
+                for i in range(8)
+            ],
+        }
+    )
+    colours = figure._region_colours(probe.regions)
+    empty_tl = decode.timeline_of(
+        make({0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": []}}, 1, 6),
+        1, PLAN,
+    )
+    # 180 iterations: parent [t, t+1] (level 0) wraps child [t+.005, t+.995] (level 1) plus a
+    # 0.002 us sibling -> parent self-time 0.8%, child 99%, sibling 0.2%.
+    rows = []
+    for i in range(180):
+        t = float(i)
+        rows.append((0, t, t + 1.0, 0, 0))
+        rows.append((0, t + 0.005, t + 0.995, 1, 1))
+        rows.append((0, t + 0.995, t + 0.997, 2, 1))
+    dense = figure.Panel(
+        title="(C) SM 0 · CTA 0", rows=("W00 · worker",),
+        bars=np.array(rows, dtype=figure.BAR), ticks=figure._no_ticks(),
+        span=(0.0, 180.0), kind="warps", zoom_span=(10.0, 25.0), row_roles=("worker",),
+    )
+    fig = Figure(figsize=(10, 4), dpi=100)
+    ax = fig.add_subplot(111)
+    ax.set_position([0.1, 0.1, 0.8, 0.8])
+    figure._draw_warp_panel(
+        ax, dense, probe, colours, is_zoom=False, yt_fs=8.0, plot_w_px=400.0, save_dpi=220,
+    )
+    assert len(ax.images) == 1
+    rgba = np.asarray(ax.images[0].get_array())
+    h = rgba.shape[0]
+    assert h == 507  # 220 dpi * 3.2 in * 0.72 bar / 1 row
+    rgbs = [(np.asarray(c) * 255.0).round().astype(int) for c in colours[:3]]
+    counts = [int(np.all(rgba[:, 90, :3] == rgb, axis=1).sum()) for rgb in rgbs]
+    assert sum(counts) == h
+    assert counts[0] < 0.02 * h  # parent paints its 0.8% self-time, never the merged 100%
+    assert counts[1] > 0.98 * h
+    # Only the 99% child is major; parent (0.8%) + sibling (0.2%) collapse into "+2 minor".
+    assert figure._select_legend_regions([dense], empty_tl, probe, frozenset()) == ((1,), 2)
+    # Same basis on a non-dense nested row (the general legend share path).
+    simple = figure.Panel(
+        title="(C) SM 0 · CTA 0", rows=("W00 · worker",),
+        bars=np.array(
+            [(0, 0.0, 99.8, 0, 0), (0, 0.5, 99.3, 1, 1), (0, 99.8, 100.0, 2, 0)],
+            dtype=figure.BAR,
+        ),
+        ticks=figure._no_ticks(), span=(0.0, 100.0), kind="warps", row_roles=("worker",),
+    )
+    assert figure._select_legend_regions([simple], empty_tl, probe, frozenset()) == ((1,), 2)
+
+
+def test_sparse_only_dense_row_is_not_annotated_as_stage_share_ribbon():
+    """A row passing the density gate whose every segment is sparse (`sparse_runs != []`,
+    `ribbons == []`) keeps exact vector runs and must NOT appear in the x-label's
+    `stage-share ribbon on ...`; only rows that actually painted a ribbon are listed."""
+    pytest.importorskip("matplotlib")
+    from matplotlib.collections import PolyCollection
+    from matplotlib.figure import Figure
+
+    probe, _plan = _dense_spec_and_plan(with_async=False)
+    colours = figure._region_colours(probe.regions)
+    bursty, smooth = [], []
+    for i in range(61):  # 122 bars in 61 isolated 2-interval bursts -> every segment sparse
+        t = i * 2.9
+        bursty.append((0, t, t + 0.02, 0, 0))
+        bursty.append((0, t + 0.02, t + 0.04, 1, 0))
+    for i in range(180):  # contiguous 98% / 2% loop -> one dense stage-share ribbon
+        t = float(i)
+        smooth.append((1, t, t + 0.98, 0, 0))
+        smooth.append((1, t + 0.98, t + 1.0, 1, 0))
+    panel = figure.Panel(
+        title="(C) SM 0 · CTA 0", rows=("W00 · bursty", "W01 · smooth"),
+        bars=np.array(bursty + smooth, dtype=figure.BAR), ticks=figure._no_ticks(),
+        span=(0.0, 180.0), kind="warps", zoom_span=(10.0, 25.0),
+        row_roles=("bursty", "smooth"),
+    )
+    fig = Figure(figsize=(10, 4), dpi=100)
+    ax = fig.add_subplot(111)
+    figure._draw_warp_panel(
+        ax, panel, probe, colours, is_zoom=False, yt_fs=8.0, plot_w_px=800.0
+    )
+    xlabel = ax.get_xlabel()
+    assert "stage-share ribbon on W01 (raw events in D)" in xlabel
+    assert "W00" not in xlabel
+    assert len(ax.images) == 1  # only W01 painted a ribbon
+    # W00 still went through dense aggregation: 122 exact sparse runs replaced its raw bars.
+    sparse_paths = sum(
+        len(c.get_paths()) for c in ax.collections
+        if isinstance(c, PolyCollection) and abs(float(c.get_zorder()) - 2.0) < 0.02
+    )
+    assert sparse_paths >= 122
+
+    only_bursty = figure.Panel(
+        title="(C) SM 0 · CTA 0", rows=("W00 · bursty",),
+        bars=np.array(bursty, dtype=figure.BAR), ticks=figure._no_ticks(),
+        span=(0.0, 180.0), kind="warps", zoom_span=(10.0, 25.0), row_roles=("bursty",),
+    )
+    fig2 = Figure(figsize=(10, 4), dpi=100)
+    ax2 = fig2.add_subplot(111)
+    figure._draw_warp_panel(
+        ax2, only_bursty, probe, colours, is_zoom=False, yt_fs=8.0, plot_w_px=800.0
+    )
+    assert "stage-share ribbon" not in ax2.get_xlabel()
+
+
+def test_proportional_pixel_heights_filters_tiny_weights_before_summing():
+    """Sub-threshold / non-finite weights are dropped BEFORE the total is taken, so a column
+    never loses pixels (`[8e-13, 8e-13]`, `[2e-12, 8e-13]`) and every painted ribbon column
+    keeps all `height_px` rows."""
+    h = 24
+    alloc = figure._proportional_pixel_heights
+    # Every weight below eps: nothing is paintable and nothing is allocated.
+    assert alloc(np.array([8e-13, 8e-13]), h) == [0, 0]
+    assert alloc(np.array([8e-13, 8e-13, 8e-13]), h) == [0, 0, 0]
+    # A surviving weight keeps the whole column: a sub-eps sibling must not steal pixels.
+    assert alloc(np.array([2e-12, 8e-13]), h) == [h, 0]
+    assert alloc(np.array([8e-13, 3.0, 8e-13]), h) == [0, h, 0]
+    # Non-finite weights are filtered instead of poisoning the total.
+    assert alloc(np.array([np.nan, 1.0]), h) == [0, h]
+    assert alloc(np.array([np.inf, 1.0]), h) == [0, h]
+    assert alloc(np.array([np.nan, np.nan]), h) == [0, 0]
+    for col in ([0.6, 0.25, 0.15], [1.0, 1e-13], [2e-12, 8e-13], [8e-13, 8e-13]):
+        assert sum(alloc(np.array(col), h)) in (0, h)  # all or nothing, never a partial column
+
+    # End-to-end: bin 0 holds only [2e-12, 8e-13] of self-time, every other bin a full 1 us stage.
+    items = [(0, 0.0, 2e-12, 0, 0), (0, 2e-12, 2.8e-12, 1, 0)]
+    items.extend((0, 1.0 + i, 2.0 + i, i % 2, 0) for i in range(8))
+    sparse, ribbons = figure._aggregate_dense_row_ribbon(
+        np.array(items, dtype=figure.BAR), ("#3B83B8", "#2E7D5B"),
+        n_bins=9, gap_tol=1.0, height_px=h,
+    )
+    assert sparse == [] and len(ribbons) == 1
+    rgba = ribbons[0][2]
+    assert rgba.shape == (h, 9, 4)
+    painted = (rgba[:, :, 3] == 255).sum(axis=0)
+    assert painted[0] == h  # a partial (18 of 24 px) column would break pixel conservation
+    assert set(painted.tolist()) <= {0, h}
+
+
 def test_panel_c_many_waves_draw_serial_chain_without_cross_cta_fusion(tmp_path):
     """When one SM runs more CTAs than PANEL_C_PER_CTA_MAX (16) in several waves:
     - Panel C draws the full-duration serial chain through the steady-state CTA
@@ -4178,6 +4418,71 @@ def test_panel_c_chain_bars_are_exact_and_350_ctas_never_explode_rows(tmp_path):
     assert float(bars_n["end"].max()) == pytest.approx(350.0, abs=1e-6)
     info_n = figure._draw(panels_n, tl_n, probe, None, tmp_path / "narrow_one_cta.png")
     assert info_n["min_ytick_gap_px"] >= 2.0 and info_n["min_x0"] >= 2.0
+
+
+def test_dense_row_ribbon_conserves_pixels_in_the_exported_png(tmp_path):
+    """P2.4: at a non-integer exported row-bar height, a ~1 px minority stage must still be
+    visible in the final PNG and every ribbon column must keep all of its pixels (no conservation
+    break introduced by imshow rescaling)."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.image as mpimg
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "ribbon_png_conservation",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "bulk", "file": "k.cu", "lines": [1, 2], "role": "compute"},
+                {"name": "sliver", "file": "k.cu", "lines": [3, 4], "role": "store"},
+            ],
+        }
+    )
+    colours = figure._region_colours(probe.regions)
+    rows = []
+    for i in range(180):
+        t = float(i)
+        rows.append((0, t, t + 0.992, 0, 0))
+        rows.append((0, t + 0.992, t + 1.0, 1, 0))
+    arr = np.array(rows, dtype=figure.BAR)
+    n_rows, save_dpi = 4, 220
+    fig = Figure(figsize=(10, 4), dpi=save_dpi)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
+    ax.set_position([0.1, 0.1, 0.8, 0.8])
+    panel = figure.Panel(
+        title="(C) SM 0 · CTA 0", rows=tuple(f"W{i:02d} · worker" for i in range(n_rows)),
+        bars=arr, ticks=figure._no_ticks(), span=(0.0, 180.0), kind="warps",
+        zoom_span=(10.0, 25.0), row_roles=("worker",) * n_rows,
+    )
+    figure._draw_warp_panel(
+        ax, panel, probe, colours, is_zoom=False, yt_fs=8.0, plot_w_px=800.0, save_dpi=save_dpi
+    )
+    fig.canvas.draw()
+    assert len(ax.images) == 1
+    src = np.asarray(ax.images[0].get_array())
+    raw_h = save_dpi * (0.8 * 4) * 0.72 / n_rows
+    assert raw_h != int(raw_h)  # non-integer exported row-bar height
+    assert src.shape[0] == round(raw_h)
+    rgbs = [(np.asarray(c) * 255.0).round().astype(int) for c in colours[:2]]
+    # The minority stage holds ~1 px per bin in the allocated ribbon (never quantized away).
+    minority_per_bin = int(np.all(src[:, 90, :3] == rgbs[1], axis=1).sum())
+    assert 1 <= minority_per_bin <= 2
+
+    out = tmp_path / "ribbon_conservation.png"
+    fig.savefig(out, dpi=save_dpi)
+    img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
+    ext = ax.images[0].get_extent()
+    p0 = ax.transData.transform((ext[0], ext[3]))
+    p1 = ax.transData.transform((ext[1], ext[2]))
+    x0, x1 = int(round(p0[0])), int(round(p1[0]))
+    y0, y1 = int(round(img.shape[0] - p0[1])), int(round(img.shape[0] - p1[1]))
+    crop = img[y0:y1, x0:x1]
+    painted = crop.astype(int).sum(axis=2) < 720
+    assert float(painted.all(axis=0).mean()) >= 0.99  # every column keeps all its pixels
+    sliver_px = int(np.all(crop.astype(int) == rgbs[1], axis=2).sum())
+    assert sliver_px > 0  # the ~1 px minority stage survives into the exported PNG
 
 
 def test_panel_b_draws_per_sm_white_row_separators_for_148_sms(tmp_path):
@@ -5365,3 +5670,109 @@ def test_top_legend_collapses_minor_stages_keeps_flagged_and_preserves_compact_p
     assert figure._select_legend_regions(
         [panel_b_empty, panel_c_zero], empty_tl, probe_6, frozenset()
     ) == ((0, 1, 2, 3, 4, 5), 0)
+
+
+def test_back_to_back_tile_separators_and_multistage_dense_p85_guard(tmp_path):
+    """Back-to-back touching same-region tiles render crisp white vertical boundaries in Panel C,
+    and multi-stage tile rows (wide wait + two narrow sub-stages where median < 3.6 px) are NOT
+    collapsed by dense-row binning when p85 >= 3.6 px."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.image as mpimg
+
+    spec = ProbeSpec.model_validate(
+        {
+            "kernel": "tile_sep_kernel",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "warp_roles": {"0": "mma", "1": "epilogue"},
+            "regions": [
+                {"name": "mma_tile", "file": "k.cu", "lines": [10, 20], "role": "compute"},
+                {
+                    "name": "wait_acc", "file": "k.cu", "lines": [30, 35],
+                    "role": "wait", "waiting": True,
+                },
+                {"name": "epi_s0", "file": "k.cu", "lines": [36, 40], "role": "store"},
+                {"name": "epi_s1", "file": "k.cu", "lines": [41, 45], "role": "store"},
+            ],
+        }
+    )
+    sites = tuple(
+        ProbeSite(
+            2 * i + (1 if before else 2), "k.cu", 10 + 10 * i + (0 if before else 5), before,
+            (Mark(SiteKind.REGION_BEGIN if before else SiteKind.REGION_END, f"/regions/{i}", ""),),
+            None, ((5, 50),),
+        )
+        for i in range(4)
+        for before in (True, False)
+    )
+    plan = InjectionPlan("cuda_cpp", sites, (), {})
+
+    # 60 back-to-back tiles across 600 us (10 us/tile = ~65 px/tile at 18in * 260 DPI):
+    # - Warp 0: 60 touching mma_tile spans (5 ns gap) -> must have white separator columns!
+    # - Warp 1: 60 * 3 = 180 spans (>= PANEL_C_DENSE_MIN_BARS=120) where each tile has 9.8 us wait
+    #   + two 0.08 us stores (median = 0.08 us < 3.6 px, p85 = 9.8 us >> 3.6 px) -> NOT binned!
+    recs_w0, recs_w1 = [], []
+    for it in range(60):
+        base = it * 10_000
+        # Include a sub-pixel 4 ns waiting region (tag 3..4) between mma_tile iterations so we
+        # verify sub-pixel waits never block white anti-fusion tile boundaries on mma_tile!
+        recs_w0 += [
+            (base, 3, 0), (base + 4, 4 | END, 0),
+            (base + 5, 1, 0), (base + 9_995, 2 | END, 0),
+        ]
+        recs_w1 += [
+            (base, 3, 0), (base + 9_800, 4 | END, 0),
+            (base + 9_805, 5, 0), (base + 9_895, 6 | END, 0),
+            (base + 9_900, 7, 0), (base + 9_995, 8 | END, 0),
+        ]
+    segs = {
+        0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 600_000, "sm": 0, "records": recs_w0},
+        1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 600_000, "sm": 0, "records": recs_w1},
+    }
+    tl = decode.timeline_of(make(segs, 2, size_log2=10), 2, plan)
+    panels = figure.layout(tl, spec, Selection((0,), (0,)), sm_count=1)
+    out = tmp_path / "tile_seps.png"
+    import matplotlib.figure as mpl_fig
+
+    c_box: dict[str, int] = {}
+    c_xlabel: list[str] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if (ax.get_title() or "").startswith("(C)"):
+                bb = ax.get_window_extent()
+                c_box["x0"] = int(round(bb.x0))
+                c_box["x1"] = int(round(bb.x1))
+                c_box["y0"] = int(round(self_fig.bbox.height - bb.y1))
+                c_box["y1"] = int(round(self_fig.bbox.height - bb.y0))
+                c_xlabel.append(ax.get_xlabel() or "")
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        figure._draw(panels, tl, spec, None, out)
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+
+    assert c_xlabel and "stage-share ribbon" not in c_xlabel[0]
+    img = (mpimg.imread(out)[:, :, :3] * 255.0).round().astype(np.uint8)
+    c_img = img[c_box["y0"] : c_box["y1"], c_box["x0"] + 6 : c_box["x1"] - 6]
+    # Row 0 (upper half of Panel C: mma_tile #3B83B8) must show crisp white tile boundaries!
+    top_half = c_img[: c_img.shape[0] // 2]
+    blue_mask = (
+        (np.abs(top_half[:, :, 0].astype(int) - 59) <= 16)
+        & (np.abs(top_half[:, :, 1].astype(int) - 131) <= 16)
+        & (np.abs(top_half[:, :, 2].astype(int) - 184) <= 16)
+    )
+    best_y = int(np.argmax(blue_mask.sum(axis=1)))
+    row_slice = top_half[best_y]
+    bright_cols = int((row_slice.mean(axis=1) > 185.0).sum())
+    assert bright_cols >= 45, f"expected >=45 white tile boundaries in Panel C, got {bright_cols}"
+    # Row 1 (lower half of Panel C: epilogue wide wait + 2 narrow stores) must render coral ticks!
+    bot_half = c_img[c_img.shape[0] // 2 :]
+    store_mask = (
+        (bot_half[:, :, 0].astype(int) > 165)
+        & (bot_half[:, :, 1].astype(int) < 120)
+        & (bot_half[:, :, 2].astype(int) < 110)
+    )
+    assert int(store_mask.sum()) >= 80, "narrow store ticks vanished or row was dense-binned"
