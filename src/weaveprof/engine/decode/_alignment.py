@@ -83,6 +83,7 @@ def align_hardware(
     dispatch_pid: int | None = None,
     dispatch_identity: tuple[int, int] | None = None,
     requested_frequency_hz: int | None = None,
+    decoupled: bool = False,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """One GPU's hardware samples on the records' time axis (ns from the first warp's
     start), within the kernel's window, and summary.json's `hardware` part for it.
@@ -99,12 +100,17 @@ def align_hardware(
     `confidence="ok"`) or the short-kernel joint tolerance (`<= ALIGN_RELAXED_LIMIT_PCT`
     and `<= max(ALIGN_PERIOD_FACTOR * sample_period, ALIGN_ABS_FLOOR_NS)`,
     `confidence="low"`). Nothing is stretched, only moved.
+
+    `decoupled` marks a SEPARATE pass: confidence is never "ok", the joint relative AND
+    absolute tolerance applies, and the window is the intersection only, never widened.
     """
     block: dict[str, Any] = {
         "available": False,
         "source": source,
         "resolution": resolution,
     }
+    if decoupled:
+        block["decoupled"], block["same_execution"] = True, False
     if requested_frequency_hz is not None:
         block["requested_frequency_hz"] = int(requested_frequency_hz)
     if samples is None:
@@ -190,7 +196,7 @@ def align_hardware(
         inside &= same_id
     else:
         inside = (t >= 0) & (t <= end_bound)
-        if not inside.any() and end_bound < span:
+        if not decoupled and not inside.any() and end_bound < span:
             end_bound = span
             inside = (t >= 0) & (t <= span)
     if not inside.any():  # PR 14c, S3: one of four GPUs had none in its window
@@ -244,9 +250,10 @@ def align_hardware(
         return None, block
 
     abs_tol_ns = max(ALIGN_PERIOD_FACTOR * (period_ns or 0.0), ALIGN_ABS_FLOOR_NS)
-    if error <= ALIGN_LIMIT_PCT:
+    joint = error <= ALIGN_RELAXED_LIMIT_PCT and abs_err_ns <= abs_tol_ns
+    if error <= ALIGN_LIMIT_PCT and not decoupled:
         confidence = "ok"
-    elif error <= ALIGN_RELAXED_LIMIT_PCT and abs_err_ns <= abs_tol_ns:
+    elif joint:
         confidence = "low"
     else:
         block["alignment_confidence"] = "rejected"
@@ -288,6 +295,11 @@ def align_hardware(
             f"{ALIGN_LIMIT_PCT:g}% but stayed within the short-kernel sampling tolerance "
             f"(<= {abs_tol_ns:.0f} ns and <= {ALIGN_RELAXED_LIMIT_PCT:g}%)"
         )
+        if decoupled:
+            block["alignment_note"] += (
+                "; the curves come from a separate decoupled pass (run6-hw), not from the "
+                "recorded execution: local phase correlation across executions is not proved"
+            )
     if resolution == "time_series" and {
         "counter_window_begin_ns", "counter_window_end_ns"
     } <= set(names):
@@ -422,9 +434,11 @@ def align_power(
     truncated: bool = False, sampling_error: str | None = None,
     timeline_last_ns: float | None = None, max_query_ns: int = POWER_MAX_QUERY_NS,
     align_limit_pct: float = ALIGN_LIMIT_PCT, gpu_uuid: str | None = None,
-    sensor_kind: str | None = None,
+    sensor_kind: str | None = None, decoupled: bool = False,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
-    """Align board-power samples to the kernel window with verified in-window sensor refreshes."""
+    """Align board-power samples to the kernel window with verified in-window sensor refreshes.
+
+    `decoupled` marks a separate pass: joint rel+abs tolerance, never "ok" confidence."""
     safe_iv = (
         float(interval_s)
         if isinstance(interval_s, (int, float)) and math.isfinite(interval_s) and interval_s > 0
@@ -437,6 +451,8 @@ def align_power(
         "sampling_complete": bool(sampling_complete), "truncated": bool(truncated),
         "max_query_ns": max_q, "align_limit_pct": lim_pct, "min_refresh_ns": min_ref,
     }
+    if decoupled:
+        block["decoupled"], block["same_execution"] = True, False
     if gpu_uuid is not None:
         block["gpu_uuid"] = gpu_uuid
     if sensor_kind:
@@ -518,14 +534,26 @@ def align_power(
         "limit_kind": _limit_kind_of(codes[canon]), "samples": int(len(canon)),
         "first_sample_ns": int(t_ns[canon[0]]), "last_sample_ns": int(t_ns[canon[-1]]),
     }
+    spacing = np.diff(np.sort(raw_mono))
+    period_ns = float(np.median(spacing[spacing > 0])) if (spacing > 0).any() else 0.0
+    abs_tol_ns = max(ALIGN_PERIOD_FACTOR * period_ns, ALIGN_ABS_FLOOR_NS)
+    joint = error <= ALIGN_RELAXED_LIMIT_PCT and abs(last - span) <= abs_tol_ns
     if error <= max(lim_pct, ALIGN_RELAXED_LIMIT_PCT) and raw_scodes in ({1}, {2}):
         run_trace = _build_run_power_trace(t_ns[canon], power_w[canon], limit_w[canon])
         if run_trace is not None:
-            run_trace["launch_alignment_confidence"] = "ok" if error <= lim_pct else "low"
+            run_trace["launch_alignment_confidence"] = (
+                "ok" if error <= lim_pct and not decoupled else "low"
+            )
             run_pw["trace"] = run_trace
     block["run_power_w"] = run_pw
-    if not (error <= lim_pct):
-        why = f"no power curve: window mismatch {error:.2f}% exceeds {lim_pct:g}%"
+    if not (joint if decoupled else error <= lim_pct):  # a separate pass needs BOTH tolerances
+        why = (
+            f"no power curve: window mismatch {error:.2f}% exceeds {lim_pct:g}%"
+            if not decoupled
+            else f"no power curve: decoupled window mismatch {error:.2f}% "
+            f"({last - span:+.0f} ns) fails the joint tolerance "
+            f"(<= {ALIGN_RELAXED_LIMIT_PCT:g}% and <= {abs_tol_ns:.0f} ns)"
+        )
         return None, block | {"alignment_confidence": "rejected", "why": why}
     if raw_scodes == {2}:
         why = "no power curve: averaged sensor spans pre-kernel activity; run_power_w only"
@@ -551,7 +579,8 @@ def align_power(
         t_ns[order], power_w[order], limit_w[order],
     )
     block.update(
-        available=True, alignment_confidence="ok", limit_kind=_limit_kind_of(codes[order]),
+        available=True, limit_kind=_limit_kind_of(codes[order]),
+        alignment_confidence="low" if decoupled else "ok",
         samples_in_window=int(len(order)), verified_refreshes=int(len(verified)),
         verified_refresh_indices=[int(i) for i in verified.tolist()],
         accepted_sample_indices=[int(i) for i in order.tolist()],

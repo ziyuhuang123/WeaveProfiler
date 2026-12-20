@@ -65,6 +65,15 @@ _CU_ATTR_MULTIPROCESSOR_COUNT = 16
 KERNEL = np.dtype(
     [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
 )
+GEOMETRY = np.dtype(
+    [("pid", "<i8"), ("start", "<i8"), ("end", "<i8")]
+    + [(f"{axis}_{i}", "<i8") for axis in ("grid", "block") for i in "xyz"]
+    + [("shared", "<i8")]
+)
+_GEOMETRY_COLUMNS = (
+    "globalPid", "start", "end", "gridX", "gridY", "gridZ", "blockX", "blockY", "blockZ",
+    "sharedMemoryExecuted",
+)
 _METRIC_ROW = np.dtype(
     [("type_id", "<i8"), ("timestamp", "<i8"), ("metric_id", "<i8"), ("value", "<f8")]
 )
@@ -388,7 +397,7 @@ class Nvidia(Vendor):
         session_mono, session_unix = _session_start(database)
         return CaptureData(
             "nsys cuda trace", visible_devices, kernels, names, mangled, hardware,
-            session_mono, session_unix,
+            session_mono, session_unix, launch_geometry=_launch_geometry(database),
         )
 
     def power_scope(
@@ -1707,6 +1716,26 @@ def _kernels(database: Path) -> tuple[np.ndarray, tuple[str, ...], tuple[str, ..
     for i, (gpid, device, start, end, name, _) in enumerate(rows):
         kernels[i] = ((gpid >> 24) & 0xFFFFFF, device, start, end, index[name])
     return kernels, tuple(demangled[m] for m in mangled), mangled
+
+
+def _launch_geometry(database: Path) -> np.ndarray | None:
+    """Grid, block and shared memory of every traced launch, or None when not reported.
+
+    An export without these columns reports nothing, not a guess."""
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables:
+            return None
+        held = {row[1] for row in db.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
+        if not set(_GEOMETRY_COLUMNS) <= held:
+            return None
+        rows = db.execute(
+            f"SELECT {', '.join(_GEOMETRY_COLUMNS)} FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start"
+        ).fetchall()
+    table = np.zeros(len(rows), GEOMETRY)
+    for i, row in enumerate(rows):
+        table[i] = ((int(row[0]) >> 24) & 0xFFFFFF, *row[1:])
+    return table
 
 
 def _session_start(database: Path) -> tuple[int | None, int | None]:

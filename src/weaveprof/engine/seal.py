@@ -75,7 +75,13 @@ from weaveprof.engine.formats import probe as probe_format
 from weaveprof.engine.formats import run as run_format
 from weaveprof.engine.formats.feedback import Problem, Rejected, pointer, read_json, validate
 from weaveprof.engine.formats.run import Tolerance
-from weaveprof.engine.formats.seal import Dependency, SealFile, Status, VerifyResult
+from weaveprof.engine.formats.seal import (
+    Dependency,
+    RuntimeManifestRef,
+    SealFile,
+    Status,
+    VerifyResult,
+)
 from weaveprof.engine.formats.vocab import Action, Check, HardwareMode
 from weaveprof.integrations.hosts.base import NAME
 
@@ -268,6 +274,7 @@ def _write(out_dir: Path, source_dir: Path, key: Path) -> str | None:
         "dependencies": installed,
         "hardware": HardwareMode(mode),
         "tolerance": _tolerance(out_dir),
+        "runtime_manifests": _runtime_manifests(out_dir),
     }
     unsigned = SealFile(**fields, signature="")
     written = SealFile(**fields, signature=_signature(unsigned, key.read_bytes()))
@@ -487,6 +494,33 @@ def _tolerance(out_dir: Path) -> Tolerance | None:
     return Tolerance(**given) if given else None
 
 
+def _runtime_manifests(out_dir: Path) -> tuple[RuntimeManifestRef, ...]:
+    """The verified runtime evidence this call kept, read from the summary it wrote.
+
+    A named manifest must be kept with its verified hash; an empty tuple names none."""
+    raw = read_json(out_dir / artifacts.SUMMARY).get("runtime_manifests") or ()
+    refs: list[RuntimeManifestRef] = []
+    problems: list[Problem] = []
+    for one in raw:
+        ref, bad = validate(RuntimeManifestRef, one, artifacts.SUMMARY)
+        if ref is None:
+            problems.extend(bad)
+            continue
+        path = out_dir / ref.name
+        if path.is_symlink() or not path.is_file() or _hash(path) != ref.sha256:
+            problems.append(
+                _problem(
+                    f"{artifacts.SUMMARY} names runtime evidence {ref.name} that is not kept "
+                    "here with the hash it was verified by",
+                    ("runtime_manifests",),
+                )
+            )
+        refs.append(ref)
+    if problems:
+        raise Rejected(problems, "Read the summary's runtime evidence, or run the call again.")
+    return tuple(refs)
+
+
 def _signature(recorded: SealFile, key: bytes) -> str:
     """A keyed hash over every field of the seal but this one.
 
@@ -520,6 +554,8 @@ def _required(out_dir: Path, recorded: SealFile) -> Status:
         for name, size in produced.items()
         if isinstance(size, int) and name != artifacts.SEAL
     }
+    # The seal's own named manifests are held to the same rule, even if dropped from `files`.
+    named |= {one.name for one in recorded.runtime_manifests}
     return Status.OK if named <= listed else Status.DIFFERS
 
 

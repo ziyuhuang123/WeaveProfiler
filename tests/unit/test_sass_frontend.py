@@ -289,6 +289,11 @@ def test_offline_plan_diff_has_zero_side_effects_and_blocks_symlinks(
 def test_sass_profile_stops_with_code_2_even_on_illegal_probe_lines_and_forges_no_seal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Without an injector directory the call stops before it builds or runs anything.
+
+    The stop is now the missing injector, not a blanket refusal of runtime injection: the
+    recorder's verified per-run manifest is what structure and occupancy read.
+    """
     det = Detection(platform=platforms.load("h20"), why="fixture", known=("H20",), gpus=())
     monkeypatch.setattr(pipeline, "detect_platform", lambda: det)
     monkeypatch.setattr(pipeline.capture, "available", lambda *a: (False, "off"))
@@ -303,10 +308,23 @@ def test_sass_profile_stops_with_code_2_even_on_illegal_probe_lines_and_forges_n
         assert not any((out / f).exists() for f in ("seal.json", "summary.json", "overview.png"))
         fb = json.loads((out / "feedback.json").read_text("utf-8"))
         prob = fb["problems"][0]
-        assert fb["code"] == 2 and prob["check"] == "structure" and prob["who"] == "user"
+        assert fb["code"] == 2 and prob["check"] == "environment" and prob["who"] == "user"
         assert prob["action"] == "none" and prob["where"] == "/sources"
-        assert "auditable post-instrumentation binary" in prob["what"]
-        assert "weaveprof plan --diff" in prob["what"]
+        assert "WEAVEPROF_NVBIT_DIR" in prob["what"]
+
+    # With an injector declared, illegal probe lines stay the agent's own fix (code 1).
+    src, inp, out = tmp_path / "s_fix", tmp_path / "i_fix", tmp_path / "o_fix"
+    _write_probe(src, inp, {"kernel": "gemm", "regions": [
+        {"name": "tile", "category": "compute", "file": "kernel.sass", "lines": [6, 16]}]})
+    (inp / "run.json").write_text(json.dumps({
+        "build": [], "run": [sys.executable, "-c", "raise SystemExit(0)"],
+        "env": {"WEAVEPROF_NVBIT_DIR": str(tmp_path / "nvbit")},
+    }), encoding="utf-8")
+    res = pipeline.profile(src, inp, HardwareMode.OFF, out)
+    assert res.code == ExitCode.AGENT_CAN_FIX and int(res.code) == 1 and res.error is None
+    assert not (out / "seal.json").exists()
+    fb = json.loads((out / "feedback.json").read_text("utf-8"))
+    assert fb["code"] == 1 and all(p["who"] == "agent" for p in fb["problems"])
 
 
 def _cfg_insts(body: str) -> dict:

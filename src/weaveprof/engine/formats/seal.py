@@ -55,6 +55,16 @@ class Dependency(Strict):
     tested: bool
 
 
+class RuntimeManifestRef(Strict):
+    """One run's verified post-instrumentation evidence, named and hashed by the seal."""
+
+    run: str  # the run that produced it, e.g. "run6-record"
+    name: str  # path relative to the artifact directory
+    sha256: Sha256  # of the exact bytes the loader verified, before they were copied
+    pid: int
+    gpu_uuid: str
+
+
 class SealFile(Strict):
     """seal.json: what a passing call bound to its artifacts.
 
@@ -71,6 +81,8 @@ class SealFile(Strict):
     dependencies: tuple[Dependency, ...]
     hardware: HardwareMode
     tolerance: Tolerance | None  # null when the call demanded bitwise equality
+    # Empty for build-time probes: no runtime evidence to bind, not a claim any was checked.
+    runtime_manifests: tuple[RuntimeManifestRef, ...] = ()
 
 
 class VerifyResult(Strict):

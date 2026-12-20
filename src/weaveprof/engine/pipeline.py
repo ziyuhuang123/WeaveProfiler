@@ -46,7 +46,7 @@ import numpy as np
 
 from weaveprof.backends import detect as detect_platform
 from weaveprof.backends import vendor_of
-from weaveprof.backends.base import Platform
+from weaveprof.backends.base import Platform, RuntimeEvidence, RuntimeExpectation, evidence_diff
 from weaveprof.engine import capture, checks, decode, inject, runner, seal
 from weaveprof.engine.checks._output import output_with_recorded
 from weaveprof.engine.checks._stack import spill_summary
@@ -714,6 +714,145 @@ def _power_capture(
                         sampler.close()
 
 
+def _decoupled_problem(what: str, measured: dict[str, Any]) -> Problem:
+    return Problem(check=Check.ENVIRONMENT, what=what, measured=measured, action=Action.NONE,
+                   who="user")
+
+
+def _decoupled_refuse(what: str, measured: dict[str, Any]) -> Rejected:
+    return Rejected([_decoupled_problem(what, measured)],
+                    "Tell the user the separate hardware pass is not proved to be the recorded "
+                    "workload; no hardware, clock or power curve is overlaid.")
+
+
+def _uuid_labels(procs: Mapping[str, Any], what: str) -> dict[str, str]:
+    """One unique device UUID -> GPU label; a missing or shared UUID is refused."""
+    out: dict[str, str] = {}
+    for gpu, p in procs.items():
+        u = _norm_uuid((p.result.get("device") or {}).get("uuid"))
+        if not u or u in out:
+            raise _decoupled_refuse(f"{what}: device UUIDs are missing or shared",
+                                    {"gpu": gpu, "uuid": u})
+        out[u] = gpu
+    return out
+
+
+def _decoupled_pairs(
+    record: Mapping[str, Any], hw: Mapping[str, Any], orig: Mapping[str, Any] | None = None
+) -> dict[str, str]:
+    """Recorded label -> hardware-pass label by UUID. Run 1, run 6-record and run 6-hw must
+    cover the SAME device set; a duplicate, missing or disjoint UUID is refused."""
+    sides = {"run6-record": _uuid_labels(record, "run6-record"),
+             "run6-hw": _uuid_labels(hw, "run6-hw")}
+    if orig is not None:
+        sides["run1-orig"] = _uuid_labels(orig, "run1-orig")
+    if len({frozenset(s) for s in sides.values()}) > 1:
+        raise _decoupled_refuse("the passes did not run on the same devices",
+                                {k: sorted(v) for k, v in sides.items()})
+    a, b = sides["run6-record"], sides["run6-hw"]
+    return {a[u]: b[u] for u in a}
+
+
+def _decoupled_indices(
+    processes: Mapping[str, Any], timelines: Mapping[str, Any], hw: Any
+) -> dict[str, int | None]:
+    """Strict one-to-one collector device mapping; a duplicate or missing UUID is refused."""
+    seen: dict[str, int] = {}
+    for index, raw in (getattr(hw, "uuids", None) or {}).items():
+        u = _norm_uuid(raw)
+        if not u or u in seen:
+            raise _decoupled_refuse("the collector's device UUIDs are missing or duplicated",
+                                    {"index": index})
+        seen[u] = index
+    out: dict[str, int | None] = {}
+    for gpu in timelines:
+        proc = processes.get(gpu)
+        res = proc.result if proc is not None else {}
+        u = _norm_uuid((res.get("device") or {}).get("uuid"))
+        if not u or u not in seen:
+            raise _decoupled_refuse("a recorded device has no unique collector device",
+                                    {"gpu": gpu, "uuid": u})
+        out[gpu] = seen[u]
+    return out
+
+
+def _launch_geometry(data: Any, pid: int, window: tuple[int, int] | None) -> Any:
+    """`(grid, block, dynamic shared)` of one exact launch, or None when not reported."""
+    table = getattr(data, "launch_geometry", None)
+    if table is None or window is None or not len(table):
+        return None
+    hit = table[(table["pid"] == pid) & (table["start"] == window[0])
+                & (table["end"] == window[1])]
+    if len(hit) != 1:
+        return None
+    row = hit[0]
+    return (tuple(int(row[f"grid_{a}"]) for a in "xyz"),
+            tuple(int(row[f"block_{a}"]) for a in "xyz"), int(row["shared"]))
+
+
+def _decoupled_identity(run6, hw_run, timelines, windows, mangled: str) -> list[Problem]:
+    """Same symbol, same launch ordinal and same launch shape as the recorded run."""
+    problems: list[Problem] = []
+    rec_procs, rec_data = run6
+    hw_procs, hw_data = hw_run
+    for gpu, timeline in timelines.items():
+        win, proc = windows.get(gpu), hw_procs.get(gpu)
+        pid = int(proc.result["pid"]) if proc is not None else None
+        rec = rec_procs.get(gpu)
+        rec_pid = int(rec.result["pid"]) if rec is not None else None
+        if win is None or pid is None:
+            problems.append(_decoupled_problem(
+                "the separate hardware pass has no profiled launch of the recorded kernel",
+                {"gpu": gpu, "symbol": mangled}))
+            continue
+        n_hw = len(capture.profiled_windows(hw_data, mangled, pid))
+        n_rec = len(capture.profiled_windows(rec_data, mangled, rec_pid)) if rec_pid else 0
+        geo = _launch_geometry(hw_data, pid, win)
+        want = (timeline.grid, timeline.block, timeline.dynamic_shared)
+        if n_hw != n_rec or geo is None or geo != want:
+            problems.append(_decoupled_problem(
+                "the separate hardware pass did not launch the recorded kernel's identity",
+                {"gpu": gpu, "launches": {"record": n_rec, "hardware": n_hw},
+                 "geometry": geo, "recorded": list(want)}))
+    return problems
+
+
+def _saved_bytes(proc: Any, call: int) -> dict[str, Any] | None:
+    """One call's saved outputs as (dtype, shape, bytes), or None when unreadable."""
+    entry = (proc.result.get("outputs") or {}).get(str(call)) if proc is not None else None
+    if not isinstance(entry, dict) or not entry:
+        return None
+    out: dict[str, Any] = {}
+    for name, meta in entry.items():
+        raw = proc.directory / str(meta.get("file") or "")
+        path = raw.resolve()
+        if raw.is_symlink() or not path.is_file() or proc.directory.resolve() not in path.parents:
+            return None
+        out[name] = (meta.get("dtype"), tuple(meta.get("shape") or ()), path.read_bytes())
+    return out
+
+
+def _workload_problems(pairs, hw_procs, orig_procs, rec_procs) -> list[Problem]:
+    """Bitwise workload identity by device UUID: saved outputs, not durations, prove equal work.
+    Each reference is addressed by the recorded device's UUID, never by its own GPU label."""
+    problems: list[Problem] = []
+    sides = (("run1-orig", orig_procs, SAVED), ("run6-record", rec_procs, (RECORD_CALL,)))
+    labels = {name: _uuid_labels(procs, name) for name, procs, _ in sides}
+    for gpu, label in pairs.items():
+        u = _norm_uuid((rec_procs[gpu].result.get("device") or {}).get("uuid"))
+        for name, procs, calls in sides:
+            ref = procs.get(labels[name].get(u))
+            for call in calls:
+                mine, theirs = _saved_bytes(hw_procs.get(label), call), _saved_bytes(ref, call)
+                if mine is None or theirs is None or mine != theirs:
+                    problems.append(_decoupled_problem(
+                        "the separate hardware pass did not compute the same outputs as the "
+                        "run it stands for, so it is not the same workload",
+                        {"gpu": gpu, "call": call, "reference": name,
+                         "identical": mine is not None and mine == theirs}))
+    return problems
+
+
 def _match_hardware_indices(
     processes: Mapping[str, Any], timelines: Mapping[str, Any], hw: Any
 ) -> dict[str, int | None]:
@@ -1330,6 +1469,9 @@ class _Call:
         self.figure_next = FIGURE_NEXT
         self._power_box: dict[str, Any] = {"data": None, "why": "not available: run 6 did not run"}
         self.run_env: Mapping[str, str] = {}
+        self.runtime_env: dict[str, str] = {}
+        self.runtime_evidence: dict[str, RuntimeEvidence] = {}
+        self.runtime_manifests: list[dict[str, Any]] = []
         self._timed_hardware = HardwareMode.OFF
         self._timer_calibration: Any = None
         self._timer_calibration_looked = False
@@ -1340,7 +1482,7 @@ class _Call:
         probe = probe_format.load(self.inputs, self.source)
         counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
         preflight = for_sources(probe.sources)
-        if preflight.runtime_injection:
+        if getattr(preflight, "runtime_injection", False):
             preflight.prepare_runtime(None, self.work, counting, spec.env)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
@@ -1376,7 +1518,11 @@ class _Call:
             buffer_bytes=records.buffer_bytes(0, COUNT_SEGMENTS),
             backend=backend,
         )
-        run2 = self._run(inst, spec, count_plan, "run2-count", platform, False, original=False)
+        run2 = self._run(
+            inst, spec, count_plan, "run2-count", platform, False, original=False,
+            **self._inst_env(frontend, plan, inst, spec, counting),
+        )
+        self._keep_evidence("run2-count", vendor, inst, run2[0])
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
         inject.write(plan, inst, final)
         (self.artifacts / DIFF).write_text(inject.diff(self.source, inst, plan))
@@ -1390,12 +1536,20 @@ class _Call:
             buffer_bytes=size,
             backend=backend,
         )
-        run3 = self._run(inst, spec, inst_timed, "run3-inst", platform, traced, original=False)
+        run3 = self._run(
+            inst, spec, inst_timed, "run3-inst", platform, traced, original=False,
+            **self._inst_env(frontend, plan, inst, spec, final),
+        )
+        self._keep_evidence("run3-inst", vendor, inst, run3[0])
         inst_timed = RunPlan(
             calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size,
             backend=backend,
         )
-        run4 = self._run(inst, spec, inst_timed, "run4-inst", platform, traced, original=False)
+        run4 = self._run(
+            inst, spec, inst_timed, "run4-inst", platform, traced, original=False,
+            **self._inst_env(frontend, plan, inst, spec, final),
+        )
+        self._keep_evidence("run4-inst", vendor, inst, run4[0])
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
             calls=RECORD_CALL,
@@ -1417,7 +1571,8 @@ class _Call:
         mode = self.hardware if hardware_why is None else HardwareMode.OFF
         try:
             run6 = self._run(
-                inst, spec, record, "run6-record", platform, traced, original=False, mode=mode
+                inst, spec, record, "run6-record", platform, traced, original=False, mode=mode,
+                **self._inst_env(frontend, plan, inst, spec, final),
             )
         except Rejected as failed:
             if mode == HardwareMode.OFF:
@@ -1426,16 +1581,21 @@ class _Call:
             self.hardware_measured = {k: v for p in failed.problems for k, v in p.measured.items()}
             try:
                 run6 = self._run(
-                    inst, spec, record, "run6-record-again", platform, traced, original=False
+                    inst, spec, record, "run6-record-again", platform, traced, original=False,
+                    **self._inst_env(frontend, plan, inst, spec, final),
                 )
             except Rejected as retry_failed:
                 raise _fallback_failure("run6-record", failed, retry_failed) from retry_failed
+        self._keep_evidence("run6-record", vendor, inst, run6[0])
+        self._bind_runtime_evidence()
 
         vendor = vendor_of(platform)
-        found = [
-            vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
-            for copy in (orig, inst)
-        ]
+        found = []
+        for copy in (orig, inst):
+            files = frontend.find_binaries(copy, _home(copy), probe.kernel)
+            ev = self.runtime_evidence.get("run6-record") if copy is inst else None
+            found.append(vendor.read_binaries(files, evidence=ev) if ev is not None
+                         else vendor.read_binaries(files))
         if spec.binary is not None:
             found = [
                 _declared_binary(rows, spec.binary, copy, build)
@@ -1499,6 +1659,7 @@ class _Call:
                     original=False,
                     mode=mode,
                     freq_override_hz=fallback_hz,
+                    **self._inst_env(frontend, plan, inst, spec, final),
                 )
             except Rejected as failed:
                 hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
@@ -1507,12 +1668,24 @@ class _Call:
                 }
                 try:
                     run6 = self._run(
-                        inst, spec, record, "run6-record-again", platform, traced, original=False
+                        inst, spec, record, "run6-record-again", platform, traced, original=False,
+                        **self._inst_env(frontend, plan, inst, spec, final),
                     )
                 except Rejected as retry_failed:
                     raise _fallback_failure(
                         "run6-record-lowfreq", failed, retry_failed
                     ) from retry_failed
+            if getattr(frontend, "runtime_injection", False):
+                self._keep_evidence("run6-record", vendor, inst, run6[0])
+                self._bind_runtime_evidence()
+                files = frontend.find_binaries(inst, _home(inst), probe.kernel)
+                evidence = self.runtime_evidence["run6-record"]
+                found[1] = vendor.read_binaries(files, evidence=evidence)
+                if spec.binary is not None:
+                    found[1] = _declared_binary(found[1], spec.binary, inst, "instrumented")
+                observed_inst = _observed_mangled(run6[1]) or observed_inst
+                kernel = checks.compiled_kernel(found[0], found[1], plan, platform,
+                    observed_inst=observed_inst, observed_orig=observed_orig)
             timelines, recorded_windows, hardware_rows = self._decode_recording_run(
                 run6,
                 final,
@@ -1525,7 +1698,8 @@ class _Call:
                 recorded_offset=recorded_offset,
                 platform=platform,
             )
-        missing = _hardware_env_failures(hardware_rows)
+        decoupled = mode != HardwareMode.OFF and bool(getattr(frontend, "runtime_injection", False))
+        missing = [] if decoupled else _hardware_env_failures(hardware_rows)
         if self.hardware != HardwareMode.OFF and missing:
             extra.append(
                 Problem(
@@ -1544,6 +1718,15 @@ class _Call:
         power_rows, power_summary = _commit_power_artifact(
             self.artifacts, timelines, power_rows, power_summary, power_payload
         )
+        if decoupled:
+            hardware_rows, power_rows, power_summary, power_payload = self._decoupled_hardware(
+                spec, platform, orig, run1, run6, timelines, kernel[1].name, probe,
+                traced=traced, marked_calls=marked_calls, recorded_offset=recorded_offset,
+                mode=mode,
+            )
+            power_rows, power_summary = _commit_power_artifact(
+                self.artifacts, timelines, power_rows, power_summary, power_payload
+            )
         # Requested curves are blocking evidence. The renderer owns renderability, but
         # checks owns the gate: pass its predicates in rather than importing export there.
         requested_problems = [
@@ -1720,6 +1903,15 @@ class _Call:
             gpu_summaries=gpu_summaries,
             power_summary=power_summary,
         )
+        if self.runtime_manifests:
+            keys = ("plan_digest", "func_digest", "tool_so_sha256", "sm")
+            summary["runtime_manifests"] = self.runtime_manifests
+            summary["runtime_evidence"] = {
+                "identity": dict(zip(keys, self.runtime_evidence["run6-record"].identity,
+                                     strict=True)),
+                "runs": sorted(self.runtime_evidence),
+                "resources": [r for ev in self.runtime_evidence.values() for r in ev.resources],
+            }
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
             nexts = [r.next for r in results if not r.passed and r.next]
@@ -1946,6 +2138,8 @@ class _Call:
         original: bool,
         mode: HardwareMode = HardwareMode.OFF,
         freq_override_hz: int | None = None,
+        extra_env: dict[str, str] | None = None,
+        power: bool = False,
     ) -> tuple[dict[str, checks.Process], CaptureData | None]:
         """Execute one run and return `(processes_by_gpu_label, capture_data)`."""
         out_dir = self.work / "runs" / name
@@ -1966,7 +2160,8 @@ class _Call:
         raw_dir = out_dir / capture.RAW_DIR
         sudo_cleanup = mode == HardwareMode.SUDO
         entered_read = False
-        sample_power = plan.record_call == RECORD_CALL and (traced or mode != HardwareMode.OFF)
+        sample_power = (plan.record_call == RECORD_CALL or power) and (
+            traced or mode != HardwareMode.OFF)
         if plan.record_call == RECORD_CALL and not sample_power:
             self._power_box = {"data": None, "why": "not collected: trace and hardware off"}
         try:
@@ -1975,10 +2170,10 @@ class _Call:
                 with _power_capture(
                     vendor, _power_scope(vendor, spec.env, mode), platform
                 ) as power:
-                    outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+                    outcome = runner.run(copy, spec, plan, prefix, extra_env or {}, out_dir)
                 self._power_box = power
             else:
-                outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+                outcome = runner.run(copy, spec, plan, prefix, extra_env or {}, out_dir)
             self._keep(out_dir / "run.log", f"{name}.log")
 
             data = None
@@ -2045,6 +2240,108 @@ class _Call:
             for i, p in enumerate(by_ordinal)
         }
         return processes, data
+
+    def _inst_env(self, frontend, plan, copy: Path, spec: RunSpec, consts) -> dict[str, Any]:
+        """Stage one instrumented run's fresh identity; return the kwargs that hand it over."""
+        if not getattr(frontend, "runtime_injection", False):
+            return {}
+        env = dict(frontend.run_env(consts))
+        env |= frontend.prepare_runtime(plan, copy, consts, spec.env)
+        self.runtime_env = env
+        return {"extra_env": env}
+
+    def _keep_evidence(self, name: str, vendor, copy: Path, processes) -> None:
+        """Verify and keep one instrumented run's per-device post-instrumentation evidence."""
+        if not self.runtime_env:  # build-time probes hand no runtime identity to verify
+            return
+        targets = tuple(
+            (int(p.result["pid"]), str((p.result.get("device") or {}).get("uuid") or ""))
+            for p in processes.values()
+        )
+        evidence = vendor.runtime_evidence(RuntimeExpectation(copy, self.runtime_env, targets))
+        if evidence is None or not evidence.manifests:
+            raise Rejected([Problem(
+                check=Check.ENVIRONMENT,
+                what=f"{name}: no verified post-instrumentation evidence from this vendor, "
+                "so structure and occupancy cannot be judged",
+                measured={"run": name}, action=Action.NONE, who="user")],
+                "Tell the user the runtime injector's evidence is unavailable for this run.")
+        self.runtime_evidence[name] = evidence
+
+    def _bind_runtime_evidence(self) -> None:
+        """Every instrumented run must have loaded one identical plan, tool and binary."""
+        if not self.runtime_evidence:  # build-time probes keep no runtime evidence to bind
+            return
+        identities = {name: ev.identity for name, ev in self.runtime_evidence.items()}
+        diff = evidence_diff(self.runtime_evidence, ("run3-inst", "run4-inst", "run6-record"))
+        if len(set(identities.values())) > 1 or diff:
+            raise Rejected([Problem(
+                check=Check.STRUCTURE,
+                what="the instrumented runs did not all load the same plan, tool and binary, "
+                "or install the same sites on the same devices with the same recorded code",
+                measured={"identities": {k: list(v) for k, v in identities.items()},
+                          "disagreeing": diff},
+                action=Action.NONE, who="user")],
+                "Tell the user the instrumented runs disagree about what was injected.")
+        folder = self.artifacts / "runtime_manifests"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        refs: list[dict[str, Any]] = []
+        for name, ev in sorted(self.runtime_evidence.items()):
+            for one in ev.manifests:
+                kept = folder / f"{name}.{one.name}"
+                shutil.copy2(ev.plan_dir / one.name, kept)
+                if _sha256(kept) != one.sha256.removeprefix("sha256:"):
+                    raise Rejected([Problem(
+                        check=Check.STRUCTURE,
+                        what=f"the kept evidence for {name} is not the bytes that were verified",
+                        measured={"manifest": one.name}, action=Action.NONE, who="user")],
+                        "Tell the user the runtime evidence changed while it was being kept.")
+                refs.append({
+                    "run": name, "name": kept.relative_to(self.artifacts).as_posix(),
+                    "sha256": one.sha256, "pid": one.pid, "gpu_uuid": one.gpu_uuid,
+                })
+        self.runtime_manifests = refs
+
+    def _decoupled_hardware(
+        self, spec, platform, orig, run1, run6, timelines, mangled, probe, *,
+        traced, marked_calls, recorded_offset, mode,
+    ):
+        """Hardware and power of a separate uninstrumented pass, bound to the recorded run.
+
+        The recording run's counters describe the instrumented execution; this pass runs the
+        original build and must prove the same workload before anything is overlaid."""
+        vendor = vendor_of(platform)
+        hw_plan = RunPlan(
+            calls=max(SAVED), save_outputs=SAVED,
+            mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
+            backend=getattr(vendor, "runonce_backend", None),
+        )
+        hw = self._run(
+            orig, spec, hw_plan, "run6-hw", platform, traced, original=True, mode=mode, power=True
+        )
+        pairs = _decoupled_pairs(run6[0], hw[0], run1[0])
+        remapped = {gpu: hw[0][label] for gpu, label in pairs.items()}
+        hw_run = (remapped, hw[1])
+        windows = _resolve_recorded_windows(
+            hw_run, mangled, timelines, probe,
+            marked_calls=marked_calls, recorded_offset=recorded_offset,
+        )
+        problems = _decoupled_identity(run6, hw_run, timelines, windows, mangled)
+        problems += _workload_problems(pairs, hw[0], run1[0], run6[0])
+        if problems:
+            raise Rejected(problems,
+                           "Tell the user the separate hardware pass could not be proved to have "
+                           "run the same workload; no hardware, clock or power curve is overlaid.")
+        rows = self._hardware(
+            hw_run, mangled, timelines, probe, None, marked_calls=marked_calls,
+            recorded_offset=recorded_offset, windows=windows, platform=platform, decoupled=True,
+        )
+        power_rows, power_summary, payload = self._power(
+            hw_run, self._power_box, timelines, mangled, probe, marked_calls=marked_calls,
+            recorded_offset=recorded_offset, windows=windows, decoupled=True,
+        )
+        return rows, power_rows, power_summary, payload
 
     def _measure_timer_calibration(self, platform: Platform | None) -> Any:
         """This machine's cross-domain calibration, measured once per call.
@@ -2148,6 +2445,7 @@ class _Call:
         recorded_offset: int | None = None,
         windows: Mapping[str, tuple[int, int]] | None = None,
         platform: Platform | None = None,
+        decoupled: bool = False,
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
         """Align hardware curves to each GPU's timeline and build summary hardware blocks."""
         processes, data = run6
@@ -2163,7 +2461,11 @@ class _Call:
                 rows[gpu] = (None, {"available": False, "why": why_here, "not_collected": True})
             return rows
 
-        indices = _match_hardware_indices(processes, timelines, hw)
+        indices = (
+            _decoupled_indices(processes, timelines, hw)
+            if decoupled
+            else _match_hardware_indices(processes, timelines, hw)
+        )
         sampled_gpus = {g for g, idx in indices.items() if idx in hw.samples}
         resolved_wins = (
             windows
@@ -2213,7 +2515,9 @@ class _Call:
                 kw["dispatch_identity"] = _dispatch_identity(data, pid, window)
             if isinstance(hw.frequency_hz, int) and hw.frequency_hz > 0:
                 kw["requested_frequency_hz"] = hw.frequency_hz
-            aligned, block = decode.align_hardware(timeline, window, s_arr, hw.source, **kw)
+            aligned, block = decode.align_hardware(
+                timeline, window, s_arr, hw.source, decoupled=decoupled, **kw
+            )
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
             elif _all_curves_empty(block):
@@ -2248,7 +2552,7 @@ class _Call:
     def _power(
         self, run6, power_box: Mapping[str, Any], timelines, mangled: str, probe: ProbeSpec, *,
         marked_calls: int = 1, recorded_offset: int | None = None,
-        windows: Mapping[str, tuple[int, int]] | None = None,
+        windows: Mapping[str, tuple[int, int]] | None = None, decoupled: bool = False,
     ) -> tuple[dict[str, tuple[Any, dict[str, Any]]], dict[str, Any], dict[str, Any] | None]:
         """Align board-power samples per GPU; optional failures degrade cleanly."""
         summary: dict[str, Any] = {
@@ -2318,7 +2622,7 @@ class _Call:
                             capture_window_mono_ns=cap_win,
                             sampling_complete=complete, truncated=(key in trunc_set),
                             sampling_error=err_msg, gpu_uuid=key,
-                            sensor_kind=pdata.sensor_kinds.get(key),
+                            sensor_kind=pdata.sensor_kinds.get(key), decoupled=decoupled,
                         )
                 except Exception as gpu_err:  # noqa: BLE001
                     aligned = None

@@ -39,11 +39,6 @@ _SYNCS = frozenset({"SYNCS", "BAR", "DEPBAR", "MEMBAR", "ERRBAR", "UTCBAR"})
 _STD_SUBS = frozenset({"St", "Sa", "Sb", "Ss", "Si", "So", "Sd"})
 _Inst = namedtuple("_Inst", "line pc pred dead mnem raw target opcode predtxt text")
 _Func = namedtuple("_Func", "file arch name lo hi insts loops unparsed")
-_RUNTIME_STOP_WHAT = (
-    "sass_binary runtime injection does not emit an auditable post-instrumentation binary for "
-    "structure and occupancy verification; offline `weaveprof plan` and `weaveprof plan --diff` "
-    "are supported"
-)
 # What each pairing violation means, how to act on it, the measured key, and who can fix it.
 _CFG_VIOLATION = {
     "double_begin": ("region begins again while it is already open", Action.MOVE,
@@ -258,21 +253,19 @@ class SassBinary:
         self, plan: fb.InjectionPlan | None, copy_dir: Path, constants: fb.RecorderConstants,
         env: Mapping[str, str],
     ) -> dict[str, str]:
-        """Bind a run to its plan, or stop the call before any run when it cannot be audited.
+        """Bind one run to its plan, or stop the call before any run without an injector.
 
-        `plan=None` is the preflight. The recorder builds and reports what NVBit really
-        installed, but `structure` and `occupancy` still read a build-time binary: admitting
-        a runtime-injected run before they consume that manifest would drop two of the five
-        blocking gates, so the preflight refuses it and points at the offline diff.
+        `plan=None` is the preflight: it only checks that the injector directory is declared,
+        so a call that cannot inject stops before it builds or runs. The recorder reports what
+        it really installed and the device backend verifies that manifest per run and device,
+        so `structure` and `occupancy` judge the real post-instrumentation machine code.
         """
-        if plan is None:
-            raise Rejected([_prob(_RUNTIME_STOP_WHAT, "/sources", Action.NONE, "user",
-                                  chk=Check.STRUCTURE)],
-                           "Profile from auditable source or use `weaveprof plan --diff`.")
         if not (env.get(_nvbit.NVBIT_ENV) or os.environ.get(_nvbit.NVBIT_ENV) or "").strip():
             raise Rejected([_prob(f"{_nvbit.NVBIT_ENV} is required to profile .sass inputs",
                                   "/sources", Action.NONE, "user", chk=Check.ENVIRONMENT)],
                            "Declare the NVBit core directory in `run.json` env.")
+        if plan is None:
+            return {}
         arch = next((fn.arch for name, raw in sorted(plan.originals.items())
                      for fn in _parse_sass(name, raw.decode("utf-8", "replace"))
                      if any(s.function == fn.name for s in plan.scopes)), None)
