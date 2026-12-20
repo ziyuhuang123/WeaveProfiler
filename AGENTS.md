@@ -114,4 +114,4 @@ Read the matching subdirectory `AGENTS.md` before modifying any subsystem:
 | Add or adjust a scientific gate, binary matcher, or spill flag | `src/weaveprof/checks/` | [`src/weaveprof/checks/AGENTS.md`](src/weaveprof/checks/AGENTS.md) |
 | Change `overview.png` panels, `summary.json` view metadata, or Perfetto export | `src/weaveprof/export/` | [`src/weaveprof/export/AGENTS.md`](src/weaveprof/export/AGENTS.md) |
 | Change the target-process runtime helper (`wp_runonce.c` / `runonce`) | `src/weaveprof/runonce/` | [`src/weaveprof/runonce/AGENTS.md`](src/weaveprof/runonce/AGENTS.md) |
-| Add an AI coding host or update the bundled skill | `src/weaveprof/hosts/`, `src/weaveprof/install/` | [`src/weaveprof/install/AGENTS.md`](src/weaveprof/install/AGENTS.md) |
+| Add an AI coding host or update the bundled skill | `src/weaveprof/integrations/hosts/`, `src/weaveprof/install/` | [`src/weaveprof/install/AGENTS.md`](src/weaveprof/install/AGENTS.md) |

@@ -10,7 +10,7 @@ import os
 from importlib import resources
 from pathlib import Path
 
-from weaveprof.hosts.base import Host
+from weaveprof.integrations.hosts.base import Host
 
 
 def load(name: str) -> Host:

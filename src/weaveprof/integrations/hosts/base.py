@@ -19,7 +19,7 @@ every host file.
 
 from typing import Literal
 
-from weaveprof.formats._base import Strict
+from weaveprof.engine.formats._base import Strict
 
 NAME = "weaveprof"  # what wp registers itself as: the MCP server's name, the skill's directory
 # wp's own skill inside a host's skill directory: one directory per skill with SKILL.md in
