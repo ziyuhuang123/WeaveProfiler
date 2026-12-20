@@ -10,10 +10,10 @@ import os
 from importlib import resources
 from pathlib import Path
 
-from weaveprof.platforms.amd import Amd
-from weaveprof.platforms.base import Detection, Platform, Tool, Vendor
-from weaveprof.platforms.nvidia import Nvidia
-from weaveprof.platforms.ppu import Ppu
+from weaveprof.backends.amd.backend import Amd
+from weaveprof.backends.base import Detection, Platform, Tool, Vendor
+from weaveprof.backends.nvidia.backend import Nvidia
+from weaveprof.backends.ppu.backend import Ppu
 
 # Ppu first: its listing only claims ZW-M890P, so the generic SM89 fallback of the
 # NVIDIA backend can never win on a machine whose listing names that device.
@@ -23,7 +23,7 @@ PLATFORM_FILE_ENV = "WEAVEPROF_PLATFORM_FILE"
 
 def _descriptions():
     """Index packaged profiles by their stable, unqualified model names."""
-    root = resources.files("weaveprof").joinpath("backends")
+    root = resources.files(__package__)
     profiles = {}
     for directory in root.iterdir():
         if not directory.is_dir() or directory.name.startswith("_"):

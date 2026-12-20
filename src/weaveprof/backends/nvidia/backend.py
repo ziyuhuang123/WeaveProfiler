@@ -30,11 +30,7 @@ from typing import Any
 import numpy as np
 
 from weaveprof import runonce
-from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
-from weaveprof.formats.vocab import Action, Check, HardwareMode
-from weaveprof.model import CaptureData, HardwareData, Instance, Op, PowerData
-from weaveprof.platforms.base import (
+from weaveprof.backends.base import (
     Gpu,
     HardwareCurve,
     Platform,
@@ -43,6 +39,10 @@ from weaveprof.platforms.base import (
     UnitLimits,
     Vendor,
 )
+from weaveprof.engine.formats.feedback import Problem, Rejected
+from weaveprof.engine.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
+from weaveprof.engine.formats.vocab import Action, Check, HardwareMode
+from weaveprof.engine.model import CaptureData, HardwareData, Instance, Op, PowerData
 
 REPORT = "collect"  # report stem in raw_dir: collect-<hex>.nsys-rep / .sqlite
 SUDO = "/usr/bin/sudo"  # preferred system sudo (avoids wrapper scripts on PATH)
