@@ -633,6 +633,8 @@ def test_hardware_samples_are_moved_onto_the_records_axis_within_the_kernel():
     assert block["available"] and block["alignment_error_pct"] == 0.0
     assert block["samples_in_window"] == int(inside.sum()) == len(aligned)
     assert aligned["time"].tolist() == (samples["time"][inside] - k0).tolist()
+    period_ns = np.median(np.diff(aligned["time"]))
+    assert block["observed_kernel_frequency_hz"] == round(1e9 / period_ns)
     assert block["curves"] == {
         "tensor_active_pct": {"mean": 50.0, "peak": 50.0},
         "sm_active_pct": None,
@@ -788,7 +790,7 @@ def test_an_impossible_number_is_the_engines_own_failure_not_the_inputs():
 
 def test_a_union_longer_than_what_went_into_it_is_impossible(monkeypatch):
     t = decode.timeline_of(two_warps(), 2, PLAN)
-    monkeypatch.setattr(decode, "_union_length", lambda spans: 1e18)
+    monkeypatch.setattr(decode._statistics, "_union_length", lambda spans: 1e18)
     with pytest.raises(decode.Impossible, match="union of a group's waiting is longer"):
         decode._group_rows(facts_of(t))
 
@@ -823,7 +825,7 @@ def test_a_broken_bound_says_what_summary_json_would_have_said(monkeypatch):
 
 def test_phases_covering_more_than_their_group_ran_is_impossible(monkeypatch):
     t = decode.timeline_of(two_warps(), 2, PLAN)
-    monkeypatch.setattr(decode, "_union_length", lambda spans: 0.0)
+    monkeypatch.setattr(decode._statistics, "_union_length", lambda spans: 0.0)
     with pytest.raises(decode.Impossible, match="cover more time than its warps ran"):
         decode._group_rows(facts_of(t, scale=1 / 1000))
 
@@ -861,7 +863,7 @@ def test_waiting_on_one_operation_longer_than_the_group_ran_is_impossible():
 
 def test_fewer_than_no_issues_in_flight_is_impossible(monkeypatch):
     t = decode.timeline_of(two_warps(), 2, PLAN)
-    monkeypatch.setattr(decode, "_count_before", lambda *a: np.full(2, -5))
+    monkeypatch.setattr(decode._statistics, "_count_before", lambda *a: np.full(2, -5))
     with pytest.raises(decode.Impossible, match="fewer than none"):
         decode._async_rows(facts_of(t))
 
@@ -1109,7 +1111,7 @@ def test_a_group_whose_waiting_is_shorter_than_one_of_its_waits_is_impossible(mo
     """The floor, wired in: the only bound here that catches an answer that is too
     small. Every other one would let this through."""
     t = decode.timeline_of(two_warps(), 2, PLAN)
-    monkeypatch.setattr(decode, "_union_length", lambda spans: 1.0)
+    monkeypatch.setattr(decode._statistics, "_union_length", lambda spans: 1.0)
     with pytest.raises(decode.Impossible, match="shorter than the longest single wait"):
         decode._group_rows(facts_of(t))
 
