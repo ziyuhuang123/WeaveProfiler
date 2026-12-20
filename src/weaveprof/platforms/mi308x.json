@@ -1,0 +1,64 @@
+{
+ "name": "MI308X",
+ "vendor": "amd",
+ "archs": ["gfx942"],
+ "warp_size": 64,
+ "compute_units": 80,
+ "unit_name": "CU",
+ "lane_group_name": "wave",
+ "hardware_resolution": "time_series",
+ "main_instructions": ["v_mfma", "global_load", "buffer_load"],
+ "sync_instructions": ["s_barrier", "s_waitcnt"],
+ "stack_instructions": ["scratch_load", "scratch_store"],
+ "unit": {
+  "threads": 2048,
+  "ctas": 32,
+  "registers": 131072,
+  "register_unit": 256,
+  "shared": 65536,
+  "shared_unit": 512,
+  "shared_reserved": 0
+ },
+ "metric_set": "mi308x_dcs",
+ "metric_frequency_hz": 11000,
+ "metric_frequency_secondary_hz": 5000,
+ "power_min_refresh_ns": 500000,
+ "curves": [
+  {
+   "name": "tensor_active_pct",
+   "metrics": ["SQ_VALU_MFMA_BUSY_CYCLES", "GRBM_GUI_ACTIVE"],
+   "scale": 1.0,
+   "label": "MFMA Tensor Active %",
+   "short": "MFMA Active"
+  },
+  {
+   "name": "effective_mfma_pct",
+   "metrics": ["SQ_VALU_MFMA_BUSY_CYCLES", "GRBM_GUI_ACTIVE"],
+   "scale": 1.0,
+   "label": "Effective MFMA % (× f/f_max)",
+   "short": "Effective MFMA"
+  },
+  {
+   "name": "sm_active_pct",
+   "metrics": ["SQ_BUSY_CU_CYCLES", "GRBM_GUI_ACTIVE"],
+   "scale": 1.0,
+   "label": "Active CUs %",
+   "short": "Active CUs"
+  },
+  {
+   "name": "memory_bw_pct",
+   "metrics": ["TCC_EA0_RDREQ_sum", "TCC_EA0_WRREQ_sum", "TCC_BUBBLE_sum"],
+   "scale": 1.0,
+   "label": "HBM / DRAM Bandwidth (R+W) %",
+   "short": "HBM BW"
+  },
+  {
+   "name": "sm_clock_mhz",
+   "metrics": ["GRBM_GUI_ACTIVE"],
+   "unit": "mhz",
+   "boost_max_mhz": 1850,
+   "label": "CU Clock (MHz)",
+   "short": "CU Clock"
+  }
+ ]
+}
