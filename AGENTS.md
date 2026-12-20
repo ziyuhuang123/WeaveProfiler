@@ -4,19 +4,19 @@ WeaveProfiler (`weaveprof`) produces verified in-kernel timelines for GPU kernel
 
 ## Architecture: Strict 5-Layer Dependency Map
 
-Every top-level module and package under `src/weaveprof/` belongs to exactly one layer. Dependencies allow no upward imports (with same-layer / same-package exceptions per the table below) and MUST use absolute `weaveprof.*` paths (relative imports are forbidden).
+Every component under `src/weaveprof/` belongs to exactly one layer. Dependencies allow no upward imports (with same-layer / same-package exceptions per the table below) and MUST use absolute `weaveprof.*` paths (relative imports are forbidden).
 
 | Layer | Modules (`src/weaveprof/`) | Responsibility & Allowed Imports |
 | --- | --- | --- |
-| **L1 Access** | `cli.py`, `mcp_server.py`, `install/` | CLI, optional stdio MCP server, and AI-host registration. Allows same-layer L1 imports plus L2–L4. |
-| **L2 Orchestration** | `pipeline.py`, `doctor.py` | End-to-end profiling workflow (`profile`, `plan_inputs`, `export_trace`, `clean`) and read-only machine probe. Imports ONLY L3 and L4 (never L1 or L5). |
-| **L3 Capabilities** | `inject.py`, `runner.py`, `capture.py`, `decode/`, `checks/`, `export/`, `seal.py` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
-| **L4 Descriptions** | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | Schemas, data models, language frontends, GPU/platform profiles, and host descriptors. Allows same-layer L4 imports plus L5. |
-| **L5 In-Kernel** | `recorders/`, `runonce/` | Device-side recorder templates and target-process runtime helper. Imports NOTHING from `weaveprof`. |
+| **L1 Access** | `integrations/{cli.py,mcp_server.py,install/}` | CLI, optional stdio MCP server, and AI-host registration. Allows same-layer L1 imports plus L2–L4. |
+| **L2 Orchestration** | `engine/{pipeline.py,doctor.py}` | End-to-end profiling workflow (`profile`, `plan_inputs`, `export_trace`, `clean`) and read-only machine probe. Imports ONLY L3 and L4 (never L1 or L5). |
+| **L3 Capabilities** | `engine/{inject.py,runner.py,capture.py,decode/,checks/,export/,seal.py}` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
+| **L4 Descriptions** | `engine/{formats/,model.py,frontends/}`, `backends/` except runtimes, `integrations/hosts/` | Schemas, data models, language frontends, GPU/platform profiles, and host descriptors. Allows same-layer L4 imports plus L5. |
+| **L5 In-Kernel** | `backends/runtimes/`, `runonce.py` | Device-side recorder templates and target-process runtime helper. Imports NOTHING from `weaveprof`. |
 
 ### Repository Layout
 
-- `src/weaveprof/`: engine package organized strictly into the five layers above.
+- `src/weaveprof/`: three directories for integrations, the fixed engine and hardware backends. The five layers govern imports across them.
 - `tests/unit/`: offline unit tests runnable without GPUs (AST layering, frontends, checks, decoding, figures, Perfetto wire reader, sealing, CLI, MCP, docs, and skill integrity).
 - `examples/quickstart-gemm/`: self-contained runnable example validated offline by `tests/unit/test_docs.py`.
 - `pyproject.toml` / `uv.lock`: Python `>=3.10` dependency pins, optional `mcp` extra, `dev` group (`pytest`, `ruff`, `weaveprof[mcp]`), and `ruff` configuration (line-length 100; lint rules `E`, `F`, `I`, `B`, `UP`).
@@ -26,15 +26,15 @@ Every top-level module and package under `src/weaveprof/` belongs to exactly one
 1. **AST-enforced layering & package hygiene** (`tests/unit/test_layering.py`):
    - Never import upward across layers and never use relative imports inside `src/weaveprof/`.
    - L3 capability modules MUST NEVER import sibling L3 capabilities (intra-package imports within one capability are allowed; only `pipeline.py` orchestrates across capabilities). L1 and L4 permit same-layer internal imports.
-   - Never place loose files or undocumented folders directly under `src/weaveprof/`; `test_every_module_belongs_to_a_layer` compares the `stem` set of every non-underscore immediate entry in `src/weaveprof/` against the five layer sets.
+   - Never place loose files or undocumented folders directly under `src/weaveprof/`; `test_every_module_belongs_to_a_layer` checks the three package roots, the public run helper and component ownership.
 
 2. **Hardware, vendor, and frontend isolation**:
    - `test_no_device_or_frontend_names_above_the_descriptions` scans the Python (`*.py`) source text of `L1–L3` plus `model.py` (excluding L5 In-Kernel and other L4 packages), case-insensitively with word boundaries on short tokens, forbidding vendor, GPU SKU, tool, and kernel-language names (`cuda`, `cupti`, `cuobjdump`, `nvidia`, `nvcc`, `nvdisasm`, `nsys`, `h20`, `b300`, `sm_90`, `hgmma`, `qgmma`, `tree-sitter`, `triton`, `cutedsl`, `rocm`, `rocprof`, `mi308`, `amd`, `hip`, `ptx`, `sass`).
-   - Keep all target-specific knowledge encapsulated behind L4 protocols (`platforms/`, `frontends/`) and L5 (`recorders/`).
+   - Keep all target-specific knowledge encapsulated behind L4 protocols (`backends/`, `frontends/`) and L5 (`backends/runtimes/`).
 
 3. **In-kernel purity**:
-   - `runonce/` MUST use only the Python standard library and import nothing from `weaveprof` (sharing only the `records.bin` filename contract checked by `test_layering.py`).
-   - In `recorders/`, the injected device-side header (`wp_recorder.cuh`) MUST stay pure C/CUDA with zero external dependencies and MUST NEVER alter target kernel signatures; `recorders/cuda_cpp/__init__.py` is a stdlib-only Python helper that assembles build constants and the header template while importing nothing from `weaveprof`.
+   - `runonce.py` MUST use only the Python standard library and import nothing from `weaveprof` (sharing only the `records.bin` filename contract checked by `test_layering.py`).
+   - In `backends/runtimes/`, the injected device-side header (`wp_recorder.cuh`) MUST stay pure C/CUDA with zero external dependencies and MUST NEVER alter target kernel signatures; `backends/runtimes/cuda/__init__.py` is a stdlib-only Python helper that assembles build constants and the header template while importing nothing from `weaveprof`.
 
 4. **Clean responsibility boundary (first principle)**:
    - Anything varying by user or cluster—remote access/SSH, package installation, GPU allocation, job queueing/locking, and privilege policy—belongs outside the engine (configured via user-supplied `run.json` commands or `wrap`).

@@ -1,4 +1,4 @@
-# Export (`src/weaveprof/export/`)
+# Export (`src/weaveprof/engine/export/`)
 
 L3 Capability package converting decoded `Timeline` and aligned `CaptureData` into human-facing artifacts:
 
@@ -16,7 +16,7 @@ The internal modules form an acyclic graph (`_colors`/`_typography`/`_async` at 
 
 ## Layering & Isolation Rules
 
-- **Strict L3 boundary**: modules in `export/` may import ONLY from `weaveprof.export.*` and L4 Descriptions (`formats/`, `model.py`).
+- **Strict L3 boundary**: modules in `export/` may import ONLY from `weaveprof.engine.export.*` and L4 Descriptions (`formats/`, `model.py`).
 - NEVER import sibling L3 capabilities (`inject`, `runner`, `capture`, `decode`, `checks`, `seal`), L1/L2, or L5.
 - **Zero vendor/tool leakage**: NEVER embed hardware vendor, GPU SKU, vendor-tool, or kernel-language strings in `export/*.py` (`test_layering.py`). Device names and hardware metadata arrive as opaque strings or `CaptureData`.
 

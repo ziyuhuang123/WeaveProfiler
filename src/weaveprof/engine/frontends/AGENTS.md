@@ -1,4 +1,4 @@
-# Frontends (`src/weaveprof/frontends/`)
+# Frontends (`src/weaveprof/engine/frontends/`)
 
 L4 Description package translating declarative `probe.json` locations into a deterministic `InjectionPlan` and instrumented source bytes.
 
@@ -38,9 +38,9 @@ Never silently repair an illegal probe location; raise `Rejected` with `Action.M
 
 ## Adding a New Kernel Language Frontend
 
-1. Create `src/weaveprof/frontends/<lang>/` implementing `Frontend` (`name`, `suffixes`, `plan`, `write`, `pasted_header`, `run_env`, `find_binaries`) and pair it with an L5 recorder under `src/weaveprof/recorders/<lang>/`.
-2. Register one instance in `FRONTENDS` inside `src/weaveprof/frontends/__init__.py`.
-3. Keep all language and parser identifiers strictly inside `frontends/<lang>/` and `recorders/<lang>/`—never leak them above L4 (`test_layering.py`).
+1. Create `src/weaveprof/engine/frontends/<lang>/` implementing `Frontend` (`name`, `suffixes`, `plan`, `write`, `pasted_header`, `run_env`, `find_binaries`) and pair it with an L5 recorder under `src/weaveprof/backends/runtimes/<runtime>/`.
+2. Register one instance in `FRONTENDS` inside `src/weaveprof/engine/frontends/__init__.py`.
+3. Keep all language and parser identifiers strictly inside `frontends/<lang>/` and `backends/runtimes/<runtime>/`—never leak them above L4 (`test_layering.py`).
 
 ## Verification
 

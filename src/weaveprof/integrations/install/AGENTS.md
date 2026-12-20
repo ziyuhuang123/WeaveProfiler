@@ -1,4 +1,4 @@
-# Install & Bundled Skill (`src/weaveprof/install/`)
+# Install & Bundled Skill (`src/weaveprof/integrations/install/`)
 
 This package belongs to the **L1 Access** layer (`__init__.py`, `_files.py`, `_hosts.py`, and the bundled skill under `skill/`). It registers WeaveProfiler's skill and—only when a local GPU is present—its MCP server with user-level agent hosts, and attempts to ensure the local sealing key exists and reports a diagnostic if key creation fails.
 
@@ -11,8 +11,8 @@ This package belongs to the **L1 Access** layer (`__init__.py`, `_files.py`, `_h
 
 ## Critical Directory Boundary: Never Place `AGENTS.md` Inside `skill/`
 
-- Keep maintainer instructions at `src/weaveprof/install/AGENTS.md`.
-- **Never** add `AGENTS.md` or internal notes inside `src/weaveprof/install/skill/`: `_hosts._bundle()` copies the entire `SKILL_SOURCE` (`install/skill/`) directory into user host directories, and `tests/unit/test_skill.py` counts **every** file under `install/skill/` toward strict line budgets and link checks.
+- Keep maintainer instructions at `src/weaveprof/integrations/install/AGENTS.md`.
+- **Never** add `AGENTS.md` or internal notes inside `src/weaveprof/integrations/install/skill/`: `_hosts._bundle()` copies the entire `SKILL_SOURCE` (`install/skill/`) directory into user host directories, and `tests/unit/test_skill.py` counts **every** file under `install/skill/` toward strict line budgets and link checks.
 
 ## Bundled Skill Authoring Rules (`skill/SKILL.md` & `skill/references/*.md`)
 
@@ -35,7 +35,7 @@ This package belongs to the **L1 Access** layer (`__init__.py`, `_files.py`, `_h
 | Skill placement | Copies `SKILL_SOURCE` into `skill_dir/weaveprof/`, or copies under root and writes a marked pointer block in `instructions` (refusing if `instructions_override` exists) |
 | MCP registration | Writes JSON `config` (preserving unknown keys + backup), runs host `mcp_cli`, or prints manual TOML entry (`format == "toml"`) without writing |
 
-1. Add a pure-data description JSON at `src/weaveprof/hosts/<name>.json` matching `hosts.base.Host` (built-in hosts: `antigravity`, `claude-code`, `codex`, `qwen`).
+1. Add a pure-data description JSON at `src/weaveprof/integrations/hosts/<name>.json` matching `hosts.base.Host` (built-in hosts: `antigravity`, `claude-code`, `codex`, `qwen`).
 2. Update `install/_hosts.py` only when a host introduces a new config or skill mechanism beyond the modes above.
 3. Add regression coverage in `tests/unit/test_descriptions.py` and `tests/unit/test_install.py`.
 
