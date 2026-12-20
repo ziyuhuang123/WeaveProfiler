@@ -6,12 +6,12 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
+from weaveprof.backends.runtimes.cuda import sass_nvbit as recorder
 from weaveprof.formats.feedback import Problem, Rejected, pointer
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.records import TAG_CLOSE, TAG_END, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends import base as fb
-from weaveprof.recorders import sass_nvbit as recorder
 
 CONSTANTS_ENV, PLAN_ENV, PLAN_FILE = "WP_SASS_CONSTANTS", "WP_SASS_PLAN", ".wp_sass_plan.tsv"
 _FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)\s*$")

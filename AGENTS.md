@@ -109,9 +109,9 @@ Read the matching subdirectory `AGENTS.md` before modifying any subsystem:
 | Goal | Where to Edit | Subdirectory Guide |
 | --- | --- | --- |
 | Add a GPU SKU or hardware collector/disassembler backend | `src/weaveprof/backends/` | [`src/weaveprof/backends/AGENTS.md`](src/weaveprof/backends/AGENTS.md) |
-| Add a kernel language frontend or adjust AST probe legality | `src/weaveprof/frontends/` | [`src/weaveprof/frontends/AGENTS.md`](src/weaveprof/frontends/AGENTS.md) |
-| Modify in-kernel recorder macros or binary record wire format | `src/weaveprof/recorders/` | [`src/weaveprof/recorders/AGENTS.md`](src/weaveprof/recorders/AGENTS.md) |
-| Add or adjust a scientific gate, binary matcher, or spill flag | `src/weaveprof/checks/` | [`src/weaveprof/checks/AGENTS.md`](src/weaveprof/checks/AGENTS.md) |
-| Change `overview.png` panels, `summary.json` view metadata, or Perfetto export | `src/weaveprof/export/` | [`src/weaveprof/export/AGENTS.md`](src/weaveprof/export/AGENTS.md) |
+| Add a kernel language frontend or adjust AST probe legality | `src/weaveprof/engine/frontends/` | [`src/weaveprof/engine/frontends/AGENTS.md`](src/weaveprof/engine/frontends/AGENTS.md) |
+| Modify in-kernel recorder macros or binary record wire format | `src/weaveprof/backends/runtimes/` | [`src/weaveprof/backends/runtimes/AGENTS.md`](src/weaveprof/backends/runtimes/AGENTS.md) |
+| Add or adjust a scientific gate, binary matcher, or spill flag | `src/weaveprof/engine/checks/` | [`src/weaveprof/engine/checks/AGENTS.md`](src/weaveprof/engine/checks/AGENTS.md) |
+| Change `overview.png` panels, `summary.json` view metadata, or Perfetto export | `src/weaveprof/engine/export/` | [`src/weaveprof/engine/export/AGENTS.md`](src/weaveprof/engine/export/AGENTS.md) |
 | Change the target-process runtime helper (`wp_runonce.c` / `runonce`) | `src/weaveprof/runonce.py` | [`src/weaveprof/backends/runtimes/RUNONCE.md`](src/weaveprof/backends/runtimes/RUNONCE.md) |
 | Add an AI coding host or update the bundled skill | `src/weaveprof/integrations/hosts/`, `src/weaveprof/install/` | [`src/weaveprof/install/AGENTS.md`](src/weaveprof/install/AGENTS.md) |
