@@ -1,20 +1,25 @@
-"""The overview figure: aligned hardware curves, SM waterfall, warp timeline, and zoom.
+"""The publication overview figure: layout, composition and the public entry points.
 
-Responsible for: one static publication-grade multi-panel picture combining
-aligned hardware utilization curves (Panel A), an exact per-SM concurrency strip
-plus role-balanced dominant-stage waterfall (Panel B), a representative SM warp
-or folded CTA/lane timeline (Panel C), and a deterministic micro-zoom view (Panel D),
-plus a compact bottom hardware summary card.
-Not responsible for: choosing which SM and CTA to enlarge (the package) or
-defining hardware vendor details (passed in via duck-typed metadata).
+Responsible for: one static publication-grade multi-panel picture combining aligned
+hardware utilization curves (Panel A), an exact per-SM concurrency strip plus
+role-balanced dominant-stage waterfall (Panel B), a representative physical core's
+full-life warp timeline (Panel C), and a deterministic single-CTA micro-zoom view
+(Panel D), plus a compact bottom hardware summary card.
+Not responsible for: choosing which SM and CTA to enlarge (the package) or defining
+hardware vendor details (passed in via duck-typed metadata).
 
-Without hardware data the figure shows the software timeline only and says
-why. A curve is never synthesised.
+The cohesive internals live in sibling modules: `_colors` (palette), `_typography`
+(text/margins/legends), `_async` (issue/wait analysis), `_panel_b` (panel data model and
+Panel B), `_power` (Panel A and the hardware card), `_zoom` (warp views and zoom choice).
+Every name they own is re-exported here, so `figure.<name>` keeps working unchanged.
 
-Two steps: `layout` turns the timeline into panels of bars, per-SM aggregated
-raster bitmaps, async strips, rows and ticks (plain data, tested without
-drawing); `write` draws them at 200 DPI and returns structured `panel_c` /
-`panel_d` metadata (retaining `zoom_cta` / `zoom_reason` for compatibility).
+Without hardware data the figure shows the software timeline only and says why. A curve
+is never synthesised.
+
+Two steps: `layout` turns the timeline into panels of bars, per-SM aggregated raster
+bitmaps, async strips, rows and ticks (plain data, tested without drawing); `write` draws
+them at 260 DPI and returns structured `panel_c` / `panel_d` metadata (retaining
+`zoom_cta` / `zoom_reason` for compatibility).
 """
 
 import math
@@ -47,6 +52,8 @@ from weaveprof.export._colors import _FALLBACK_HEX as _FALLBACK_HEX
 from weaveprof.export._colors import _NAME_FAMILY_RULES as _NAME_FAMILY_RULES
 from weaveprof.export._colors import _ROLE_FAMILY_RULES as _ROLE_FAMILY_RULES
 from weaveprof.export._colors import _SEMANTIC_SHADES as _SEMANTIC_SHADES
+
+# Re-exported so `figure.<name>` keeps working for callers and tests.
 from weaveprof.export._colors import ASYNC_DEPTH_STOPS as ASYNC_DEPTH_STOPS
 from weaveprof.export._colors import ASYNC_PIN_COLOR as ASYNC_PIN_COLOR
 from weaveprof.export._colors import ASYNC_RAIL_BG as ASYNC_RAIL_BG
@@ -54,6 +61,7 @@ from weaveprof.export._colors import ASYNC_RAIL_EDGE as ASYNC_RAIL_EDGE
 from weaveprof.export._colors import CLOCK_COLOR as CLOCK_COLOR
 from weaveprof.export._colors import PANEL_B_UNOBSERVED_RGB as PANEL_B_UNOBSERVED_RGB
 from weaveprof.export._colors import PANEL_B_WAIT_RGB as PANEL_B_WAIT_RGB
+from weaveprof.export._colors import POWER_COLOR as POWER_COLOR
 from weaveprof.export._colors import UNOBSERVED_BG as UNOBSERVED_BG
 from weaveprof.export._colors import ZOOM_ACCENT as ZOOM_ACCENT
 from weaveprof.export._colors import ZOOM_FILL as ZOOM_FILL
@@ -89,40 +97,72 @@ from weaveprof.export._panel_b import PANEL_C_FOLD_THRESHOLD as PANEL_C_FOLD_THR
 from weaveprof.export._panel_b import PANEL_C_PER_CTA_MAX as PANEL_C_PER_CTA_MAX
 from weaveprof.export._panel_b import TICK as TICK
 from weaveprof.export._panel_b import WAIT as WAIT
+from weaveprof.export._panel_b import GpuOverviewRow as GpuOverviewRow
+from weaveprof.export._panel_b import MultiGpuOverview as MultiGpuOverview
 from weaveprof.export._panel_b import Panel as Panel
 from weaveprof.export._panel_b import _accumulate_intervals as _accumulate_intervals
-from weaveprof.export._panel_b import _aggregate_dense_row_bars as _aggregate_dense_row_bars
+from weaveprof.export._panel_b import (
+    _aggregate_dense_row_bars as _aggregate_dense_row_bars,
+)
+from weaveprof.export._panel_b import (
+    _aggregate_dense_row_ribbon as _aggregate_dense_row_ribbon,
+)
 from weaveprof.export._panel_b import _aggregate_dominant_stages as _aggregate_dominant_stages
 from weaveprof.export._panel_b import _build_folded_cta_bars as _build_folded_cta_bars
 from weaveprof.export._panel_b import _build_panel_b_raster as _build_panel_b_raster
+from weaveprof.export._panel_b import _collector_gpu_offsets_us as _collector_gpu_offsets_us
 from weaveprof.export._panel_b import _compute_lane_weights as _compute_lane_weights
 from weaveprof.export._panel_b import _depth as _depth
+from weaveprof.export._panel_b import _draw_multi_gpu_panel as _draw_multi_gpu_panel
 from weaveprof.export._panel_b import _draw_panel_b as _draw_panel_b
 from weaveprof.export._panel_b import _draw_zoom_box as _draw_zoom_box
+from weaveprof.export._panel_b import _eff_xlim as _eff_xlim
 from weaveprof.export._panel_b import _every_sm as _every_sm
+from weaveprof.export._panel_b import _exclusive_region_grid as _exclusive_region_grid
 from weaveprof.export._panel_b import _executions as _executions
+from weaveprof.export._panel_b import (
+    _flatten_and_segment_row_bars as _flatten_and_segment_row_bars,
+)
+from weaveprof.export._panel_b import _gpu_sort_key as _gpu_sort_key
+from weaveprof.export._panel_b import _matches_kernel_name as _matches_kernel_name
 from weaveprof.export._panel_b import _no_ticks as _no_ticks
 from weaveprof.export._panel_b import _pack_iv_batch as _pack_iv_batch
 from weaveprof.export._panel_b import _panel_b_flicker_rate as _panel_b_flicker_rate
 from weaveprof.export._panel_b import _places as _places
+from weaveprof.export._panel_b import (
+    _proportional_pixel_heights as _proportional_pixel_heights,
+)
+from weaveprof.export._panel_b import _ribbon_target_height_px as _ribbon_target_height_px
 from weaveprof.export._panel_b import _sm_cta_set as _sm_cta_set
 from weaveprof.export._panel_b import _smooth_panel_b_noisy_sms as _smooth_panel_b_noisy_sms
 from weaveprof.export._panel_b import _subtract_sorted_intervals as _subtract_sorted_intervals
 from weaveprof.export._panel_b import _sweep_sm_cta_peaks as _sweep_sm_cta_peaks
+from weaveprof.export._panel_b import _timeline_gpu_overview_stats as _timeline_gpu_overview_stats
+from weaveprof.export._panel_b import _timeline_gpu_segments as _timeline_gpu_segments
 from weaveprof.export._power import CLOCK_CURVE as CLOCK_CURVE
 from weaveprof.export._power import CLOCK_MAX_CURVE as CLOCK_MAX_CURVE
 from weaveprof.export._power import CLOCK_STRIP_H_IN as CLOCK_STRIP_H_IN
+from weaveprof.export._power import POWER_CURVE as POWER_CURVE
+from weaveprof.export._power import POWER_STRIP_H_IN as POWER_STRIP_H_IN
 from weaveprof.export._power import PlottedCurve as PlottedCurve
+from weaveprof.export._power import _bin_curve_for_display as _bin_curve_for_display
 from weaveprof.export._power import _curve_style as _curve_style
 from weaveprof.export._power import _draw_clock_strip as _draw_clock_strip
 from weaveprof.export._power import _draw_curves as _draw_curves
 from weaveprof.export._power import _draw_hw_summary_card as _draw_hw_summary_card
+from weaveprof.export._power import _draw_power_strip as _draw_power_strip
+from weaveprof.export._power import _draw_run_power_strip as _draw_run_power_strip
 from weaveprof.export._power import _normalize_curve_display as _normalize_curve_display
 from weaveprof.export._power import _prepare_clock_strip as _prepare_clock_strip
 from weaveprof.export._power import _prepare_hardware_curves as _prepare_hardware_curves
+from weaveprof.export._power import _prepare_power_card_item as _prepare_power_card_item
+from weaveprof.export._power import _prepare_power_strip as _prepare_power_strip
+from weaveprof.export._power import _prepare_run_power_strip as _prepare_run_power_strip
 from weaveprof.export._power import _pretty_curve_name as _pretty_curve_name
 from weaveprof.export._typography import _COMPUTE_PREFIX_RE as _COMPUTE_PREFIX_RE
 from weaveprof.export._typography import _LABEL_PREFIX_RE as _LABEL_PREFIX_RE
+from weaveprof.export._typography import _LAYOUT_DPI as _LAYOUT_DPI
+from weaveprof.export._typography import _LAYOUT_FIG_W as _LAYOUT_FIG_W
 from weaveprof.export._typography import _LEGEND_SHARE_EPS as _LEGEND_SHARE_EPS
 from weaveprof.export._typography import _SCALE_MULT_RE as _SCALE_MULT_RE
 from weaveprof.export._typography import _WARP_TOKEN_RE as _WARP_TOKEN_RE
@@ -176,45 +216,267 @@ from weaveprof.export._zoom import _pick_micro_zoom_window as _pick_micro_zoom_w
 from weaveprof.export._zoom import _steady_state_interval as _steady_state_interval
 from weaveprof.formats import paths
 from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
-from weaveprof.model import RATE_OTHERS, CaptureData, Timeline
+from weaveprof.model import (
+    RATE_OTHERS,
+    CaptureData,
+    Timeline,
+)
 
 
 def _cache_chosen() -> None:
-    """Point the drawing library's font cache into the engine's own directory."""
+    """Point the drawing stack's font caches into the engine's own directory.
+
+    Both levers are set before the drawing library is imported: `MPLCONFIGDIR` for its
+    own font cache, and `XDG_CACHE_HOME` for the system font cache (fontconfig) loaded
+    underneath it, which otherwise lands in `$HOME/.cache` on the first render.
+    """
     os.environ.setdefault("MPLCONFIGDIR", str(paths.drawing_cache()))
+    os.environ.setdefault("XDG_CACHE_HOME", str(paths.drawing_cache()))
+
+
+def _concurrent_cta_summary(on_sm: np.ndarray, places: int) -> bool:
+    """Whether Panel C may summarise one row per CTA: only CTAs that all run at once.
+
+    One CTA is not a concurrency summary - its real warps are the whole picture. Several
+    waves on one SM are drawn as real warp rows across time instead: a packed row hides
+    which warp did what.
+    """
+    return places == len(on_sm) and 2 <= len(on_sm) <= PANEL_C_PER_CTA_MAX
+
+
+def _cta_waves(on_sm: np.ndarray, order: Sequence[int]) -> list[list[int]]:
+    """The SM's CTAs grouped into busy stretches by the transitive closure of interval
+    overlap: a CTA joins the current stretch while it starts before that stretch's latest
+    end, and extends it. A stretch is one continuously busy interval, not a set of CTAs
+    that were all resident at the same instant."""
+    waves: list[list[int]] = []
+    wave_end = -math.inf
+    for i in order:
+        start, end = float(on_sm["start"][i]), float(on_sm["end"][i])
+        if waves and start < wave_end:
+            waves[-1].append(i)
+            wave_end = max(wave_end, end)
+        else:
+            waves.append([i])
+            wave_end = end
+    return waves
+
+
+def _representative_cta(on_sm: np.ndarray, zoom_cta: int | None) -> tuple[int, str]:
+    """The CTA Panel C unfolds when the SM ran too many warps to draw them all, and why.
+
+    Panel D's CTA when it ran on this SM, so the two panels agree; otherwise the
+    median-duration CTA of the steady state, because the first and last waves of a
+    persistent loop are its warm-up and its tail rather than the work it repeats.
+    With fewer than three waves there is no interior steady state to claim, so the
+    median is taken over every CTA of the SM and the reason says median-duration CTA
+    instead: a long first wave is never preferred over the SM's real median duration.
+    """
+    order = sorted(
+        range(len(on_sm)),
+        key=lambda i: (float(on_sm["start"][i]), float(on_sm["end"][i]), int(on_sm["cta"][i])),
+    )
+    if zoom_cta is not None and int(zoom_cta) in {int(on_sm["cta"][i]) for i in order}:
+        return int(zoom_cta), "selected CTA"
+    waves = _cta_waves(on_sm, order)
+    if len(waves) >= 3:
+        steady = [i for wave in waves[1:-1] for i in wave]
+        reason = "steady-state CTA"
+    else:
+        steady = order
+        reason = "median-duration CTA"
+    by_duration = sorted(
+        steady,
+        key=lambda i: (
+            float(on_sm["end"][i]) - float(on_sm["start"][i]),
+            float(on_sm["start"][i]),
+            int(on_sm["cta"][i]),
+        ),
+    )
+    return int(on_sm["cta"][by_duration[len(by_duration) // 2]]), reason
+
+
+def _panel_c_single_cta(
+    on_sm: np.ndarray, places: int, n: int, zoom_cta: int | None
+) -> tuple[int | None, str | None]:
+    """The anchor CTA of the serial chain Panel C draws in extreme concurrency, or
+    `(None, None)` to draw every CTA of the SM.
+
+    Panel C is the physical core's whole-life view, so every CTA is drawn whenever the
+    rows fit: one serial place (successive waves share the warp rows in time) or up to
+    PANEL_C_FOLD_THRESHOLD concurrent warp rows. Only beyond that row budget does the
+    view fall back to the full-duration serial chain through one representative CTA;
+    genuinely concurrent CTAs within PANEL_C_PER_CTA_MAX keep their folded per-CTA rows.
+    """
+    if len(on_sm) <= 1:
+        return None, None
+    if places <= 1 or places * n <= PANEL_C_FOLD_THRESHOLD:
+        return None, None
+    if _concurrent_cta_summary(on_sm, places):
+        return None, None
+    return _representative_cta(on_sm, zoom_cta)
+
+
+def _panel_c_serial_chain(
+    on_sm: np.ndarray, place: np.ndarray, representative: int, window: tuple[float, float]
+) -> list[int]:
+    """Indices of the full-duration serial CTA chain drawn in extreme concurrency.
+
+    The backbone is the representative CTA's whole place chain (mutually non-overlapping
+    by construction); any stretch of the window it leaves uncovered is filled with CTAs
+    of other places that fit inside it, earliest first, so a concurrency tail never
+    leaves the core's life blank. The result stays one non-overlapping chain.
+    """
+    starts = [float(s) / 1e3 for s in on_sm["start"]]
+    ends = [float(e) / 1e3 for e in on_sm["end"]]
+    ctas = [int(c) for c in on_sm["cta"]]
+
+    def key(i: int) -> tuple[float, float, int]:
+        return (starts[i], ends[i], ctas[i])
+
+    rep_place = int(place[ctas.index(representative)])
+    chosen = sorted((i for i in range(len(on_sm)) if int(place[i]) == rep_place), key=key)
+    taken = set(chosen)
+    gaps: list[tuple[float, float]] = []
+    cursor = float(window[0])
+    for i in chosen:
+        if starts[i] > cursor:
+            gaps.append((cursor, starts[i]))
+        cursor = max(cursor, ends[i])
+    if cursor < float(window[1]):
+        gaps.append((cursor, float(window[1])))
+    # Sort the fill candidates once (O(N log N)); the ordered, disjoint gaps are then swept
+    # with a monotone pointer instead of re-sorting the remaining CTAs for every gap.
+    candidates = sorted((j for j in range(len(on_sm)) if j not in taken), key=key)
+    ci = 0
+    for g_s, g_e in gaps:
+        if g_e <= g_s:
+            continue
+        while ci < len(candidates) and starts[candidates[ci]] < g_s:
+            ci += 1
+        cursor = g_s
+        j = ci
+        while j < len(candidates) and starts[candidates[j]] < g_e:
+            i = candidates[j]
+            if i not in taken and starts[i] >= cursor and ends[i] <= g_e:
+                chosen.append(i)
+                taken.add(i)
+                cursor = ends[i]
+            j += 1
+    chosen.sort(key=key)
+    return chosen
+
+
+def _union_busy_us(
+    intervals: Sequence[tuple[float, float]],
+) -> tuple[list[tuple[float, float]], float]:
+    """Merge `(start, end)` µs intervals into their union and return it plus its total length."""
+    union: list[tuple[float, float]] = []
+    for s, e in sorted(intervals):
+        if e <= s:
+            continue
+        if union and s <= union[-1][1]:
+            union[-1] = (union[-1][0], max(union[-1][1], e))
+        else:
+            union.append((s, e))
+    return union, sum(e - s for s, e in union)
+
+
+def _core_activity(
+    timeline: Timeline, probe: ProbeSpec, on_sm_all: np.ndarray, n: int
+) -> tuple[tuple[tuple[float, float, int], ...], float]:
+    """The physical core's whole-life activity track: the union of every CTA's execution
+    interval, each stretch coloured by its dominant innermost stage.
+
+    A long CTA that spans the short representative chain can never be gap-filled into the
+    serial warp rows, so this union row guarantees `0..T_end` core activity is never lost.
+    Colouring uses innermost self-time summed across every warp of every CTA (the same basis
+    the dense-row ribbon paints), never a parent credited with its children's time; ties break
+    to the smallest region index. A stretch with no observed stage keeps a neutral busy colour
+    (`kind = -1`) so coverage stays whole.
+    """
+    intervals = [
+        (float(s) / 1e3, float(e) / 1e3)
+        for s, e in zip(on_sm_all["start"].tolist(), on_sm_all["end"].tolist(), strict=True)
+    ]
+    union, core_busy = _union_busy_us(intervals)
+    if not union:
+        return (), 0.0
+    row_of_seg = {int(c) * n + w: int(c) * n + w for c in on_sm_all["cta"] for w in range(n)}
+    bars, _ = _executions(timeline, probe, row_of_seg, outermost_only=False)
+    inner: list[tuple[float, float, int]] = []
+    if len(bars):
+        pos = bars[bars["kind"] >= 0]
+        if len(pos):
+            sb = pos[np.argsort(pos["row"], kind="mergesort")]
+            _, first = np.unique(sb["row"], return_index=True)
+            bounds = [*first.tolist(), len(sb)]
+            for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+                segments, _bin_w = _flatten_and_segment_row_bars(sb[a:b])
+                for seg in segments:
+                    inner.extend(seg)
+    # Every innermost self-time segment lies inside its CTA's interval, hence inside exactly
+    # one union stretch: sort by start once, then sweep the ordered, disjoint union with a
+    # monotone pointer so each segment is visited once — O(N log N + E log E + N + E) overall,
+    # never a per-stretch rescan of every segment (O(U * E)).
+    inner.sort(key=lambda seg: (seg[0], seg[1]))
+    activity: list[tuple[float, float, int]] = []
+    lo = 0
+    for s, e in union:
+        while lo < len(inner) and inner[lo][1] <= s:
+            lo += 1
+        acc: dict[int, float] = {}
+        j = lo
+        while j < len(inner) and inner[j][0] < e:
+            a, b, k = inner[j]
+            cs, ce = max(s, a), min(e, b)
+            if ce > cs:
+                acc[k] = acc.get(k, 0.0) + (ce - cs)
+            j += 1
+        kind = min(acc, key=lambda k: (-acc[k], k)) if acc else -1
+        activity.append((s, e, kind))
+    return tuple(activity), core_busy
+
+
+def _core_activity_label(total_ctas: int) -> str:
+    """Y-tick label of the full-core union row drawn above the serial chain's warp rows.
+
+    Each busy stretch's colour is that whole stretch's dominant stage (its innermost
+    self-time leader), never an instantaneous phase at one point of the stretch.
+    """
+    return f"Core activity ({total_ctas} CTAs) — dominant stage per busy stretch"
 
 
 def _measure_plot_width_px(
-    timeline: Timeline, probe: ProbeSpec, ctas: np.ndarray, rep_sm: int | None
+    timeline: Timeline, probe: ProbeSpec, ctas: np.ndarray, rep_sm: int | None,
+    *, right_m: float = RIGHT_M,
 ) -> float:
     """Estimate Panel C plot width in pixels cleanly without creating an extra scratch Figure."""
     if rep_sm is None or not len(ctas):
-        return _estimate_plot_width_px(LEFT_M_MIN)
+        return _estimate_plot_width_px(LEFT_M_MIN, right_m=right_m)
     on_sm = ctas[ctas["sm"] == rep_sm]
     if not len(on_sm):
-        return _estimate_plot_width_px(LEFT_M_MIN)
+        return _estimate_plot_width_px(LEFT_M_MIN, right_m=right_m)
     place = _places(on_sm["start"], on_sm["end"])
     places = int(place.max()) + 1
     n = timeline.warps_per_cta
-    if places * n > PANEL_C_FOLD_THRESHOLD:
-        if len(on_sm) <= PANEL_C_PER_CTA_MAX:
-            max_cta_id = int(on_sm["cta"].max())
-            max_lbl = max(len(f"CTA {max_cta_id}"), 10)
-        else:
-            lane_ctas: dict[int, list[int]] = {p: [] for p in range(places)}
-            for cid, p in zip(on_sm["cta"].tolist(), place.tolist(), strict=True):
-                lane_ctas[int(p)].append(int(cid))
-            max_lbl = max(
-                (
-                    len(
-                        f"Lane {p} · CTA {lane_ctas[p][0]}"
-                        if len(lane_ctas[p]) == 1
-                        else f"Lane {p} · {len(lane_ctas[p])} CTAs"
-                    )
-                    for p in range(places)
-                ),
-                default=14,
-            )
+    single, _ = _panel_c_single_cta(on_sm, places, n, None)
+    n_total_on_sm = int(len(on_sm))
+    if single is not None:
+        window = (
+            float(timeline.warps["start"].min()) / 1e3,
+            float(timeline.warps["end"].max()) / 1e3,
+        )
+        on_sm = on_sm[_panel_c_serial_chain(on_sm, place, single, window)]
+        place = _places(on_sm["start"], on_sm["end"])
+        places = int(place.max()) + 1 if len(place) else 0
+    if (
+        single is None
+        and places * n > PANEL_C_FOLD_THRESHOLD
+        and _concurrent_cta_summary(on_sm, places)
+    ):
+        max_cta_id = int(on_sm["cta"].max())
+        max_lbl = max(len(f"CTA {max_cta_id}"), 10)
     else:
         explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=n)
         max_lbl = 8
@@ -224,7 +486,9 @@ def _measure_plot_width_px(
             roles = _resolve_display_roles(timeline, probe, slot_ctas, explicit)
             for w in range(n):
                 max_lbl = max(max_lbl, len(_format_warp_row(w, roles.get(w, ""), cta_prefix)))
-    return _estimate_plot_width_px(_estimate_left_margin(max_lbl))
+        if single is not None:
+            max_lbl = max(max_lbl, len(_core_activity_label(n_total_on_sm)))
+    return _estimate_plot_width_px(_estimate_left_margin(max_lbl), right_m=right_m)
 
 
 def write(
@@ -261,11 +525,21 @@ def write(
     return _build_figure_metadata(panels, shown, requested=requested)
 
 
+def _panel_c_cta(panel: Panel, shown: Selection) -> int | None:
+    """The CTA Panel C draws: the one it picked, or the one the caller asked for."""
+    if panel.panel_cta is not None:
+        return int(panel.panel_cta)
+    return int(shown.ctas[0]) if shown.ctas else None
+
+
 def _build_figure_metadata(
-    panels: Sequence[Panel], shown: Selection, requested: Selection | None = None
+    panels: Sequence[Panel], shown: Selection, requested: Selection | None = None,
+    multi_gpu: MultiGpuOverview | None = None,
 ) -> dict[str, Any]:
     """Assemble structured `panel_c` / `panel_d` metadata + backward-compat zoom keys."""
     meta: dict[str, Any] = {}
+    if panels and panels[0].unit_ids:
+        meta["panel_b"] = {"row_unit_ids": list(panels[0].unit_ids), "first_row": 1}
     panel_c = next((p for p in panels if p.kind == "warps"), None)
     zoom_panel = next((p for p in panels if p.kind == "zoom" and p.zoom_cta is not None), None)
 
@@ -280,7 +554,10 @@ def _build_figure_metadata(
             c_cta = int(shown.ctas[0]) if shown.ctas else None
         elif panel_c.cta_count == 1:
             c_scope = "single_cta"
-            c_cta = int(shown.ctas[0]) if shown.ctas else None
+            c_cta = _panel_c_cta(panel_c, shown)
+        elif panel_c.panel_cta is not None:
+            c_scope = "serial_chain_on_sm"
+            c_cta = int(panel_c.panel_cta)
         else:
             c_scope = "all_ctas_on_sm"
             c_cta = int(shown.ctas[0]) if shown.ctas else None
@@ -296,6 +573,19 @@ def _build_figure_metadata(
                 else "representative"
             ),
         }
+        if c_scope == "serial_chain_on_sm":
+            # Honest accounting of the core busy time the serial warp rows cannot unfold:
+            # the top full-core activity row carries it, and these numbers make it auditable.
+            core_busy = float(panel_c.core_busy_us)
+            chain_busy = float(panel_c.chain_busy_us)
+            meta["panel_c"]["core_busy_us"] = round(core_busy, 3)
+            meta["panel_c"]["displayed_chain_busy_us"] = round(chain_busy, 3)
+            meta["panel_c"]["omitted_busy_us"] = round(max(0.0, core_busy - chain_busy), 3)
+            meta["panel_c"]["displayed_cta_ids"] = [int(c) for c in panel_c.displayed_cta_ids]
+            meta["panel_c"]["total_cta_count"] = int(panel_c.total_cta_count)
+        if panel_c.cta_groups:
+            # Lossless CTA identity behind any abbreviated shared-row label (CTA 39+ · W00).
+            meta["panel_c"]["groups"] = [[int(c) for c in grp] for grp in panel_c.cta_groups]
     else:
         meta["panel_c"] = {
             "sm": None, "cta": None, "cta_count": 0, "scope": "omitted",
@@ -322,6 +612,20 @@ def _build_figure_metadata(
         meta["panel_d"] = {
             "sm": None, "cta": None, "scope": "omitted", "window_us": None,
             "selection": "omitted", "reason": omit,
+        }
+    if multi_gpu is not None:
+        stg = multi_gpu.launch_stagger_us
+        meta["panel_gpus"] = {
+            "n_gpus": len(multi_gpu.rows), "shown_gpu": multi_gpu.shown_gpu,
+            "fastest_gpu": multi_gpu.fastest_gpu, "slowest_gpu": multi_gpu.slowest_gpu,
+            "min_us": round(float(multi_gpu.min_us), 3),
+            "p50_us": round(float(multi_gpu.p50_us), 3),
+            "max_us": round(float(multi_gpu.max_us), 3),
+            "skew_ratio": round(float(multi_gpu.skew_ratio), 4),
+            "shared_clock": multi_gpu.shared_clock,
+            "launch_stagger_us": round(float(stg), 3) if stg is not None else None,
+            "wait_pct_range": [round(float(multi_gpu.min_wait_pct), 2),
+                               round(float(multi_gpu.max_wait_pct), 2)],
         }
     return meta
 
