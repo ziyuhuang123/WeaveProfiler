@@ -59,7 +59,7 @@ if plan.get("record_call"):
     log2 = re.search(r"#define WP_SEGMENT_LOG2 (\d+)", source)
     log2 = int(log2.group(1)) if log2 else 0
     seg = 16 << log2
-    buf = bytearray(n * seg + 28)
+    buf = bytearray(n * seg + 40)
     counted = int(os.environ.get("WP_COUNTED", "7")) if not log2 else 7
     for w in range(2):
         base = w * seg
@@ -70,7 +70,7 @@ if plan.get("record_call"):
                     (c0 + 600, END, 0), (t0 + 2000, 0x08000000, 3), (c0 + 1000, 0x10000000, 0)]
             for i, (clock, tag, aux) in enumerate(rows, start=1):
                 struct.pack_into("<QII", buf, base + 16 * i, clock, tag, aux)
-    struct.pack_into("<7I", buf, n * seg, 1, 1, 1, 64, 1, 1, 0)
+    struct.pack_into("<10I", buf, n * seg, 1, 1, 1, 64, 1, 1, 0, 0, 0, 0)
     open(os.path.join(out, "records.bin"), "wb").write(bytes(buf))
     result["records"] = {"file": "records.bin"}
 json.dump(result, open(os.path.join(out, "result.json"), "w"))

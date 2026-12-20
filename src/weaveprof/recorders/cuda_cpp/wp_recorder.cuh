@@ -83,13 +83,15 @@
 //   WP_NSEGMENTS << K is below 2^32, or the cursor would wrap into another
 //   segment (checked at compile time below).
 //
-//   The seven words after the last segment hold the grid and block size of the
+//   The ten words after the last segment hold the grid and block size of the
 //   recorded launch, then the shared memory it was given at launch (dynamic,
-//   in bytes). The reader compares the sizes with the constants: in the
-//   counting build the warps beyond WP_NSEGMENTS are not counted, and in the
-//   final build a block of other than WP_WARPS_PER_CTA warps puts two warps
-//   in one segment. Neither shows anywhere else. The shared memory is what the
-//   occupancy check needs and the compiled file does not hold.
+//   in bytes), then the launch flags and the 64-bit launch-owner token, which
+//   this backend leaves zero (the host cleared the buffer). The reader compares
+//   the sizes with the constants: in the counting build the warps beyond
+//   WP_NSEGMENTS are not counted, and in the final build a block of other than
+//   WP_WARPS_PER_CTA warps puts two warps in one segment. Neither shows anywhere
+//   else. The shared memory is what the occupancy check needs and the compiled
+//   file does not hold.
 //
 //   User code can move across a probe. The compiler keeps the probes in their
 //   order and keeps everything inside one together, but it may move the
@@ -302,24 +304,24 @@ struct KernelScope {
         "add.u32 %%n, %0, 1;\n\t"                                /* index after this record ... */ \
         "and.b32 %%n, %%n, " WP_STR_(WP_SEGMENT_MASK) ";\n\t"    /* ... wraps to 0 when the     */ \
         "setp.eq.u32 %%p, %%n, 0;\n\t"                           /* segment is full or cursor   */ \
-        "@%%p bra WP_FULL_%=;\n\t"                               /* is inert: write nothing     */ \
+        "@%%p bra WP_FULL_" WP_STR_(ID) ";\n\t"                               /* is inert: write nothing     */ \
         "mul.wide.u32 %%a, %0, 16;\n\t"                          /* byte offset of the record   */ \
         "add.u64 %%a, %%a, " WP_STR_(WP_BASE) ";\n\t"            /* its address                 */ \
         "mov.u64 %%t, %%clock64;\n\t"                            /* the clock read              */ \
         "mov.b64 {%%lo, %%hi}, %%t;\n\t"                         /* as two 32-bit halves        */ \
         "st.global.cs.v4.u32 [%%a], {%%lo, %%hi, " WP_STR_(ID) ", " AUX "};\n\t" /* the store   */ \
         "add.u32 %0, %0, 1;\n\t"                                 /* advance the cursor          */ \
-        "bra WP_DONE_%=;\n\t"                                    /* end of the fast path        */ \
-        "WP_FULL_%=:\n\t"                                        /* full, or inert:             */ \
+        "bra WP_DONE_" WP_STR_(ID) ";\n\t"                                    /* end of the fast path        */ \
+        "WP_FULL_" WP_STR_(ID) ":\n\t"                                        /* full, or inert:             */ \
         "setp.eq.u32 %%p, %0, 0xffffffff;\n\t"                   /* = WP_INERT: nothing lost,   */ \
-        "@%%p bra WP_DONE_%=;\n\t"                               /* nothing to count            */ \
+        "@%%p bra WP_DONE_" WP_STR_(ID) ";\n\t"                               /* nothing to count            */ \
         "shr.u32 %%n, %0, " WP_STR_(WP_SEGMENT_LOG2) ";\n\t"     /* full: which segment         */ \
         "mul.wide.u32 %%a, %%n, " WP_STR_(WP_SEGMENT_BYTES) ";\n\t" /* its byte offset          */ \
         "add.u64 %%a, %%a, " WP_STR_(WP_LOST_WORD) ";\n\t"       /* address of its `lost` word  */ \
         "ld.global.u32 %%lo, [%%a];\n\t"                         /* only lane 0 of this warp    */ \
         "add.u32 %%lo, %%lo, 1;\n\t"                             /* writes it, so a plain add   */ \
         "st.global.u32 [%%a], %%lo;\n\t"                         /* is enough: one more lost    */ \
-        "WP_DONE_%=:\n\t"                                        /* done                        */ \
+        "WP_DONE_" WP_STR_(ID) ":\n\t"                                        /* done                        */ \
         "}"                                                      /* end of the local registers  */ \
         __VA_ARGS__)
 

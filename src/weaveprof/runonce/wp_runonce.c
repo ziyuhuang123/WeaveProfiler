@@ -23,9 +23,14 @@
  * is backed by memory and mapped: the rest is address space, which costs
  * nothing. The fixed address is a multiple of 1 GiB. */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* dl_iterate_phdr: the dynamic linker's list of loaded objects */
+#endif
+
 #include <cuda.h>
 #include <cudaProfiler.h> /* cuProfilerStart, cuProfilerStop */
 #include <dlfcn.h>
+#include <link.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -197,9 +202,88 @@ int wp_copy(void* host, unsigned long long device, unsigned long long bytes) {
 }
 
 /* Start (1) or stop (0) the range a collector started with a profiler-API
- * capture range records. Without a collector these do nothing. */
+ * capture range records. Without a collector these do nothing.
+ *
+ * The runtime's markers are preferred when its library can be opened: some
+ * collectors intercept only those, and the driver pair then records nothing.
+ *
+ * Which runtime: the one this target process REALLY loaded, asked of the dynamic
+ * linker's own list of loaded objects (dl_iterate_phdr) and then bound with
+ * RTLD_NOLOAD, so nothing new is loaded into the target. Guessing a soname version
+ * (.13 before .12) can bind a runtime the target never used, whose markers say
+ * nothing about its launches; when several versions are loaded at once there is no
+ * single answer, so the markers degrade to the driver pair instead of picking one.
+ * Only when no runtime is loaded at all does the original soname order apply. */
+static int (*p_rt_start)(void);
+static int (*p_rt_stop)(void);
+static int g_rt_looked;
+
+struct wp_loaded_rt {
+    const char* name;   /* the loaded object's path, as the linker reports it */
+    unsigned long addr; /* its load base: two names of one object share it */
+    unsigned count;     /* distinct loaded runtime objects seen */
+};
+
+static int wp_collect_rt(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    struct wp_loaded_rt* found = (struct wp_loaded_rt*)data;
+    const char* path = info->dlpi_name;
+    if (!path || !*path) return 0; /* the main program itself */
+    const char* base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (strncmp(base, "libcudart.so", 12) != 0) return 0;
+    if (found->count && found->addr == (unsigned long)info->dlpi_addr) return 0;
+    if (!found->count) {
+        found->name = path;
+        found->addr = (unsigned long)info->dlpi_addr;
+    }
+    found->count++;
+    return 0;
+}
+
+static void wp_bind_rt(void* rt) {
+    void* a = dlsym(rt, "cudaProfilerStart");
+    void* b = dlsym(rt, "cudaProfilerStop");
+    if (a && b) {
+        p_rt_start = (int (*)(void))a;
+        p_rt_stop = (int (*)(void))b;
+    }
+}
+
+static void wp_runtime_marks(void) {
+    if (g_rt_looked) return;
+    g_rt_looked = 1;
+    struct wp_loaded_rt loaded = {NULL, 0, 0};
+    dl_iterate_phdr(wp_collect_rt, &loaded);
+    if (loaded.count == 1) {
+        /* The unique runtime the target loaded: bind it, loading nothing new. If it
+         * cannot be bound, the driver pair is the honest fallback -- never another
+         * version that happens to be installable. */
+        void* rt = dlopen(loaded.name, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+        if (rt) wp_bind_rt(rt);
+        return;
+    }
+    if (loaded.count > 1) return; /* ambiguous: several runtimes, no single answer */
+    static const char* names[] = {"libcudart.so.13", "libcudart.so.12", "libcudart.so"};
+    for (unsigned pass = 0; pass < 2 && !p_rt_start; ++pass) {
+        int flags = RTLD_NOW | RTLD_GLOBAL | (pass == 0 ? RTLD_NOLOAD : 0);
+        for (unsigned i = 0; i < sizeof names / sizeof names[0] && !p_rt_start; ++i) {
+            void* rt = dlopen(names[i], flags);
+            if (rt) wp_bind_rt(rt);
+        }
+    }
+}
+
 int wp_mark(int start) {
     WP_OPENED();
+    wp_runtime_marks();
+    if (p_rt_start) {
+        int r = start ? p_rt_start() : p_rt_stop();
+        if (r != 0)
+            return fail(CUDA_SUCCESS, "cannot %s the profiler range (runtime code %d)",
+                        start ? "start" : "stop", r);
+        return 0;
+    }
     if (start) WP_CHECK(p_cuProfilerStart(), "cannot start the profiler range");
     else WP_CHECK(p_cuProfilerStop(), "cannot stop the profiler range");
     return 0;

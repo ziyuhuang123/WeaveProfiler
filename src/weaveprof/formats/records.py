@@ -17,7 +17,13 @@ and a test compares the two.
     segment s            starts at byte s * 16 * 2**segment_log2; one per warp
       record 0           the header: four u32: state and flags, count, launches, lost
       record 1..         16 bytes each: u64 clock, u32 tag, u32 aux
-    after the segments   seven u32: grid x y z, block x y z, dynamic shared memory (bytes)
+    after the segments   ten u32: grid x y z, block x y z, dynamic shared memory (bytes),
+                         launch flags, then the 64-bit launch-owner token (lo, hi)
+
+The launch-owner token is the buffer-wide admission guard: the first wave that wins a
+segment ticket claims the whole buffer for its own dispatch, and a winner from a different
+dispatch sets FLAG_MIXED_LAUNCH instead of recording. Two overlapping launches must never
+splice one timeline out of two, so the reader refuses a flagged buffer outright.
 
 What the header asks of whoever builds and reads the buffer (written out at
 the top of wp_recorder.cuh):
@@ -46,17 +52,25 @@ STATE_CLOSED = 2  # it returned; `count` is final
 FLAG_UNWRAPPED = 4  # in the state word: a function with probes was entered by a call not wrapped
 FLAG_STALE = 8  # in the state word: a caller wrote with its cursor while it was handed over
 HANDED = 0x8000_0000  # in the count word: the cursor was left in the header, not held
+FLAG_MIXED_LAUNCH = 1  # in the launch-flags word: two overlapping launches claimed this buffer
 
 TAG_END = 0x8000_0000  # set by the injector in the id of a probe that ends something
 TAG_OPEN = 0x4000_0000  # entry anchor: clock is the global timer in ns, aux the SM
 TAG_CLOSE = 0x0800_0000  # exit anchor: the same
 TAG_CLOCK = 0x1000_0000  # follows each anchor: the cycle counter at that moment
 
-_INFO_WORDS = 7
+# In an entry anchor's aux word: the remaining bits are a sparse physical unit ID.
+# The raw hardware coordinate is preserved as the unit's stable identity; the display row
+# comes from a mapping that does not depend on which units this run happened to observe.
+# Backends with already-dense IDs leave the marker clear.
+AUX_SPARSE_PHYSICAL = 0x8000_0000
+
+_INFO_WORDS = 10
 
 
 def buffer_bytes(segment_log2: int, n_segments: int) -> int:
-    """How much the host maps: the segments, then the launch's sizes and shared memory."""
+    """How much the host maps: the segments, then the launch's sizes, shared memory,
+    launch flags and the 64-bit launch-owner token."""
     return (n_segments * 16 << segment_log2) + 4 * _INFO_WORDS
 
 
@@ -74,6 +88,8 @@ class Buffer:
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
     dynamic_shared: int  # bytes of shared memory the launch added per CTA
+    mixed_launch: bool = False  # two overlapping launches claimed this buffer: refuse it
+    launch_owner: int = 0  # the dispatch token that claimed the buffer (0: none claimed it)
 
 
 def split(raw: bytes, segment_log2: int, n_segments: int) -> Buffer:
@@ -94,4 +110,6 @@ def split(raw: bytes, segment_log2: int, n_segments: int) -> Buffer:
         grid=tuple(int(n) for n in info[0:3]),
         block=tuple(int(n) for n in info[3:6]),
         dynamic_shared=int(info[6]),
+        mixed_launch=(int(info[7]) & FLAG_MIXED_LAUNCH) != 0,
+        launch_owner=int(info[8]) | (int(info[9]) << 32),
     )

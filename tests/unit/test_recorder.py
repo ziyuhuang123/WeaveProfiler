@@ -75,7 +75,7 @@ def test_split_takes_a_buffer_apart_by_segment():
     words[1, 0, 0] |= records.FLAG_STALE
     words[1, 1] = [0x89ABCDEF, 0x01234567, records.TAG_OPEN, 68]
     words[1, 2] = [7, 0, records.TAG_END | 9, 4]
-    raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1, 197632]
+    raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1, 197632, 0, 0, 0]
 
     buffer = records.split(raw.tobytes(), segment_log2=2, n_segments=3)
     assert list(buffer.state) == [0, records.STATE_CLOSED, records.STATE_CLOSED]
@@ -90,6 +90,21 @@ def test_split_takes_a_buffer_apart_by_segment():
     assert (second["clock"], second["tag"], second["aux"]) == (7, records.TAG_END | 9, 4)
     assert (buffer.grid, buffer.block) == ((78, 1, 1), (384, 1, 1))
     assert buffer.dynamic_shared == 197632  # what the launch added, bytes per CTA
+    assert buffer.mixed_launch is False and buffer.launch_owner == 0
+
+
+def test_split_reads_the_launch_owner_token_and_the_mixed_launch_flag():
+    """Two overlapping launches claiming one buffer: the flag the reader refuses, and the
+    64-bit dispatch token of whoever claimed it first (words 8..9, 8-byte aligned)."""
+    raw = _buffer(segment_log2=2, n_segments=1)
+    token = 0x0000_7F12_3456_8000
+    raw[4 * 16 :].view("<u4")[:] = [
+        1, 1, 1, 64, 1, 1, 0, records.FLAG_MIXED_LAUNCH,
+        token & 0xFFFF_FFFF, token >> 32,
+    ]
+    buffer = records.split(raw.tobytes(), segment_log2=2, n_segments=1)
+    assert buffer.mixed_launch is True
+    assert buffer.launch_owner == token
 
 
 def test_split_reads_a_counting_buffer_as_headers_alone():
@@ -97,7 +112,7 @@ def test_split_reads_a_counting_buffer_as_headers_alone():
     raw[: 4 * 16].view("<u4").reshape(4, 4)[2] = [records.STATE_CLOSED, 519, 1, 0]
     buffer = records.split(raw.tobytes(), segment_log2=0, n_segments=4)
     assert list(buffer.count) == [0, 0, 519, 0] and buffer.records.shape == (4, 1)
-    assert records.buffer_bytes(0, 4) == 4 * 16 + 28
+    assert records.buffer_bytes(0, 4) == 4 * 16 + 40
 
 
 def test_recorder_header_defines_sync_probes_with_memory_clobber_and_counting_aliases():
