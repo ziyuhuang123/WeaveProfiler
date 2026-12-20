@@ -192,6 +192,111 @@ class Detection(Strict):
     gpus: tuple[Gpu, ...]
 
 
+@dataclass(frozen=True)
+class RuntimeExpectation:
+    """What one runtime-injected run was handed, and which processes must prove it.
+
+    `plan_dir` is the isolated copy the injector read its plan from, `run_env` the
+    environment the engine handed that run, and `targets` the run's own processes as
+    `(pid, gpu_uuid)` pairs, one per device. Evidence belongs to this run only when it
+    agrees with all three: a file left by another run, process or device is refused,
+    never read, so a stale manifest cannot stand in for a run that produced none.
+    """
+
+    plan_dir: Path
+    run_env: Mapping[str, str]
+    targets: tuple[tuple[int, str], ...]
+
+
+@dataclass(frozen=True)
+class VerifiedManifest:
+    """One device's post-instrumentation evidence, verified against the run's identity.
+
+    `fields` is the manifest exactly as the injector wrote it. Nothing here is derived
+    from a resource delta: a field the injector did not write is absent, not guessed.
+    """
+
+    name: str
+    sha256: str
+    pid: int
+    gpu_uuid: str
+    fields: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class RuntimeEvidence:
+    """Every device's verified evidence of one run, and the identity they all share."""
+
+    plan_dir: Path
+    manifests: tuple[VerifiedManifest, ...]
+
+    @property
+    def identity(self) -> tuple[str, str, str, int]:
+        """`(plan_digest, func_digest, tool_so_sha256, sm)` every manifest agreed on."""
+        first = self.manifests[0].fields
+        return (
+            str(first["plan_digest"]),
+            str(first["func_digest"]),
+            str(first["tool_so_sha256"]),
+            int(first["sm"]),
+        )
+
+    @property
+    def resources(self) -> tuple[dict[str, Any], ...]:
+        """Per device, what the injector measured before and after, each its own metric.
+
+        Local-memory bytes are reported as bytes: a byte delta is not an instruction
+        count, and turning one into the other is the fabrication this shape exists to
+        keep out of the structure and spill answers.
+        """
+        rows: list[dict[str, Any]] = []
+        for one in self.manifests:
+            f = one.fields
+            rows.append(
+                {
+                    "pid": one.pid,
+                    "gpu_uuid": one.gpu_uuid,
+                    "instructions": {"orig": f["orig_instrs"], "inst": f["inst_instrs"]},
+                    "registers": {"orig": f["orig_regs"], "inst": f["inst_regs"]},
+                    "shared_bytes": {"orig": f["orig_shared"], "inst": f["inst_shared"]},
+                    "local_bytes": {"orig": f["orig_local"], "inst": f["inst_local"],
+                                    "delta": f["local_bytes_delta"]},
+                    "stack_instructions": {n: {"orig": f[f"orig_{n}"], "inst": f[f"inst_{n}"]}
+                                           for n in ("stl", "ldl")},
+                    "binary_observed": bool(f["inst_binary_observed"]),
+                }
+            )
+        return tuple(rows)
+
+
+# A record-mode run's installed code and resources; a counting pass differs by design.
+_RECORDED_CODE = ("inst_instrs", "inst_regs", "inst_shared", "inst_local")
+
+
+def evidence_diff(
+    runs: Mapping[str, RuntimeEvidence], recorded: Sequence[str]
+) -> dict[str, list[str]]:
+    """Per run, what differs from the first: device set, installed sites, recorded code.
+
+    Every run covers the same devices and installs the same sites; record-mode runs also
+    agree on the instrumented count and resources (`_RECORDED_CODE`). Empty: one kernel."""
+    def view(ev: RuntimeEvidence) -> dict:
+        return {m.gpu_uuid: (m.fields["installed_sites"],
+                             tuple(m.fields[k] for k in _RECORDED_CODE)) for m in ev.manifests}
+    want = view(next(iter(runs.values())))
+    out: dict[str, list[str]] = {}
+    for name, ev in runs.items():
+        got = view(ev)
+        both = got.keys() & want.keys()
+        diff = ["devices"] if set(got) != set(want) else []
+        diff += ["installed_sites"] if any(got[u][0] != want[u][0] for u in both) else []
+        diff += ["instrumented_code"] if name in recorded and any(
+            got[u][1] != want[u][1] for u in both) else []
+        if diff:
+            out[name] = diff
+    return out
+
+
 class Vendor(Protocol):
     name: str
     # Environment variables passed through the runner's allow-list (prefix ends in "_").
@@ -324,8 +429,26 @@ class Vendor(Protocol):
     def program_version(self, program: str) -> str | None:
         """Version string reported by the binary at `program`, or None."""
 
-    def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
-        """Extract compiled kernel functions, resource usage, instructions, and probe tags."""
+    def runtime_evidence(self, expect: RuntimeExpectation) -> RuntimeEvidence | None:
+        """Load and verify one runtime-injected run's per-device post-instrumentation evidence.
+
+        The default answers None and is not an abstract burden: a vendor whose devices have
+        no runtime injector has no such evidence and inherits this answer. None is never a
+        pass - the engine stops the call rather than letting structure or occupancy judge a
+        binary nobody saw. A vendor that does inject refuses (`Rejected`) when a manifest is
+        missing, corrupt, incomplete, or belongs to another run, process or device.
+        """
+        return None
+
+    def read_binaries(
+        self, files: Sequence[Path], *, evidence: RuntimeEvidence | None = None
+    ) -> tuple[Instance, ...]:
+        """Extract compiled kernel functions, resource usage, instructions, and probe tags.
+
+        `evidence` is one run's verified post-instrumentation evidence, passed only for a
+        frontend that injects at run time: the instrumented instance is then built from what
+        the injector really installed, never from the build-time text it started from.
+        """
 
     def power_sampler(
         self, env: Mapping[str, str] | None = None, platform: Platform | None = None
