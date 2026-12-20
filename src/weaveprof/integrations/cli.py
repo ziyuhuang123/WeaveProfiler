@@ -17,11 +17,13 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn
 
-from weaveprof import doctor, hosts, install, pipeline, seal
-from weaveprof.export import Selection
-from weaveprof.formats import paths
-from weaveprof.formats.feedback import Feedback, Rejected
-from weaveprof.formats.vocab import ExitCode, HardwareMode
+from weaveprof import install
+from weaveprof.engine import doctor, pipeline, seal
+from weaveprof.engine.export import Selection
+from weaveprof.engine.formats import paths
+from weaveprof.engine.formats.feedback import Feedback, Rejected
+from weaveprof.engine.formats.vocab import ExitCode, HardwareMode
+from weaveprof.integrations import hosts
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -216,7 +218,7 @@ def _clean(args: argparse.Namespace) -> int:
 def _mcp(args: argparse.Namespace) -> int:
     """Serve MCP over stdio; exit 2 cleanly when the optional MCP SDK is absent."""
     try:
-        from weaveprof import mcp_server
+        from weaveprof.integrations import mcp_server
     except ImportError as error:
         if install.engine_s_own(error):
             raise

@@ -9,7 +9,7 @@ MCP SDK is not there either; `profile` and `doctor` do not need either.
 
 import sys
 
-from weaveprof.cli import main
+from weaveprof.integrations.cli import main
 
 if __name__ == "__main__":
     sys.exit(main())

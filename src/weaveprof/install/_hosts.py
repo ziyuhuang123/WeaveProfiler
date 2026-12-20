@@ -112,7 +112,7 @@ def _why_no_server() -> str | None:
     do not pull in the optional MCP SDK.
     """
     try:
-        importlib.import_module("weaveprof.mcp_server")
+        importlib.import_module("weaveprof.integrations.mcp_server")
     except ImportError as error:
         if engine_s_own(error):
             raise
