@@ -93,6 +93,7 @@ from weaveprof.export._typography import LEGEND_MIN_VISIBLE_SHARE as LEGEND_MIN_
 from weaveprof.export._typography import MIN_YTICK_GAP_PX as MIN_YTICK_GAP_PX
 from weaveprof.export._typography import RIGHT_M as RIGHT_M
 from weaveprof.export._typography import WHY_CHARS as WHY_CHARS
+from weaveprof.export._typography import _apply_left_margin_rescue as _apply_left_margin_rescue
 from weaveprof.export._typography import _build_warp_rows as _build_warp_rows
 from weaveprof.export._typography import _choose_ytick_fontsize as _choose_ytick_fontsize
 from weaveprof.export._typography import (
@@ -101,8 +102,10 @@ from weaveprof.export._typography import (
 from weaveprof.export._typography import _estimate_left_margin as _estimate_left_margin
 from weaveprof.export._typography import _estimate_plot_width_px as _estimate_plot_width_px
 from weaveprof.export._typography import _fit_legend_to_width as _fit_legend_to_width
+from weaveprof.export._typography import _format_binned_row_ranges as _format_binned_row_ranges
 from weaveprof.export._typography import _format_cta_prefix as _format_cta_prefix
 from weaveprof.export._typography import _format_duration_us as _format_duration_us
+from weaveprof.export._typography import _format_gpu_scope as _format_gpu_scope
 from weaveprof.export._typography import _format_role_summary as _format_role_summary
 from weaveprof.export._typography import _format_span_us as _format_span_us
 from weaveprof.export._typography import _format_warp_row as _format_warp_row
@@ -110,7 +113,9 @@ from weaveprof.export._typography import _label as _label
 from weaveprof.export._typography import _median_gap_px as _median_gap_px
 from weaveprof.export._typography import _min_left_x0 as _min_left_x0
 from weaveprof.export._typography import _min_ytick_vertical_gap as _min_ytick_vertical_gap
+from weaveprof.export._typography import _nice_sm_tick_step as _nice_sm_tick_step
 from weaveprof.export._typography import _ordered_slot_ctas as _ordered_slot_ctas
+from weaveprof.export._typography import _pack_balanced_legend_rows as _pack_balanced_legend_rows
 from weaveprof.export._typography import _resolve_display_roles as _resolve_display_roles
 from weaveprof.export._typography import _select_warp_yticks as _select_warp_yticks
 from weaveprof.export._typography import _truncate_text as _truncate_text
@@ -2299,251 +2304,6 @@ def _no_ticks() -> np.ndarray:
     return np.zeros(0, TICK)
 
 
-def _apply_left_margin_rescue(
-    fig: Any,
-    left_m: float,
-    warp_axes: Sequence[Any],
-    warp_fs_by_ax: Sequence[float],
-    *,
-    header_specs: Sequence[tuple[Any, str]] = (),
-    panel_a_legend: Any = None,
-    panel_a_texts: Sequence[Any] = (),
-    region_legends: Sequence[Any] = (),
-) -> dict[str, Any]:
-    """Guarantee zero horizontal clipping (x0 >= 2, x1 <= cw-2) and zero y-tick collisions."""
-    from matplotlib.text import Text as _MplText
-
-    extra_draws, truncated = 0, False
-    fig.canvas.draw()
-    rnd = fig.canvas.get_renderer()
-    cw, _ = fig.canvas.get_width_height()
-    max_fig_w = max(120.0, cw - 12.0)
-
-    def _fix_overlays(renderer: Any) -> bool:
-        nonlocal truncated
-        changed = False
-        for artist, suffix in header_specs:
-            txt = str(artist.get_text() or "")
-            if not txt.strip():
-                continue
-            bb = artist.get_window_extent(renderer)
-            if bb.x0 < 2.0 or bb.x1 > cw - 2.0:
-                p_art = _MplText(0.0, 0.0, "", fontproperties=artist.get_fontproperties())
-                p_art.set_figure(fig)
-                new_t = _truncate_text(
-                    p_art, renderer, txt, max_fig_w, min_prefix=12, suffix=suffix
-                )
-                if new_t != txt:
-                    artist.set_text(new_t)
-                    truncated = changed = True
-        for leg in list(fig.legends) + ([panel_a_legend] if panel_a_legend is not None else []):
-            if _fit_legend_to_width(fig, leg, renderer, max_fig_w, preserve_flagged=True):
-                truncated = changed = True
-        for txt_art in panel_a_texts:
-            txt = str(txt_art.get_text() or "")
-            if not txt.strip():
-                continue
-            bb = txt_art.get_window_extent(renderer)
-            if bb.x1 > cw - 2.0:
-                avail = max(80.0, (cw - 6.0) - float(bb.x0))
-                p_art = _MplText(0.0, 0.0, "", fontproperties=txt_art.get_fontproperties())
-                p_art.set_figure(fig)
-                # Re-wrap long hardware_why lines cleanly inside available pixel width
-                wrapped_lines: list[str] = []
-                for raw_ln in txt.splitlines():
-                    p_art.set_text(raw_ln)
-                    w_px = float(p_art.get_window_extent(renderer).width)
-                    if w_px <= avail or len(raw_ln) <= 16:
-                        wrapped_lines.append(raw_ln)
-                    else:
-                        est_cols = max(24, int(len(raw_ln) * (avail / w_px) * 0.94))
-                        wrapped_lines.extend(
-                            textwrap.wrap(raw_ln, width=est_cols, break_long_words=True)
-                        )
-                new_t = "\n".join(wrapped_lines)
-                if new_t != txt:
-                    txt_art.set_text(new_t)
-                    changed = True
-        return changed
-
-    min_x0 = _min_left_x0(fig.axes, rnd)
-    step1_changed = any(
-        _enforce_ytick_vertical_clearance(ax, rnd, MIN_YTICK_GAP_PX) for ax in fig.axes
-    )
-    if min_x0 < 2.0:
-        new_left = min(LEFT_M_MAX, left_m + (4.0 - min_x0) / max(fig.bbox.width, 1.0))
-        if new_left > left_m + 1e-4:
-            left_m = new_left
-            fig.subplots_adjust(left=left_m)
-            step1_changed = True
-    if _fix_overlays(rnd):
-        step1_changed = True
-
-    if step1_changed:
-        fig.canvas.draw()
-        rnd = fig.canvas.get_renderer()
-        extra_draws += 1
-        min_x0 = _min_left_x0(fig.axes, rnd)
-
-    clipped_titles = [
-        (ax, str(ax.get_title()))
-        for ax in fig.axes
-        if str(ax.get_title() or "").strip()
-        and ((tbb := ax.title.get_window_extent(rnd)).x0 < 2.0 or tbb.x1 > cw - 2.0)
-    ]
-    overlay_clip = any(
-        (bb := leg.get_window_extent(rnd)).x0 < 2.0 or bb.x1 > cw - 2.0
-        for leg in list(fig.legends) + ([panel_a_legend] if panel_a_legend is not None else [])
-    ) or any(
-        t.get_text().strip() and t.get_window_extent(rnd).x1 > cw - 2.0 for t in panel_a_texts
-    )
-    min_vgap = _min_ytick_vertical_gap(fig.axes, rnd)
-
-    if (
-        min_x0 < 2.0 or clipped_titles or overlay_clip or min_vgap < MIN_YTICK_GAP_PX
-    ) and extra_draws < LEFT_RESCUE_MAX_EXTRA_DRAWS:
-        need_redraw = any(
-            _enforce_ytick_vertical_clearance(ax, rnd, MIN_YTICK_GAP_PX) for ax in fig.axes
-        )
-        if min_x0 < 2.0 and warp_axes:
-            for ax, yt_fs in zip(warp_axes, warp_fs_by_ax, strict=True):
-                ax_min = _min_left_x0([ax], rnd)
-                if ax_min >= 2.0:
-                    continue
-                ax_tks = [t for t in ax.get_yticklabels() if t.get_text()]
-                if not ax_tks:
-                    continue
-                cur_max = max(float(t.get_window_extent(rnd).width) for t in ax_tks)
-                max_tw = max(24.0, cur_max - (6.0 - ax_min))
-                p_art = _MplText(0.0, 0.0, "", fontproperties=ax_tks[0].get_fontproperties())
-                p_art.set_fontsize(yt_fs)
-                p_art.set_figure(fig)
-                cur = [t.get_text() for t in ax.get_yticklabels()]
-                new = [
-                    _truncate_text(
-                        p_art,
-                        rnd,
-                        lbl,
-                        max_tw,
-                        min_prefix=(
-                            m.end() if (m := _LABEL_PREFIX_RE.match(lbl)) else min(6, len(lbl))
-                        ),
-                    )
-                    for lbl in cur
-                ]
-                if new != cur:
-                    ax.set_yticklabels(new, fontsize=yt_fs)
-                    truncated = need_redraw = True
-        for t_ax, t_txt in clipped_titles:
-            cx = 0.5 * (t_ax.bbox.x0 + t_ax.bbox.x1)
-            max_w = max(80.0, 2.0 * min(cx - 3.0, (cw - 3.0) - cx))
-            p_ct = _MplText(0.0, 0.0, "", fontproperties=t_ax.title.get_fontproperties())
-            p_ct.set_figure(fig)
-            new_ct = _truncate_text(p_ct, rnd, t_txt, max_w, min_prefix=min(16, len(t_txt)))
-            if new_ct != t_txt:
-                t_ax.title.set_text(new_ct)
-                truncated = need_redraw = True
-        if _fix_overlays(rnd):
-            need_redraw = True
-        if need_redraw:
-            fig.canvas.draw()
-            rnd = fig.canvas.get_renderer()
-            extra_draws += 1
-            min_x0 = _min_left_x0(fig.axes, rnd)
-            min_vgap = _min_ytick_vertical_gap(fig.axes, rnd)
-
-    return {
-        "left_m": left_m,
-        "right_m": RIGHT_M,
-        "extra_draws": extra_draws,
-        "truncated": truncated,
-        "min_x0": min_x0,
-        "min_ytick_gap_px": min_vgap,
-        "canvas_width": float(cw),
-        "header_bboxes": [
-            tuple(float(v) for v in (bb.x0, bb.y0, bb.x1, bb.y1))
-            for a, _ in header_specs if (bb := a.get_window_extent(rnd)) is not None
-        ],
-        "legend_bboxes": [
-            tuple(float(v) for v in (bb.x0, bb.y0, bb.x1, bb.y1))
-            for leg in fig.legends if (bb := leg.get_window_extent(rnd)) is not None
-        ],
-        "legend1_labels": [t.get_text() for leg in region_legends for t in leg.get_texts()],
-        "warp_labels": [[t.get_text() for t in ax.get_yticklabels()] for ax in warp_axes],
-    }
-
-
-def _pack_balanced_legend_rows(
-    handles: Sequence[Any], max_row_width_px: float, fontsize: float = 8.4
-) -> list[list[Any]]:
-    """Measure rendered pixel widths of legend items and DP-balance rows (zero orphans)."""
-    if not handles:
-        return []
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-    from matplotlib.text import Text as _MplText
-
-    scratch = Figure(figsize=(FIG_W, 2.0), dpi=DPI)
-    canvas = FigureCanvasAgg(scratch)
-    canvas.draw()
-    rnd = canvas.get_renderer()
-    probe_txt = _MplText(0.0, 0.0, "", fontsize=fontsize)
-    probe_txt.set_figure(scratch)
-
-    widths = []
-    for h in handles:
-        probe_txt.set_text(str(h.get_label()))
-        widths.append(min(float(probe_txt.get_window_extent(rnd).width) + 68.0, max_row_width_px))
-
-    greedy: list[list[int]] = []
-    cur: list[int] = []
-    cur_w = 0.0
-    for idx, w in enumerate(widths):
-        if cur and cur_w + w > max_row_width_px:
-            greedy.append(cur)
-            cur, cur_w = [idx], w
-        else:
-            cur.append(idx)
-            cur_w += w
-    if cur:
-        greedy.append(cur)
-    n_rows = len(greedy)
-    if n_rows <= 1:
-        return [[handles[i] for i in greedy[0]]]
-
-    n = len(widths)
-    prefix = [0.0]
-    for w in widths:
-        prefix.append(prefix[-1] + w)
-    inf = float("inf")
-    dp: list[list[tuple[float, int]]] = [[(inf, -1)] * (n + 1) for _ in range(n_rows + 1)]
-    dp[0][0] = (0.0, 0)
-    target_w = prefix[n] / n_rows
-    for r in range(1, n_rows + 1):
-        for i in range(r, n + 1):
-            best_c, best_j = inf, -1
-            for j in range(r - 1, i):
-                rw = prefix[i] - prefix[j]
-                if rw > max_row_width_px + 1e-6 and (i - j) > 1:
-                    continue
-                if dp[r - 1][j][0] == inf:
-                    continue
-                cost = dp[r - 1][j][0] + (rw - target_w) ** 2
-                if cost < best_c:
-                    best_c, best_j = cost, j
-            dp[r][i] = (best_c, best_j)
-    if dp[n_rows][n][0] == inf:
-        return [[handles[i] for i in row] for row in greedy]
-
-    splits, ci = [], n
-    for r in range(n_rows, 0, -1):
-        pj = dp[r][ci][1]
-        splits.append([handles[k] for k in range(pj, ci)])
-        ci = pj
-    splits.reverse()
-    return splits
-
-
 # --- Drawing (matplotlib imported lazily after _cache_chosen) ----------------
 
 
@@ -2573,14 +2333,6 @@ def _draw_zoom_box(
         (z0, y0), zw, y_h, facecolor="none", edgecolor=ZOOM_ACCENT,
         linestyle="--", linewidth=lw, zorder=5.3,
     ))
-
-
-def _format_gpu_scope(gpu_index: int, n_gpus: int) -> str:
-    if n_gpus <= 1:
-        return f"GPU {gpu_index}"
-    if 0 <= gpu_index < n_gpus:
-        return f"GPU {gpu_index} of {n_gpus}"
-    return f"GPU {gpu_index} ({n_gpus} GPUs)"
 
 
 def _select_legend_regions(
@@ -3030,16 +2782,6 @@ def _draw_curves(
     )
 
 
-def _nice_sm_tick_step(n_rows: int) -> int:
-    if n_rows <= 10:
-        return 1
-    raw = n_rows / 10.0
-    for step in (2, 4, 8, 16, 20, 25, 32, 40, 50, 100):
-        if step >= raw:
-            return step
-    return max(1, int(math.ceil(raw / 50.0) * 50))
-
-
 def _draw_panel_b(ax: Any, panel: Panel, conc_ax: Any | None = None) -> None:
     """Panel B: top aligned CTAs/SM concurrency waveform strip + 1-row-per-SM waterfall."""
     from matplotlib.collections import LineCollection
@@ -3312,44 +3054,6 @@ def _aggregate_dense_row_bars(
                 runs.append((a, c, k))
             b = be
     return runs
-
-
-def _format_binned_row_ranges(row_ids: Sequence[int], row_labels: Sequence[str]) -> str:
-    """Format dense-binned row indices into compact ranges like `W08–W11` or `W04–W05, W08–W11`."""
-    parsed: list[tuple[str | None, int | None, str]] = []
-    for r in sorted(set(row_ids)):
-        lbl = row_labels[r] if 0 <= r < len(row_labels) else f"row {r}"
-        m = _WARP_TOKEN_RE.match(lbl)
-        if m:
-            parsed.append((m.group(1), int(m.group(3)), m.group(2)))
-        else:
-            parsed.append((None, None, lbl.split("·", 1)[0].strip() or f"row {r}"))
-
-    ranges: list[str] = []
-    i = 0
-    while i < len(parsed):
-        slot_s, w_s, tok_s = parsed[i]
-        j = i
-        if w_s is not None:
-            while (
-                j + 1 < len(parsed)
-                and parsed[j + 1][0] == slot_s
-                and parsed[j + 1][1] is not None
-                and parsed[j + 1][1] == parsed[j][1] + 1
-            ):
-                j += 1
-        tok_e = parsed[j][2]
-        if slot_s is None:
-            prefix = ""
-        elif slot_s.startswith("Slot "):
-            prefix = f"S{slot_s.split()[1]} "
-        else:
-            prefix = f"{slot_s} "
-        ranges.append(f"{prefix}{tok_s}" if i == j else f"{prefix}{tok_s}–{tok_e}")
-        i = j + 1
-    if len(ranges) > 4:
-        return f"{len(parsed)} dense warps"
-    return ", ".join(ranges)
 
 
 def _draw_warp_panel(
