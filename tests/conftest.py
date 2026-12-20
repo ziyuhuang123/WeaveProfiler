@@ -40,9 +40,11 @@ def private_home(tmp_path_factory, monkeypatch) -> Path:
     no test reads or writes the user's real `~/.claude.json`, `~/.qwen`, `~/.gemini`,
     `~/.codex`, or `~/.weaveprof` directories.
     """
+    from weaveprof.formats import paths
+
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
-    for moved in ("QWEN_HOME", "CODEX_HOME"):
+    for moved in ("QWEN_HOME", "CODEX_HOME", paths.ENGINE_HOME_ENV):
         monkeypatch.delenv(moved, raising=False)
     return home
 

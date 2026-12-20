@@ -35,7 +35,8 @@ import subprocess
 import tempfile
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -54,6 +55,7 @@ from weaveprof.formats.artifacts import (
     FIGURE,
     INPUT,
     LOGS,
+    POWER,
     RECORDS,
     SUMMARY,
     TRACE,
@@ -66,7 +68,7 @@ from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.frontends import get as frontend_of
 from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
-from weaveprof.model import CaptureData, RunPlan, Timeline
+from weaveprof.model import CaptureData, RunPlan, Timeline, cu_display_rows
 from weaveprof.platforms import detect as detect_platform
 from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
@@ -86,6 +88,19 @@ FIGURE_NEXT = (
     "Tell the person the figure could not be drawn on that machine and read "
     f"logs/{FIGURE_LOG} to them: the numbers are all there and every check passed, so "
     "changing the input will not help and calling again will not either."
+)
+FIGURE_NO_HARDWARE_NEXT = (
+    "Tell the person overview.png was not drawn: they asked for hardware counters and the "
+    "GPU shown has no aligned hardware curve, so Panel A would be missing and the picture "
+    "would misreport the measurement. The software timeline is complete in summary.json; "
+    "read per_gpu[].hardware.why there, fix the collector or its alignment, or call again "
+    "with --hardware off to draw the software-only figure."
+)
+FIGURE_NO_POWER_NEXT = (
+    "Tell the person overview.png was not drawn: hardware collection was requested on a "
+    "platform with board-power sampling, but no valid power curve can be rendered. Read "
+    "power.why and per_gpu[].hardware.why in summary.json, fix the power sampler or its "
+    "alignment, or call again with --hardware off to draw the software-only figure."
 )
 # Per-machine lock file name; machine name is included when home is shared across hosts.
 LOCK_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -558,6 +573,411 @@ def _lock_broken(file: Path, error: OSError) -> RuntimeError:
         f"{type(error).__name__}: {error}. The call was not started: going on without "
         "the lock would let two calls measure each other"
     )
+
+
+def _power_scope(vendor: Any, env: Mapping[str, str] | None, mode: HardwareMode) -> dict[str, str]:
+    """The device scope board power is sampled over for one run.
+
+    Under `sudo` the collector execs the tested program with an environment restored from
+    a private file, so the GPUs the run really uses need not be the ones run.json names.
+    Power is matched to the run afterwards by physical GPU UUID, so the sampler covers
+    every physical GPU rather than guessing one and losing the board curve of the GPU
+    that ran. Which variable restricts the target process is the vendor's own knowledge:
+    widening the scope means dropping that restriction, not only asking for every device.
+    """
+    return vendor.power_scope(env, wide=mode == HardwareMode.SUDO)
+
+
+@contextmanager
+def _power_capture(
+    vendor: Any, env: Mapping[str, str] | None = None, platform: Platform | None = None
+):
+    """Sample board power around one run; sensor failures are recorded, never raised."""
+    box: dict[str, Any] = {"data": None, "why": None}
+    sampler: Any = None
+    try:
+        factory = getattr(vendor, "power_sampler", None)
+        if not callable(factory):
+            raise RuntimeError("platform backend provides no board power sampler")
+        try:
+            sampler = factory(env, platform)
+        except TypeError:
+            sampler = factory(env)
+        if sampler is None:
+            raise RuntimeError("platform backend offers no power sensor")
+        if getattr(sampler, "why", None):
+            raise RuntimeError(str(sampler.why).removeprefix("not available: "))
+        sampler.start()
+        if getattr(sampler, "why", None):
+            raise RuntimeError(str(sampler.why).removeprefix("not available: "))
+    except Exception as error:  # noqa: BLE001 - optional sensor never fails a run
+        if sampler is not None and callable(getattr(sampler, "close", None)):
+            with suppress(Exception):
+                sampler.close()
+        box["why"] = f"not available: {type(error).__name__}: {error}"
+        sampler = None
+    try:
+        yield box
+    finally:
+        if sampler is not None:
+            try:
+                box["data"] = sampler.stop()
+                if box["data"] is None:
+                    why = getattr(sampler, "why", None)
+                    box["why"] = str(why) if why else "not available: no power samples read"
+            except Exception as error:  # noqa: BLE001
+                box["why"] = f"not available: {type(error).__name__}: {error}"
+            finally:
+                if callable(getattr(sampler, "close", None)):
+                    with suppress(Exception):
+                        sampler.close()
+
+
+def _match_hardware_indices(
+    processes: Mapping[str, Any], timelines: Mapping[str, Any], hw: Any
+) -> dict[str, int | None]:
+    """Map each GPU label in `timelines` to its collector hardware device index via UUID."""
+    if hw is None:
+        return dict.fromkeys(timelines, None)
+    uuids = getattr(hw, "uuids", None) or {}
+    samples = getattr(hw, "samples", None) or {}
+    indices: dict[str, int | None] = {}
+    for gpu in timelines:
+        proc = processes.get(gpu)
+        result = proc.result if proc is not None else {}
+        uuid = _norm_uuid((result.get("device") or {}).get("uuid"))
+        index = next(
+            (i for i, u in uuids.items() if uuid and _norm_uuid(u).endswith(uuid)),
+            None,
+        )
+        if (
+            index is None
+            and len(timelines) == 1
+            and len(samples) == 1
+            and (not uuid or not any(_norm_uuid(u) for u in uuids.values()))
+        ):
+            index = next(iter(samples))
+        indices[gpu] = index
+    return indices
+
+
+def _dispatch_identity(
+    data: Any, pid: int | None, window: tuple[int, int] | None
+) -> tuple[int, int] | None:
+    """The kernel trace's own `(dispatch_id, correlation_id)` for one exact launch window.
+
+    A per-dispatch counter aggregate is only this launch's measurement when it carries the
+    identity the trace gave that launch. Zero or several trace rows for the window mean the
+    identity is not unambiguous, and None makes alignment refuse the aggregate.
+    """
+    table = getattr(data, "dispatch_ids", None)
+    if table is None or pid is None or window is None or not len(table):
+        return None
+    hit = table[
+        (table["pid"] == pid) & (table["start"] == window[0]) & (table["end"] == window[1])
+    ]
+    if len(hit) != 1:
+        return None
+    return int(hit["dispatch_id"][0]), int(hit["correlation_id"][0])
+
+
+def _cu_map_file(platform_name: str, device: Mapping[str, Any], gpu: str) -> Path:
+    """Where one device's physical-unit -> display-row map is kept, by physical identity."""
+    ident = _norm_uuid(device.get("uuid")) or str(device.get("pci_bus") or f"label-{gpu}")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{platform_name}-{ident}")
+    return paths.cu_maps() / f"{name}.json"
+
+
+def _known_cu_rows(platform_name: str, device: Mapping[str, Any], gpu: str) -> dict[int, int]:
+    """The rows this device's physical units were already given, or none yet."""
+    path = _cu_map_file(platform_name, device, gpu)
+    if not path.is_file():
+        return {}
+    try:
+        raw = read_json(path)
+        return {int(k): int(v) for k, v in raw.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}  # a map that cannot be read gives no rows: the units keep their own ids
+
+
+def _stable_cu_rows(
+    timelines: Mapping[str, Timeline], processes: Mapping[str, Any], platform: Platform | None
+) -> dict[str, dict[int, int]]:
+    """Show every physical unit on the row it keeps across runs, and remember the new ones.
+
+    Ranking the units one run observed renumbers them in every subset ({4, 9} puts CU 9 on
+    row 1, {9} on row 0, {2, 4, 9} on row 2), so the row comes from the device's persisted
+    map instead. `physical_id` is left exactly as the anchor carried it: it is the identity.
+
+    Only sparse physical-numbering platforms get a persisted map; a natively dense platform
+    keeps its hardware numbering as the display row. Returns, per GPU label, the COMPLETE
+    physical_id -> display_row map this call used, so the caller can seal it into summary.json
+    and a later re-export reads it back from the artifact rather than this machine's cache.
+    """
+    name = platform.name if platform is not None else "gpu"
+    used: dict[str, dict[int, int]] = {}
+    for gpu, timeline in timelines.items():
+        if not getattr(timeline, "sparse_physical", False):
+            continue  # dense: the hardware number is already the stable display row
+        ids = timeline.warps["physical_id"]
+        if not len(ids):
+            continue
+        proc = processes.get(gpu)
+        device = (proc.result if proc is not None else {}).get("device") or {}
+        known = _known_cu_rows(name, device, gpu)
+        rows = cu_display_rows(known, ids.tolist())
+        timeline.warps["sm"] = [rows[int(p)] for p in ids]
+        used[gpu] = rows
+        if rows == known:
+            continue
+        path = _cu_map_file(name, device, gpu)
+        with suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({str(k): v for k, v in sorted(rows.items())}, indent=1))
+    return used
+
+
+def _sealed_cu_rows(summary: Any, gpu: int) -> dict[int, int]:
+    """The physical_id -> display_row map this artifact sealed for one GPU label.
+
+    Looked up by the GPU's own label in `per_gpu` (which carries its device identity), never
+    by a position in `env.gpus_used` and never from the engine's mutable cross-run cache: a
+    re-export on another machine must select the same physical units this call sealed.
+    """
+    rows = summary.get("per_gpu") if isinstance(summary, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("gpu") != gpu:
+            continue
+        sealed = row.get("cu_rows")
+        if isinstance(sealed, dict):
+            try:
+                return {int(k): int(v) for k, v in sealed.items()}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+    return {}
+
+
+def _process_ordinal(process: Any) -> int | None:
+    """The device ordinal one process's helper reported, or None when it reported none."""
+    result = process.result if process is not None else {}
+    raw = (result.get("device") or {}).get("ordinal")
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
+def _device_candidates(process: Any, hw_index: int | None) -> list[int | None]:
+    """Trace device IDs one process's launches may be attributed to, best first.
+
+    The helper's own ordinal comes first; the collector's UUID-matched index is the
+    fallback for a visible-device restriction that renumbered it. Recorded windows and
+    kernel timings both walk this one list, so the two can never disagree about which
+    device a process ran on. An empty list means nothing is known: `[None]` leaves a
+    single-device trace attributable and a multi-device one refused.
+    """
+    ordinal = _process_ordinal(process)
+    found = list(dict.fromkeys(d for d in (ordinal, hw_index) if d is not None))
+    return found or [None]
+
+
+def _one_device_each(
+    gpus: Sequence[str], live: Mapping[str, list[int | None]]
+) -> dict[str, int | None] | None:
+    """A distinct live device per GPU, each in its own preference order, or None."""
+    chosen: dict[str, int | None] = {}
+    used: set[int | None] = set()
+
+    def assign(at: int) -> bool:
+        if at == len(gpus):
+            return True
+        gpu = gpus[at]
+        for device in live[gpu]:
+            if device in used:
+                continue
+            used.add(device)
+            chosen[gpu] = device
+            if assign(at + 1):
+                return True
+            used.discard(device)
+            del chosen[gpu]
+        return False
+
+    return chosen if assign(0) else None
+
+
+def _has_kernel_device_column(data: Any) -> bool:
+    """Whether `data.kernels` carries a per-launch `device` column."""
+    kernels = getattr(data, "kernels", None)
+    dtype = getattr(kernels, "dtype", None)
+    return "device" in (getattr(dtype, "names", None) or ())
+
+
+def _device_attribution(
+    pids: Mapping[str, int],
+    candidates: Mapping[str, list[int | None]],
+    has_evidence: Callable[[str, int | None], bool],
+    *,
+    has_device_ids: bool = True,
+) -> dict[str, list[int | None]]:
+    """The candidate devices each GPU may walk, resolved across every GPU of one PID.
+
+    A PID two GPUs share is not a unique key, and neither is `(pid, device)` once both
+    GPUs fall back onto the same trace device: each would claim launches only one of
+    them ran. The GPUs of one PID are therefore mapped one-to-one onto distinct concrete
+    trace device IDs that really hold their launches; `None` (unknown device) is refused
+    for a shared PID because `device=None` aliases whichever single device ran, and a
+    trace without a `device` column cannot separate shared-PID GPUs at all. When no
+    concrete one-to-one mapping exists every GPU of that PID is refused (an empty walk)
+    rather than letting one device's evidence be consumed twice. A PID with a single GPU
+    keeps its own best-first fallback walk.
+    """
+    groups: dict[int, list[str]] = {}
+    for gpu in sorted(pids):
+        groups.setdefault(pids[gpu], []).append(gpu)
+    walk = {gpu: list(candidates[gpu]) for gpu in pids}
+    for gpus in groups.values():
+        if len(gpus) < 2:
+            continue
+        if not has_device_ids:
+            for gpu in gpus:
+                walk[gpu] = []
+            continue
+        live = {
+            gpu: [d for d in candidates[gpu] if d is not None and has_evidence(gpu, d)]
+            for gpu in gpus
+        }
+        chosen = _one_device_each(gpus, live)
+        for gpu in gpus:
+            walk[gpu] = [chosen[gpu]] if chosen is not None else []
+    return walk
+
+
+def _timed_device_attribution(
+    processes: Mapping[str, Any],
+    hw_indices: Mapping[str, int | None],
+    pids: Mapping[str, int],
+    data: Any,
+    name: str,
+) -> dict[str, list[int | None]]:
+    """Device attribution for one timed run, from the launches the trace really holds."""
+    candidates = {
+        gpu: _device_candidates(process, hw_indices.get(gpu))
+        for gpu, process in processes.items()
+    }
+
+    def holds_launches(gpu: str, device: int | None) -> bool:
+        return len(capture.process_durations(data, name, pids[gpu], device=device)) > 0
+
+    return _device_attribution(
+        pids, candidates, holds_launches, has_device_ids=_has_kernel_device_column(data)
+    )
+
+
+def _resolve_recorded_windows(
+    run6: tuple[Mapping[str, Any], Any],
+    mangled: str,
+    timelines: Mapping[str, Any],
+    probe: ProbeSpec,
+    *,
+    marked_calls: int = 1,
+    recorded_offset: int | None = None,
+    only_gpus: Collection[str] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Map each GPU label in `timelines` to its exact collector `(start_ns, end_ns)` window."""
+    processes, data = run6
+    if data is None:
+        return {}
+    all_gpus = {**processes, **timelines}
+    hw_indices = _match_hardware_indices(processes, all_gpus, getattr(data, "hardware", None))
+    pids: dict[str, int] = {}
+    for gpu in all_gpus:
+        proc = processes.get(gpu)
+        res = proc.result if proc is not None else {}
+        if "pid" in res:
+            pids[gpu] = int(res["pid"])
+    candidates = {
+        gpu: _device_candidates(processes.get(gpu), hw_indices.get(gpu)) for gpu in pids
+    }
+    windows: dict[tuple[str, int | None], tuple[int, int] | None] = {}
+
+    def window(gpu: str, device: int | None) -> tuple[int, int] | None:
+        if (gpu, device) not in windows:
+            windows[(gpu, device)] = _recorded_window(
+                data, mangled, pids[gpu], probe, timelines.get(gpu), marked_calls,
+                recorded_offset, device=device,
+            )
+        return windows[(gpu, device)]
+
+    attribution = _device_attribution(
+        pids,
+        candidates,
+        lambda gpu, d: window(gpu, d) is not None,
+        has_device_ids=_has_kernel_device_column(data),
+    )
+    resolved: dict[str, tuple[int, int]] = {}
+    for gpu in timelines:
+        if only_gpus is not None and gpu not in only_gpus:
+            continue
+        if gpu not in pids:
+            continue
+        for device in attribution[gpu]:
+            win = window(gpu, device)
+            if win is not None:
+                resolved[gpu] = win
+                break
+    return resolved
+
+
+def _recorded_window(
+    data, mangled: str, pid: int, probe: ProbeSpec, timeline,
+    marked_calls: int, recorded_offset: int | None, device: int | None = None,
+) -> tuple[int, int] | None:
+    """Collector window of the recorded launch (disambiguated by `device` when needed)."""
+    try:
+        windows = capture.profiled_windows(data, mangled, pid, device=device)
+    except TypeError:
+        windows = capture.profiled_windows(data, mangled, pid)
+    launch = probe.launch or 0
+    if marked_calls <= 1:
+        return windows[launch] if 0 <= launch < len(windows) else None
+    offset = (marked_calls - 1) if recorded_offset is None else recorded_offset
+    per_call = _expected_launches_per_call(timeline)
+    if per_call is None and len(windows) >= marked_calls and len(windows) % marked_calls == 0:
+        per_call = len(windows) // marked_calls
+    if per_call is None or len(windows) != marked_calls * per_call:
+        return None
+    if 0 <= launch < per_call and 0 <= offset < marked_calls:
+        return windows[offset * per_call + launch]
+    return None
+
+
+def _commit_power_artifact(
+    artifacts_dir: Path, timelines: Mapping[str, Any],
+    power_rows: dict[str, tuple[Any, dict[str, Any]]],
+    power_summary: dict[str, Any], power_payload: Mapping[str, Any] | None,
+) -> tuple[dict[str, tuple[Any, dict[str, Any]]], dict[str, Any]]:
+    """Atomically write `power.json` and validate strict JSON, or retract all power claims."""
+    tmp_pw = artifacts_dir / f".{POWER}.tmp"
+    try:
+        if power_payload is not None:
+            raw_text = json.dumps(power_payload, indent=1, allow_nan=False)
+            tmp_pw.write_text(raw_text, encoding="utf-8")
+            os.replace(tmp_pw, artifacts_dir / POWER)
+            power_summary["raw_file"] = POWER
+        json.dumps(power_summary, allow_nan=False)
+        return power_rows, power_summary
+    except Exception as error:  # noqa: BLE001
+        with suppress(OSError):
+            tmp_pw.unlink(missing_ok=True)
+        with suppress(OSError):
+            (artifacts_dir / POWER).unlink(missing_ok=True)
+        why = f"not available: raw power export failed ({type(error).__name__}: {error})"
+        retracted_rows = {g: (None, {"available": False, "why": why}) for g in timelines}
+        retracted_summary = {
+            "available": False, "source": None, "sample_interval_s": None,
+            "stage": "run6", "raw_file": None, "why": why,
+            "gpus": {g: {"available": False, "why": why} for g in timelines},
+        }
+        return retracted_rows, retracted_summary
 
 
 class _Call:
