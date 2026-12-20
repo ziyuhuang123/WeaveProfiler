@@ -17,11 +17,11 @@ from weaveprof.engine.checks._common import (
     _loops,
     _problem,
 )
-from weaveprof.formats.feedback import Problem
-from weaveprof.formats.records import TAG_END
-from weaveprof.formats.vocab import Action, Check, Who
-from weaveprof.frontends.base import InjectionPlan
-from weaveprof.model import Timeline
+from weaveprof.engine.formats.feedback import Problem
+from weaveprof.engine.formats.records import TAG_END
+from weaveprof.engine.formats.vocab import Action, Check, Who
+from weaveprof.engine.frontends.base import InjectionPlan
+from weaveprof.engine.model import Timeline
 
 
 @_blocking

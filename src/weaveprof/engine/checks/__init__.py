@@ -26,15 +26,15 @@ traced calls; its problems go with the overhead check and the input.
 
 from collections.abc import Callable
 
-from weaveprof.checks._binary import compiled_kernel, occupancy, structure
-from weaveprof.checks._output import output
-from weaveprof.checks._overhead import DRIFT_LIMIT_PCT, LIMIT_PCT, overhead
-from weaveprof.checks._records import records
-from weaveprof.checks._stack import stack_flags
+from weaveprof.engine.checks._binary import compiled_kernel, occupancy, structure
 from weaveprof.engine.checks._common import CheckResult, Evidence, Process, Run, _registered
 from weaveprof.engine.checks._hardware import hardware_gate, power_gate, utilization_gate
 from weaveprof.engine.checks._launches import launches_per_call
-from weaveprof.formats.vocab import Check
+from weaveprof.engine.checks._output import output
+from weaveprof.engine.checks._overhead import DRIFT_LIMIT_PCT, LIMIT_PCT, overhead
+from weaveprof.engine.checks._records import records
+from weaveprof.engine.checks._stack import stack_flags
+from weaveprof.engine.formats.vocab import Check
 
 __all__ = [
     "CHECKS",

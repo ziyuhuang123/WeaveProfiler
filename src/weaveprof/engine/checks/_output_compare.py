@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.checks._output_arrays import (
+from weaveprof.engine.checks._output_arrays import (
     _Array,
     _dtype_of,
     _index,
@@ -19,7 +19,7 @@ from weaveprof.checks._output_arrays import (
     _storage_itemsize,
     _values,
 )
-from weaveprof.formats.run import Tolerance
+from weaveprof.engine.formats.run import Tolerance
 
 
 def _int64_difference(
