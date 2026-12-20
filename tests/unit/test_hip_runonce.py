@@ -64,6 +64,7 @@ hipError_t hipProfilerStop(void);
 _EXPECTED_ABI = {
     "wp_error",
     "wp_base",
+    "wp_mapped_size",
     "wp_open",
     "wp_sync",
     "wp_map",

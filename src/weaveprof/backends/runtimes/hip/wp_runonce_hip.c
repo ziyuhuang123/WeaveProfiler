@@ -69,6 +69,7 @@ static int fail(hipError_t code, const char* format, ...) {
 const char* wp_error(void) { return g_error; }
 
 unsigned long long wp_base(void) { return WP_BASE; }
+unsigned long long wp_mapped_size(void) { return (unsigned long long)g_size; }
 
 /* Open the runtime and say which device is current. */
 int wp_open(int* ordinal, char uuid[33], char bus[32]) {

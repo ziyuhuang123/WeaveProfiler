@@ -93,6 +93,7 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
         if plan.get("buffer_bytes"):
             core.map(plan["buffer_bytes"])
             result["buffer_at"] = hex(core.base())
+            _alloc_descriptor(plan, core, result)
             _write_status(out, "mapped")
         for number in range(1, plan["calls"] + 1):
             _one_call(call, outputs, plan, core, out, number, result)
@@ -121,6 +122,38 @@ _MARK_SETTLE_S = 0.1
 def _write_status(out: Path, stage: str) -> None:
     """Persist lightweight per-process progress so hard crashes retain their last stage."""
     (out / "status.json").write_text(json.dumps({"pid": os.getpid(), "stage": stage}))
+
+
+ALLOC_ENV, RUN_ID_ENV = "WP_SASS_ALLOC", "WP_SASS_RUN_ID"
+
+
+def _alloc_descriptor(plan: Mapping[str, Any], core: "_Core", result: dict) -> None:
+    """Describe this process's record-buffer allocation for the runtime injector.
+
+    The injector runs inside this same process but cannot ask the helper what it mapped:
+    a first-address access check would accept any mapping anyone else put at that address,
+    and would not notice a buffer too short for its trailing launch metadata. So the
+    allocator itself writes the identity (run, process, device) and the exact base and
+    byte size, and the injector verifies the driver's own address range against it.
+    """
+    prefix = os.environ.get(ALLOC_ENV)
+    run_id = os.environ.get(RUN_ID_ENV)
+    if not prefix or not run_id:
+        return
+    uuid = (result.get("device") or {}).get("uuid") or ""
+    if not uuid:
+        raise RunOnceError("the record buffer was mapped but the device reported no UUID")
+    path = Path(f"{prefix}.{os.getpid()}.{uuid}.json")
+    body = {
+        "run_id": run_id,
+        "pid": os.getpid(),
+        "gpu_uuid": uuid,
+        "base": core.base(),
+        "bytes": core.mapped_size(),
+    }
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(body))
+    os.replace(tmp, path)
 
 
 def _parse_timeout(raw: Any, *, allow_str: bool) -> float | None:
@@ -301,6 +334,7 @@ class _Core:
         self.lib = library
         library.wp_error.restype = ctypes.c_char_p
         library.wp_base.restype = ctypes.c_ulonglong
+        library.wp_mapped_size.restype = ctypes.c_ulonglong
         library.wp_map.argtypes = [ctypes.c_ulonglong]
         library.wp_read.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
         library.wp_copy.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
@@ -325,6 +359,10 @@ class _Core:
 
     def base(self) -> int:
         return self.lib.wp_base()
+
+    def mapped_size(self) -> int:
+        """Bytes the driver really backed and mapped: the request rounded to granularity."""
+        return self.lib.wp_mapped_size()
 
     def map(self, nbytes: int) -> None:
         self._check(self.lib.wp_map(nbytes))
