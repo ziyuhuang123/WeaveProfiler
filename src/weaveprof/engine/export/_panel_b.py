@@ -1249,7 +1249,7 @@ def _draw_multi_gpu_panel(
         ax.spines[s].set_color("#E2E8F0" if s in ("top", "right") else "#94A3B8")
     f_dur, mg = _format_duration_us, multi_gpu
     ax.set_title(
-        f"(B) All {n_rows} GPUs — Multi-GPU Timeline (skew {mg.skew_ratio:.2f}×"
+        f"(A) All {n_rows} GPUs — Multi-GPU Timeline (skew {mg.skew_ratio:.2f}×"
         f" · min {f_dur(mg.min_us)} · p50 {f_dur(mg.p50_us)}"
         f" · max {f_dur(mg.max_us)} · Δ{f_dur(max(0.0, mg.max_us - mg.min_us))})",
         loc="left", fontsize=9.8, fontweight="bold", color="#0F172A", pad=6,
@@ -1260,7 +1260,7 @@ def _draw_multi_gpu_panel(
     ]
     if mg.max_wait_pct >= 1.0:
         cues.append(f"wait {mg.min_wait_pct:.1f}–{mg.max_wait_pct:.1f}%")
-    cues.append(f"★ G{mg.shown_gpu} unfolded in (C)")
+    cues.append(f"★ G{mg.shown_gpu} unfolded below")
     ax.text(1.0, 1.03, " · ".join(cues), transform=ax.transAxes, ha="right", va="bottom",
             fontsize=7.5, color="#475569")
 
