@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
+import weaveprof
 from weaveprof import seal
 from weaveprof.formats import artifacts
 from weaveprof.formats import run as run_format
@@ -330,6 +332,55 @@ def test_a_seal_this_engine_wrote_is_read_back_by_verify_as_a_pass(sealed):
     assert set(artifacts.REQUIRED_ON_PASS) <= set(written["files"])
 
 
+def test_a_run_off_pythonpath_with_no_dist_info_is_still_sealed(sealed, monkeypatch):
+    """Missing packaging metadata is not a reason to leave a passing call unsealed: the
+    engine's own version and the installed packages' versions are recorded, and the seal
+    verifies end to end exactly as an installed run's does."""
+    out, source_dir = sealed()
+    (out / artifacts.SEAL).unlink()
+
+    real_distribution = seal.metadata.distribution
+
+    def missing(name, *args, **kwargs):
+        if name == "weaveprof":
+            raise seal.metadata.PackageNotFoundError(name)
+        return real_distribution(name, *args, **kwargs)
+
+    monkeypatch.setattr(seal.metadata, "distribution", missing)
+    assert seal.seal(out, source_dir) is None
+    written = json.loads((out / artifacts.SEAL).read_text())
+    recorded = {d["name"]: d["found"] for d in written["dependencies"]}
+    assert recorded["weaveprof"] == weaveprof.__version__
+    assert recorded["numpy"] == seal.metadata.version("numpy")
+    assert all(d["tested"] is False for d in written["dependencies"])
+    answer = seal.verify(out, source_dir)
+    assert (answer.produced, answer.supplied) == (Status.OK, Status.OK)
+    assert (answer.signature, answer.required) == (Status.OK, Status.OK)
+    assert answer.why is None and answer.code == ExitCode.PASS
+
+
+@pytest.mark.parametrize(
+    ("requires", "said"),
+    [(["!!!"], "InvalidRequirement"), ([], "no dependency version")],
+    ids=["broken-requires-dist", "empty-requires-dist"],
+)
+def test_unreadable_or_empty_dependency_metadata_refuses_the_seal_without_raising(
+    sealed, monkeypatch, requires, said
+):
+    """Astra P1-F: `Requires-Dist: !!!` raises while the requirements are parsed, not while
+    the distribution is found, so the one handler has to cover the parse as well: a reason
+    back and no seal, never an exception that turns a call that passed into code 3. A
+    distribution that names no dependency version cannot say what the call ran with either.
+    """
+    out, source_dir = sealed()
+    (out / artifacts.SEAL).unlink()
+    dist = SimpleNamespace(metadata=SimpleNamespace(get_all=lambda _key: []), requires=requires)
+    monkeypatch.setattr(seal.metadata, "distribution", lambda _name: dist)
+    why = seal.seal(out, source_dir)
+    assert why is not None and said in why and "nothing was sealed" in why
+    assert not (out / artifacts.SEAL).exists()
+
+
 def test_an_edited_source_is_code_1_and_an_edited_artifact_is_code_2(sealed):
     """On a seal this engine wrote: an edited source is code 1 (ordinary rerun case),
     an edited artifact is code 2 (evidence moved), and both at once reads as code 2."""
@@ -427,7 +478,7 @@ WRITTEN_FROM = {
     "files": "the artifact directory's own paths, with hashes of their bytes",
     "engine": "a hash of the engine's own source files",
     "python": "the interpreter's version, from the standard library",
-    "dependencies": "names and versions out of the installed packages' metadata",
+    "dependencies": "names and versions of the packages the call ran with",
     "hardware": "one of three members of an enum",
     "tolerance": "two numbers out of run.json, or null",
 }
@@ -510,10 +561,10 @@ def test_what_the_key_proves_is_written_down_where_it_is_made():
     assert "keyed hash" in seal.KEY_IS_SYMMETRIC
 
 
-def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
-    """`_engine_hash()` hashes not only `.py` modules but also `.cuh`, `.c` and `.json`
-    assets under the package (excluding `__pycache__`), so changing recorder code,
-    runtime helpers or platform calibration files changes the engine hash."""
+def test_engine_hash_covers_py_cuh_c_cpp_and_json_assets(tmp_path):
+    """`_engine_hash()` hashes Python and native engine sources plus JSON assets (excluding
+    `__pycache__`), so changing recorder code, runtime helpers or platform calibrations
+    changes the engine hash."""
     real_hash = seal._engine_hash()
     assert real_hash.startswith("sha256:") and len(real_hash) == len("sha256:") + 64
 
@@ -524,14 +575,18 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
     (pkg / "platforms").mkdir()
     py_file = pkg / "mod.py"
     cuh_file = pkg / "recorders" / "rec.cuh"
+    hpp_file = pkg / "recorders" / "rec.hpp"
     c_file = pkg / "runonce" / "helper.c"
+    cpp_file = pkg / "runonce" / "wp_rocm_dcs.cpp"
     json_file = pkg / "platforms" / "gpu.json"
     cache_file = pkg / "__pycache__" / "mod.cpython-312.pyc"
     md_file = pkg / "notes.md"
 
     py_file.write_text("x = 1\n", encoding="utf-8")
     cuh_file.write_text("#define WP 1\n", encoding="utf-8")
+    hpp_file.write_text("#define WP_HPP 1\n", encoding="utf-8")
     c_file.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+    cpp_file.write_text("int dcs() { return 0; }\n", encoding="utf-8")
     json_file.write_text('{"warp_size": 32}\n', encoding="utf-8")
     cache_file.write_bytes(b"pyc-v1")
     md_file.write_text("# doc\n", encoding="utf-8")
@@ -543,11 +598,14 @@ def test_engine_hash_covers_py_cuh_c_and_json_assets(tmp_path):
     md_file.write_text("# updated doc\n", encoding="utf-8")
     assert seal._engine_hash(pkg) == baseline
 
-    # Modifying each tracked asset type (.py, .cuh, .c, .json) must change the hash
+    # Modifying each tracked asset type must change the hash. In particular, a change
+    # confined to the device-counter .cpp cannot escape the seal's engine binding.
     for target, mutated in (
         (py_file, "x = 2\n"),
         (cuh_file, "#define WP 2\n"),
+        (hpp_file, "#define WP_HPP 2\n"),
         (c_file, "int f(void) { return 1; }\n"),
+        (cpp_file, "int dcs() { return 1; }\n"),
         (json_file, '{"warp_size": 64}\n'),
     ):
         original = target.read_text(encoding="utf-8")

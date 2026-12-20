@@ -8,6 +8,7 @@ Not responsible for: vendor-specific collector flags (handled in `platforms`), c
 GPUs, or deciding whether to elevate (the caller passes `HardwareMode` explicitly).
 """
 
+import inspect
 import json
 import os
 import secrets
@@ -25,7 +26,7 @@ import numpy as np
 
 import weaveprof
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData
+from weaveprof.model import CaptureData, CapturePlan
 from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
 
@@ -111,7 +112,15 @@ def _nonneg_int(value: Any) -> int | None:
 
 
 def _local_tmp_root() -> Path:
-    """Prefer local `/tmp` when writable so collector buffers do not drain over shared storage."""
+    """Use an explicit scratch directory before the local default."""
+    # The program's private TMPDIR changes after wrap, so use a separate root
+    # shared by the parent and the isolated collector launcher.
+    configured = os.environ.get("WEAVEPROF_COLLECTOR_ROOT")
+    if configured:
+        root = Path(configured)
+        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+            raise ValueError("WEAVEPROF_COLLECTOR_ROOT requires an absolute directory")
+        return root.resolve()
     local = Path("/tmp")
     if local.is_dir() and os.access(local, os.W_OK | os.X_OK):
         return local
@@ -463,6 +472,54 @@ def _resolve_scratch_for_cleanup(
     return None
 
 
+def _capture_plan(
+    vendor: Any,
+    mode: HardwareMode,
+    trace_only: bool,
+    env: Mapping[str, str],
+    raw_dir: Path,
+    platform: Platform,
+    devices: Sequence[tuple[int, str]],
+    freq_override_hz: int | None,
+    output_dir: Path,
+) -> CapturePlan:
+    """The one immutable collection decision this launch execs.
+
+    A vendor that owns the decision answers `capture_plan` once. A vendor that only spells
+    the two halves separately is asked once each, here in one call chain, and the pair is
+    frozen into the same plan: nothing downstream asks again, so the command that runs and
+    the environment it runs with cannot come from two different decisions.
+    """
+    planner = getattr(vendor, "capture_plan", None)
+    if planner is not None:
+        return planner(
+            mode, trace_only, env, raw_dir, platform, devices,
+            freq_override_hz=freq_override_hz, output_dir=output_dir,
+        )
+    command = vendor.collector_command(
+        mode, trace_only, env, raw_dir, platform, devices,
+        freq_override_hz=freq_override_hz, output_dir=output_dir,
+    )
+    extra_env = getattr(vendor, "collector_environment", None)
+    environment: Mapping[str, str] = {}
+    if extra_env is not None:
+        env_kwargs: dict[str, Any] = {"output_dir": output_dir}
+        parameters = inspect.signature(extra_env).parameters
+        if "freq_override_hz" in parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+        ):
+            env_kwargs["freq_override_hz"] = freq_override_hz
+        environment = extra_env(mode, trace_only, env, raw_dir, platform, devices, **env_kwargs)
+    return CapturePlan(
+        command=tuple(command),
+        environment=dict(environment),
+        devices=tuple(devices),
+        mode=mode,
+        freq_hz=freq_override_hz,
+        output_id=str(output_dir),
+    )
+
+
 def launch(
     platform: Platform,
     mode: HardwareMode,
@@ -505,12 +562,16 @@ def launch(
             "ino": scratch.ino,
         }
         _write_no_follow(raw_dir / SCRATCH_FILE, json.dumps(handoff), mode=0o600, excl=True)
-        cmd_kwargs: dict[str, Any] = {"output_dir": scratch.path}
-        if valid_override is not None:
-            cmd_kwargs["freq_override_hz"] = valid_override
-        collector = vendor.collector_command(
-            mode, trace_only, os.environ, raw_dir, platform, devices, **cmd_kwargs
+        orig_env = dict(os.environ)
+        orig_env.pop("SUDO_USER", None)
+        # One decision, made once: the command and the collector environment are two halves
+        # of the same immutable plan, so a vendor that arms an in-process sampling tool can
+        # never drop its own counter flag for a plan that did not arm the tool.
+        plan = _capture_plan(
+            vendor, mode, trace_only, orig_env, raw_dir, platform, devices, valid_override,
+            scratch.path,
         )
+        collector = list(plan.command)
         frequency_hz: int | None = None
         if hardware:
             if hasattr(vendor, "effective_frequency_hz"):
@@ -519,7 +580,6 @@ def launch(
                 )
             else:
                 frequency_hz = valid_override or platform.metric_frequency_hz
-        orig_env = dict(os.environ)
         restore = _prologue("from weaveprof import capture; capture._restore_env()")
         if elevate:
             env_file = raw_dir / ENV_FILE
@@ -551,6 +611,7 @@ def launch(
                 *command,
             ]
             collector_env = {**orig_env, "TMPDIR": str(scratch.path)}
+        collector_env.update(plan.environment)
         seen = {
             "visible_devices": orig_env.get(vendor.devices_variable),
             "hardware_devices": devices,
@@ -561,6 +622,14 @@ def launch(
             "collector_tmp_ino": scratch.ino,
             "collector_tmp_token": scratch.token,
             "collector": collector,
+            "capture_plan": {
+                "command": list(plan.command),
+                "environment": dict(plan.environment),
+                "devices": [list(d) for d in plan.devices],
+                "mode": plan.mode.value,
+                "freq_hz": plan.freq_hz,
+                "output_id": plan.output_id,
+            },
         }
         _write_no_follow(raw_dir / LAUNCH_FILE, json.dumps(seen, indent=1), mode=0o600)
         os.execvpe(collector[0], [*collector, *program], collector_env)
@@ -601,8 +670,63 @@ def injected(
     return found
 
 
+def _run_process_targets(out_dir: Path) -> list[tuple[str, int]]:
+    """The run's own processes as `(GPU UUID, pid)` pairs, from the helper result.json
+    each wrote. A backend that aligns dispatch-level views uses these to prove the
+    capture belongs to THESE processes on THESE cards. A process that named no card is
+    still listed (with an empty UUID) so the reader can refuse an unverifiable identity
+    rather than silently drop it.
+
+    A `process-*` directory makes this a production capture, so every one of them must
+    yield a readable, well-typed identity: a missing, corrupt, or non-int `pid` result
+    raises instead of being skipped. Dropping it would shrink the verified target set
+    (or empty it), and an empty set degrades the reader to a device-only intersection
+    that another process's report on the same card passes."""
+    proc_dirs = sorted(out_dir.glob("process-*"))
+    targets: list[tuple[str, int]] = []
+    for proc_dir in proc_dirs:
+        result_file = proc_dir / "result.json"
+        if not result_file.is_file():
+            raise ValueError(
+                f"{proc_dir.name}: the target process wrote no result.json, so its "
+                "(device, pid) identity cannot be verified against the capture"
+            )
+        try:
+            result = json.loads(result_file.read_text())
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                f"{proc_dir.name}: the target process result.json is unreadable or corrupt "
+                f"({error}), so its (device, pid) identity cannot be verified"
+            ) from error
+        if not isinstance(result, dict):
+            raise ValueError(
+                f"{proc_dir.name}: the target process result.json is not a JSON object, "
+                "so its (device, pid) identity cannot be verified"
+            )
+        pid = result.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            raise ValueError(
+                f"{proc_dir.name}: the target process pid {pid!r} is not a positive int, "
+                "so its (device, pid) identity cannot be verified against the capture"
+            )
+        device = result.get("device")
+        uuid = device.get("uuid") if isinstance(device, dict) else None
+        targets.append((str(uuid) if isinstance(uuid, str) else "", pid))
+    if proc_dirs and not targets:
+        raise ValueError(
+            f"{out_dir}: {len(proc_dirs)} target process directories but no verified "
+            "(device, pid) identity"
+        )
+    return targets
+
+
 def read(platform: Platform, out_dir: Path, sudo_cleanup: bool = False) -> CaptureData:
-    """Read kernel windows and hardware metrics, then remove raw and collector scratch dirs."""
+    """Read kernel windows and hardware metrics, then remove raw and collector scratch dirs.
+
+    The run's own process identities (UUID, pid) are read from its helper results and
+    handed to the backend so a dispatch-level alignment can verify the capture is this
+    run's, not another process's on the same device.
+    """
     raw_dir = out_dir / RAW_DIR
     try:
         seen = _read_launch_json(raw_dir)
@@ -617,7 +741,8 @@ def read(platform: Platform, out_dir: Path, sudo_cleanup: bool = False) -> Captu
             if verified is not None:
                 kwargs["output_dir"] = verified[0]
         return vendor_of(platform).read(
-            raw_dir, platform, seen.get("visible_devices"), devices, **kwargs
+            raw_dir, platform, seen.get("visible_devices"), devices,
+            targets=_run_process_targets(out_dir), **kwargs
         )
     finally:
         _cleanup_raw(raw_dir, out_dir, sudo_cleanup)
@@ -694,7 +819,11 @@ def launch_diagnostics(
         total = int(len(mine))
         seen = pid in trace_pids
         matched = int(np.isin(mine["name"], list(named)).sum()) if total and named else 0
-        devices = sorted({int(d) for d in mine["device"].tolist()}) if total else []
+        devices = (
+            sorted({int(d) for d in mine["device"].tolist()})
+            if total and "device" in (mine.dtype.names or ())
+            else []
+        )
         row: dict[str, Any] = {
             "seen_in_trace": seen,
             "total_kernels": total,
@@ -722,18 +851,43 @@ def launch_diagnostics(
     return out
 
 
-def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> dict[int, Any]:
-    """Per process: durations (ns) of the profiled kernel launches in the traced range."""
-    named = [i for i, name in enumerate(data.mangled) if name == mangled]
-    mine = data.kernels[np.isin(data.kernels["name"], named)]
-    return {pid: (mine["end"] - mine["start"])[mine["pid"] == pid] for pid in sorted(set(pids))}
+def _named_launches(data: CaptureData, mangled: str, pid: int, device: int | None) -> Any:
+    """One process's launches of `mangled`, narrowed to `device` whenever it is known.
 
-
-def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[int, int]]:
-    """Chronological `(start_ns, end_ns)` windows for one process's launches of `mangled`."""
+    The one `(PID, device)` rule of launch attribution: a known device is always filtered
+    on, even when every launch of the symbol sits on one other device, so a process that
+    declares device 0 is never handed device 1's work. An unknown device is attributed
+    only when the PID's launches all sit on one device; otherwise nothing is attributed
+    rather than another device's work.
+    """
     named = [i for i, name in enumerate(data.mangled) if name == mangled]
     mine = data.kernels[np.isin(data.kernels["name"], named) & (data.kernels["pid"] == pid)]
-    mine = np.sort(mine, order="start")
+    if len(mine) and "device" in (mine.dtype.names or ()):
+        if device is not None:
+            mine = mine[mine["device"] == int(device)]
+        elif len(np.unique(mine["device"])) > 1:
+            return mine[:0]
+    return mine
+
+
+def process_durations(
+    data: CaptureData, mangled: str, pid: int, device: int | None = None
+) -> Any:
+    """Durations (ns) of one process's launches of `mangled`, in trace order."""
+    mine = _named_launches(data, mangled, pid, device)
+    return mine["end"] - mine["start"]
+
+
+def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> dict[int, Any]:
+    """Per process: durations (ns) of the profiled kernel launches in the traced range."""
+    return {pid: process_durations(data, mangled, pid) for pid in sorted(set(pids))}
+
+
+def profiled_windows(
+    data: CaptureData, mangled: str, pid: int, device: int | None = None
+) -> list[tuple[int, int]]:
+    """Chronological `(start_ns, end_ns)` windows for one process's launches of `mangled`."""
+    mine = np.sort(_named_launches(data, mangled, pid, device), order="start")
     return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
 
 

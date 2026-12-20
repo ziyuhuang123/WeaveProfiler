@@ -36,6 +36,7 @@ ALLOWED = (
     "LC_ALL",
     "TZ",
     "WEAVEPROF_MARK_TIMEOUT_S",
+    "WEAVEPROF_COLLECTOR_ROOT",
 ) + tuple(name for vendor in VENDORS for name in vendor.environment)
 MARK = "WEAVEPROF_WORK"
 PLAN_VARIABLE = "WEAVEPROF_RUNONCE"
@@ -68,6 +69,7 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
     if copy.exists():
         shutil.rmtree(copy)
     shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns(*_COPY_IGNORE))
+    _make_writable(copy)
     extra = [f for f in sorted(inputs.iterdir()) if f.name not in (PROBE_FILE, RUN_FILE)]
     clashes = [f.name for f in extra if (copy / f.name).exists() or (copy / f.name).is_symlink()]
     if clashes:
@@ -77,12 +79,30 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
             names=clashes,
         )
     for f in extra:
+        dest = copy / f.name
+        if f.is_symlink():
+            dest.symlink_to(os.readlink(f))
+            continue
         if f.is_dir():
-            shutil.copytree(f, copy / f.name, symlinks=True)
+            shutil.copytree(f, dest, symlinks=True)
         else:
-            shutil.copy2(f, copy / f.name)
+            shutil.copy2(f, dest)
+        _make_writable(dest)
     _check_probe_sources(copy, inputs)
     return copy
+
+
+def _make_writable(copy: Path) -> None:
+    """Give the owner write permission on every directory and file of the working copy.
+
+    `copytree` carries the source's mode bits over, so a source tree its owner made
+    read-only (`chmod a-w src/`) would leave a copy the build cannot write in. Only the
+    copy is touched: the caller's own files keep the modes they were given. Symlinks are
+    skipped - chmod would follow one and change its target, which may be outside the copy.
+    """
+    for path in (copy, *copy.rglob("*")):
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
 def private_dir(path: Path) -> Path:
@@ -250,7 +270,10 @@ def _environment(spec: RunSpec, copy_dir: Path, extra: dict[str, str]) -> dict[s
     private_dir(home / "tmp")
     env = {name: value for name, value in os.environ.items() if _allowed(name)}
     env |= {"HOME": str(home), "TMPDIR": str(home / "tmp")}
-    return env | dict(spec.env) | extra
+    # The host has already selected the collector path before this process starts.
+    overlay = dict(spec.env)
+    overlay.pop("WEAVEPROF_COLLECTOR_ROOT", None)
+    return env | overlay | extra
 
 
 def _allowed(name: str) -> bool:

@@ -69,6 +69,7 @@ import secrets
 from importlib import metadata
 from pathlib import Path
 
+import weaveprof
 from weaveprof.formats import artifacts, declared, paths
 from weaveprof.formats import probe as probe_format
 from weaveprof.formats import run as run_format
@@ -219,14 +220,27 @@ def _write(out_dir: Path, source_dir: Path, key: Path) -> str | None:
             f"the sources changed while this call ran ({named}), so a seal would vouch "
             "for files that are not the ones it measured; nothing was sealed"
         )
+    # The whole read is inside one handler: parsing the declared requirements can raise
+    # the same broken-metadata errors as finding the distribution, and a raise here would
+    # turn a call that passed into "the engine itself failed" over the seal alone.
     try:
-        dist = metadata.distribution(NAME)
-        installed = tuple(
-            Dependency(name=one["name"], found=one["found"], tested=one["tested"])
-            for one in declared.dependencies(dist)
-            if one["found"] is not None
-        )
-    except (metadata.PackageNotFoundError, *declared.UNREADABLE) as broken:
+        try:
+            dist = metadata.distribution(NAME)
+        except metadata.PackageNotFoundError:
+            installed = _installed_off_pythonpath()
+        else:
+            installed = tuple(
+                Dependency(name=one["name"], found=one["found"], tested=one["tested"])
+                for one in declared.dependencies(dist)
+                if one["found"] is not None
+            )
+            if not installed:
+                return (
+                    "what this engine declares could not be read at sealing time "
+                    "(its installed metadata names no dependency version), so the seal "
+                    "would not say which versions this call ran with; nothing was sealed"
+                )
+    except declared.UNREADABLE as broken:
         return (
             "what this engine declares could not be read at sealing time "
             f"({type(broken).__name__}: {broken}), so the seal would not say which "
@@ -259,6 +273,22 @@ def _write(out_dir: Path, source_dir: Path, key: Path) -> str | None:
     written = SealFile(**fields, signature=_signature(unsigned, key.read_bytes()))
     (out_dir / artifacts.SEAL).write_text(written.model_dump_json(by_alias=True), encoding="utf-8")
     return None
+
+
+def _installed_off_pythonpath() -> tuple[Dependency, ...]:
+    """The versions to record when the engine runs off PYTHONPATH with no `.dist-info`.
+
+    Missing packaging metadata is not a reason to leave a passing call unsealed: the
+    engine carries its own version, and the packages it imported are installed and know
+    theirs. What a seal records is what ran, not how it was installed.
+    """
+    found = [Dependency(name=NAME, found=weaveprof.__version__, tested=False)]
+    for package in declared.CORE_PACKAGES:
+        try:
+            found.append(Dependency(name=package, found=metadata.version(package), tested=False))
+        except metadata.PackageNotFoundError:
+            continue
+    return tuple(found)
 
 
 def _read_key(path: Path | None = None) -> bytes | None:
@@ -413,12 +443,12 @@ def _listing(out_dir: Path) -> dict[str, str]:
     }
 
 
-_ENGINE_SUFFIXES = frozenset({".py", ".cuh", ".c", ".json"})
+_ENGINE_SUFFIXES = frozenset({".py", ".cuh", ".cu", ".hpp", ".c", ".cpp", ".json"})
 
 
 def _engine_hash(root: Path | None = None) -> str:
-    """One hash over the engine's own assets: every .py, .cuh, .c and .json under
-    the package, by sorted relative path.
+    """One hash over the engine's own assets: every .py, .cuh, .cu, .hpp, .c, .cpp and .json
+    under the package, by sorted relative path.
 
     The path goes into the hash with the bytes, so moving code or calibration data
     between files changes it even when every byte is still somewhere. Compiled caches

@@ -1218,7 +1218,7 @@ def test_hardware_export_failure_falls_back_once_to_software_timeline(call, monk
         cleanup_calls.append((raw_dir, out_dir, sudo_cleanup))
         return real_cleanup(raw_dir, out_dir, sudo_cleanup)
 
-    def fail_export(self, raw_dir, platform, visible_devices, devices=()):
+    def fail_export(self, raw_dir, platform, visible_devices, devices=(), targets=()):
         raise subprocess.CalledProcessError(1, ["export"], stderr=b"export boom\n")
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner_run)
@@ -1270,7 +1270,7 @@ def test_hardware_export_fallback_retries_at_most_once(call, monkeypatch):
             (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
         return outcome
 
-    def fail_export(self, raw_dir, platform, visible_devices, devices=()):
+    def fail_export(self, raw_dir, platform, visible_devices, devices=(), targets=()):
         raise subprocess.CalledProcessError(1, ["export"])
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner_run)
@@ -1312,7 +1312,7 @@ def test_hardware_read_internal_error_does_not_fallback_and_returns_code_3(call,
         cleanup_calls.append((raw_dir, out_dir, sudo_cleanup))
         return real_cleanup(raw_dir, out_dir, sudo_cleanup)
 
-    def internal_bug(self, raw_dir, platform, visible_devices, devices=()):
+    def internal_bug(self, raw_dir, platform, visible_devices, devices=(), targets=()):
         raise RuntimeError("internal decoder bug")
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner_run)
@@ -1723,7 +1723,7 @@ def test_low_freq_retry_export_failure_falls_back_to_software_timeline_and_clean
         cleanup_calls.append((raw_dir, out_dir, sudo_cleanup))
         return real_cleanup(raw_dir, out_dir, sudo_cleanup)
 
-    def fail_export(self, raw_dir, platform, visible_devices, devices=()):
+    def fail_export(self, raw_dir, platform, visible_devices, devices=(), targets=()):
         raise subprocess.CalledProcessError(1, ["export"], stderr=b"lowfreq export boom\n")
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner)
