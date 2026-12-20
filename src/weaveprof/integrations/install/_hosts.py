@@ -27,10 +27,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from weaveprof import hosts
-from weaveprof.hosts.base import NAME, SKILL, Host
-from weaveprof.install import _files
-from weaveprof.install._files import Refused
+from weaveprof.integrations import hosts
+from weaveprof.integrations.hosts.base import NAME, SKILL, Host
+from weaveprof.integrations.install import _files
+from weaveprof.integrations.install._files import Refused
 
 SERVE = ("mcp",)
 SKILL_FILE = Path(SKILL).name
