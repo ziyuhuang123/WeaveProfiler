@@ -4420,6 +4420,312 @@ def test_panel_c_chain_bars_are_exact_and_350_ctas_never_explode_rows(tmp_path):
     assert info_n["min_ytick_gap_px"] >= 2.0 and info_n["min_x0"] >= 2.0
 
 
+def test_panel_c_multi_wave_gemm_draws_all_13_ctas_and_zoom_box_frames_one_group(tmp_path):
+    """Non-persistent multi-wave GEMM (13 CTAs, 2 concurrent x 8 warps, tail drops to 1):
+    Panel C is the core's whole life - all 13 CTAs on 16 real warp rows covering
+    0..T_end with a group separator, no 'Lane'/'Slot' jargon and no 'not drawn' note;
+    Panel D magnifies exactly one CTA's 8 warps, and the red dashed box on Panel C
+    frames that CTA's concurrent group rows and time range."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.figure as mpl_fig
+    from matplotlib.colors import to_rgba
+    from matplotlib.patches import Rectangle
+
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "gemm_multi_wave",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "load", "file": "k.cu", "lines": [1, 2], "role": "loader"},
+                {"name": "compute", "file": "k.cu", "lines": [3, 4], "role": "gemm"},
+            ],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 2, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                3, "k.cu", 3, True, (Mark(SiteKind.REGION_BEGIN, "/regions/1", ""),), None, ()
+            ),
+            ProbeSite(
+                4, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/1", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+    wpc = 8
+    segs: dict[int, dict[str, Any]] = {}
+    for cta in range(13):
+        t0 = (cta // 2) * 600_000 if cta < 12 else 3_600_000
+        dur = 550_000 if cta < 12 else 588_000
+        recs = [(0, 1, 0), (200_000, 2 | END, 0), (200_000, 3, 0), (dur, 4 | END, 0)]
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0, "records": recs,
+            }
+    tl = decode.timeline_of(make(segs, 13 * wpc, size_log2=6), wpc, plan)
+    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=1)
+    assert len(panels) == 3
+    pc, pd = panels[1], panels[2]
+    assert pc.folded is False and pc.cta_count == 13 and pc.panel_cta is None
+    assert len(pc.rows) == 16 and pc.n_slots == 2 and pc.slot_size == wpc
+    assert len(pc.cta_envelopes) == 13
+    for w in range(wpc):
+        assert pc.rows[w].startswith(f"CTA 0+ · W{w:02d}")
+        assert pc.rows[wpc + w].startswith(f"CTA 1+ · W{w:02d}")
+    assert "(C) SM 0 — 13 CTAs (up to 2 concurrent × 8 warps)" in pc.title
+    for text in (pc.title, pc.x_label, *pc.rows):
+        assert "Lane" not in text and "Slot" not in text
+    assert "not drawn" not in pc.x_label
+
+    bars = pc.bars[pc.bars["kind"] >= 0]
+    assert len(bars) == 13 * wpc * 2
+    assert float(bars["start"].min()) == 0.0
+    assert float(bars["end"].max()) == 4188.0  # the 1-concurrent tail is drawn too
+    tail = bars[bars["start"] >= 3600.0]
+    assert len(tail) == 2 * wpc and (tail["row"] < wpc).all()
+    assert not ((bars["row"] >= wpc) & (bars["start"] >= 3600.0)).any()
+
+    # Panel D: exactly the one zoom CTA's 8 warps, bars inside its own lifetime.
+    ctas = figure.cta_spans(tl)
+    zc = int(pd.zoom_cta)
+    assert pd.cta_count == 1 and len(pd.rows) == wpc
+    assert all(lbl.startswith(f"W{w:02d}") for w, lbl in enumerate(pd.rows))
+    m = ctas["cta"] == zc
+    cs, ce = float(ctas["start"][m][0]) / 1e3, float(ctas["end"][m][0]) / 1e3
+    zb = pd.bars[pd.bars["kind"] >= 0]
+    assert len(zb) == 2 * wpc
+    assert all(cs - 1e-6 <= float(b["start"]) and float(b["end"]) <= ce + 1e-6 for b in zb)
+
+    meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "all_ctas_on_sm"
+    assert meta["panel_c"]["cta_count"] == 13 and meta["panel_c"]["folded"] is False
+    assert meta["panel_d"]["scope"] == "single_cta_zoom" and meta["panel_d"]["cta"] == zc
+
+    # Render: the red dashed zoom box frames the zoom CTA's group rows and time range.
+    on_sm = ctas[ctas["sm"] == 0]
+    place = figure._places(on_sm["start"], on_sm["end"])
+    z_place = int(place[np.where(on_sm["cta"] == zc)[0][0]])
+    z0, z1 = pd.span
+    accent = np.asarray(to_rgba(figure.ZOOM_ACCENT))
+    boxes: list[tuple[float, float, float, float]] = []
+    orig_savefig = mpl_fig.Figure.savefig
+
+    def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
+        for ax in self_fig.axes:
+            if not (ax.get_title() or "").startswith("(C)"):
+                continue
+            for p in ax.patches:
+                if (
+                    isinstance(p, Rectangle)
+                    and p.get_linestyle() == "--"
+                    and np.allclose(p.get_edgecolor(), accent, atol=1e-3)
+                ):
+                    boxes.append((p.get_x(), p.get_y(), p.get_width(), p.get_height()))
+        return orig_savefig(self_fig, *args, **kwargs)
+
+    mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
+    try:
+        info = figure._draw(panels, tl, probe, None, tmp_path / "gemm_13cta.png")
+    finally:
+        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
+    assert info["min_ytick_gap_px"] >= 2.0 and info["min_x0"] >= 2.0
+    assert len(boxes) == 1
+    bx, by, bw, bh = boxes[0]
+    assert by == pytest.approx(z_place * wpc - 0.46, abs=1e-6)
+    assert bh == pytest.approx(wpc - 0.08, abs=1e-6)
+    assert bx == pytest.approx(max(z0, cs), abs=1e-6)
+    assert bx + bw == pytest.approx(min(z1, ce), abs=1e-6)
+
+
+def test_panel_c_extreme_concurrency_falls_back_to_full_duration_serial_chain(tmp_path):
+    """8 concurrent x 8 warps = 64 rows cannot all be drawn: Panel C degrades to the
+    whole non-overlapping serial chain through the representative CTA - several CTAs
+    covering 0..T_end with zero blank margins, never one lone CTA."""
+    pytest.importorskip("matplotlib")
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "wide_concurrent",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "compute", "file": "k.cu", "lines": [1, 4], "role": "gemm"}],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+    wpc = 8
+    segs: dict[int, dict[str, Any]] = {}
+    for cta in range(32):  # 8 concurrent places x 4 waves
+        t0 = (cta // 8) * 100_000
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": 90_000, "sm": 0,
+                "records": [(0, 1, 0), (90_000, 2 | END, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 32 * wpc, size_log2=6), wpc, plan)
+    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=1)
+    assert len(panels) == 3
+    pc, pd = panels[1], panels[2]
+    assert pc.folded is False and pc.panel_cta == int(pd.zoom_cta)
+    assert pc.cta_count == 4 and len(pc.rows) == wpc  # one chain CTA per wave
+    assert all(lbl.startswith(f"W{w:02d}") for w, lbl in enumerate(pc.rows))
+    assert f"serial chain through CTA {pc.panel_cta} (4 CTAs, {wpc} warps)" in pc.title
+    assert "of 32 on this SM" in pc.x_label and "not drawn" not in pc.x_label
+    assert "Lane" not in pc.title and "Slot" not in pc.title
+
+    bars = pc.bars[pc.bars["kind"] >= 0]
+    assert len(bars) == 4 * wpc
+    assert float(bars["start"].min()) == 0.0 and float(bars["end"].max()) == 390.0
+    for wave in range(4):
+        wb = bars[np.isclose(bars["start"], wave * 100.0, atol=1e-6, rtol=0)]
+        assert len(wb) == wpc
+        assert all(float(b["end"]) == pytest.approx(wave * 100.0 + 90.0, abs=1e-6) for b in wb)
+    for r in range(wpc):  # zero overlap along each warp row
+        rb = bars[bars["row"] == r]
+        rb = rb[np.argsort(rb["start"])]
+        assert (rb["start"][1:] >= rb["end"][:-1] - 1e-9).all()
+
+    meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "serial_chain_on_sm"
+    assert meta["panel_c"]["cta_count"] == 4 and meta["panel_c"]["cta"] == int(pd.zoom_cta)
+    assert pd.cta_count == 1 and len(pd.rows) == wpc
+    info = figure._draw(panels, tl, probe, None, tmp_path / "wide_chain.png")
+    assert info["min_ytick_gap_px"] >= 2.0 and info["min_x0"] >= 2.0
+
+
+def test_panel_c_serial_chain_presorts_once_and_gap_fills_without_blanks():
+    """P2.1: the chain backbone is the representative's whole place chain, other-place CTAs
+    that fit an uncovered gap are filled earliest-first (candidates sorted once, not per gap),
+    a CTA spanning the chain is never forced in, and the result stays non-overlapping/sorted."""
+    from weaveprof.export import CTA
+
+    # rep CTA 10 (place 0) chain = {10:[0,50), 11:[150,200)}; gap [50,150) is exactly filled by
+    # place-1 CTA 12:[50,150); place-2 CTA 13:[0,200) spans the chain and must stay excluded.
+    on_sm = np.array(
+        [
+            (10, 0, 0.0, 50_000.0),
+            (11, 0, 150_000.0, 200_000.0),
+            (12, 0, 50_000.0, 150_000.0),
+            (13, 0, 0.0, 200_000.0),
+        ],
+        dtype=CTA,
+    )
+    place = np.array([0, 0, 1, 2])
+    chosen = figure._panel_c_serial_chain(on_sm, place, 10, (0.0, 200.0))
+    assert [int(on_sm["cta"][i]) for i in chosen] == [10, 12, 11]
+    ivs = [(float(on_sm["start"][i]) / 1e3, float(on_sm["end"][i]) / 1e3) for i in chosen]
+    assert ivs == sorted(ivs)
+    assert all(ivs[k][1] <= ivs[k + 1][0] + 1e-9 for k in range(len(ivs) - 1))
+    assert ivs[0][0] == 0.0 and ivs[-1][1] == 200.0  # whole window covered, no blank
+
+    # Two disjoint gaps filled by two different later-starting candidates (monotone pointer must
+    # not discard a candidate that only fits a later gap).
+    on_sm2 = np.array(
+        [
+            (20, 0, 0.0, 50_000.0),
+            (21, 0, 150_000.0, 200_000.0),
+            (22, 0, 250_000.0, 300_000.0),
+            (23, 0, 200_000.0, 250_000.0),
+            (24, 0, 60_000.0, 140_000.0),
+        ],
+        dtype=CTA,
+    )
+    place2 = np.array([0, 0, 0, 1, 1])
+    chosen2 = figure._panel_c_serial_chain(on_sm2, place2, 20, (0.0, 300.0))
+    assert [int(on_sm2["cta"][i]) for i in chosen2] == [20, 24, 21, 23, 22]
+
+
+def test_panel_c_shared_row_groups_metadata_recovers_every_cta_id():
+    """P2.2: abbreviated shared-row labels (CTA 0+ · W00) must be losslessly recoverable from
+    meta['panel_c']['groups'] — the full ordered CTA ID list of each concurrent group."""
+    wpc = 4
+    spec = [(0, 100_000), (0, 100_000), (100_000, 100_000), (100_000, 100_000)]
+    segs: dict[int, Any] = {}
+    for cta, (t0, dur) in enumerate(spec):
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0,
+                "records": [(0, A, 0), (dur, A_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 4 * wpc, size_log2=6), wpc, PLAN)
+    panels = figure.layout(tl, PROBE, Selection((0,), (0,)), sm_count=1)
+    pc = panels[1]
+    assert pc.panel_cta is None and pc.cta_count == 4 and pc.n_slots == 2
+    assert pc.rows[0].startswith("CTA 0+") and pc.rows[wpc].startswith("CTA 1+")
+    meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "all_ctas_on_sm"
+    assert meta["panel_c"]["groups"] == [[0, 2], [1, 3]]
+    assert sorted(c for g in meta["panel_c"]["groups"] for c in g) == [0, 1, 2, 3]
+
+
+def test_panel_c_serial_chain_labels_use_platform_unit_and_lane_terms():
+    """P2.3: the serial-chain title/x-label/y-label must honour unit_name / lane_group_name
+    (no hardcoded SM / warps / all-SM waterfall), while the defaults stay SM / warp."""
+    wpc = 8
+    segs: dict[int, Any] = {}
+    for cta in range(32):  # 8 concurrent places x 4 back-to-back waves -> serial chain, no omission
+        t0 = (cta // 8) * 100_000
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": 90_000, "sm": 0,
+                "records": [(0, A, 0), (90_000, A_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 32 * wpc, size_log2=6), wpc, PLAN)
+    sel = Selection((0,), (0,))
+    pc = figure.layout(tl, PROBE, sel, sm_count=1, unit_name="CU", lane_group_name="wavefront")[1]
+    assert pc.panel_cta is not None  # extreme-concurrency serial chain
+    assert "CU 0" in pc.title and "SM " not in pc.title
+    assert f"{wpc} wavefronts" in pc.title and "warps" not in pc.title
+    assert pc.y_label == "CU 0 wavefront"
+    assert "on this CU" in pc.x_label and "on this SM" not in pc.x_label
+    assert "all-CU waterfall" in pc.x_label and "all-SM waterfall" not in pc.x_label
+
+    pd_default = figure.layout(tl, PROBE, sel, sm_count=1)[1]
+    assert "SM 0" in pd_default.title and f"{wpc} warps" in pd_default.title
+    assert pd_default.y_label == "SM 0 warp"
+    assert "on this SM" in pd_default.x_label and "all-SM waterfall" in pd_default.x_label
+
+
+def test_panel_c_folded_rows_use_platform_unit_and_lane_terms():
+    """The folded per-CTA staircase must honour unit_name / lane_group_name like every other
+    Panel C regime (no hardcoded SM / warps), while the defaults stay SM / warp."""
+    wpc = 8
+    segs: dict[int, Any] = {}
+    for cta in range(4):  # 4 genuinely concurrent CTAs x 8 warps = 32 > 24 -> folded
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": 0, "c0": 0, "rate": 1.0, "end": 100_000, "sm": 0,
+                "records": [(0, A, 0), (100_000, A_, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 4 * wpc, size_log2=6), wpc, PLAN)
+    sel = Selection((0,), (0,))
+    pc = figure.layout(tl, PROBE, sel, sm_count=1, unit_name="CU", lane_group_name="wavefront")[1]
+    assert pc.folded is True and pc.folded_mode == "per_cta"
+    assert pc.y_label == "CU 0 CTA"
+    assert "CU 0" in pc.title and "SM " not in pc.title
+    assert f"{wpc} wavefronts folded" in pc.title and "warps" not in pc.title
+    pd_default = figure.layout(tl, PROBE, sel, sm_count=1)[1]
+    assert pd_default.y_label == "SM 0 CTA"
+    assert f"{wpc} warps folded" in pd_default.title
+
+
 def test_dense_row_ribbon_conserves_pixels_in_the_exported_png(tmp_path):
     """P2.4: at a non-integer exported row-bar height, a ~1 px minority stage must still be
     visible in the final PNG and every ribbon column must keep all of its pixels (no conservation
@@ -4483,6 +4789,67 @@ def test_dense_row_ribbon_conserves_pixels_in_the_exported_png(tmp_path):
     assert float(painted.all(axis=0).mean()) >= 0.99  # every column keeps all its pixels
     sliver_px = int(np.all(crop.astype(int) == rgbs[1], axis=2).sum())
     assert sliver_px > 0  # the ~1 px minority stage survives into the exported PNG
+
+
+def test_panel_c_serial_waves_and_persistent_single_cta_keep_full_coverage():
+    """places <= 1 keeps every serial CTA on the real warp rows (visible inter-CTA gaps,
+    full 0..T_end coverage), and a persistent single-CTA core is unchanged."""
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "serial_or_persistent",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [{"name": "compute", "file": "k.cu", "lines": [1, 4], "role": "gemm"}],
+        }
+    )
+    plan = InjectionPlan(
+        "cu",
+        (
+            ProbeSite(
+                1, "k.cu", 1, True, (Mark(SiteKind.REGION_BEGIN, "/regions/0", ""),), None, ()
+            ),
+            ProbeSite(
+                2, "k.cu", 4, False, (Mark(SiteKind.REGION_END, "/regions/0", ""),), None, ()
+            ),
+        ),
+        (),
+        {},
+    )
+    wpc = 4
+    segs: dict[int, dict[str, Any]] = {}
+    for cta in range(5):
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": cta * 100_000, "c0": 0, "rate": 1.0, "end": 80_000, "sm": 0,
+                "records": [(0, 1, 0), (80_000, 2 | END, 0)],
+            }
+    tl = decode.timeline_of(make(segs, 5 * wpc, size_log2=6), wpc, plan)
+    pc = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc.folded is False and pc.panel_cta is None and pc.cta_count == 5
+    assert len(pc.rows) == wpc and pc.rows[0].startswith("W00")
+    assert "(C) SM 0 — 5 CTAs, 4 warps" in pc.title
+    bars = pc.bars[pc.bars["kind"] >= 0]
+    assert len(bars) == 5 * wpc
+    assert float(bars["start"].min()) == 0.0 and float(bars["end"].max()) == 480.0
+    row0 = bars[bars["row"] == 0]
+    row0 = row0[np.argsort(row0["start"])]
+    assert np.allclose(row0["start"][1:] - row0["end"][:-1], 20.0, atol=1e-6)
+    meta = figure._build_figure_metadata([pc], Selection((0,), (0,)))
+    assert meta["panel_c"]["scope"] == "all_ctas_on_sm" and meta["panel_c"]["cta_count"] == 5
+
+    # Persistent single CTA: identical to the historical single-CTA view.
+    segs_p = {
+        w: {"t0": 0, "c0": 0, "rate": 1.0, "end": 500_000, "sm": 0,
+            "records": [(0, 1, 0), (500_000, 2 | END, 0)]}
+        for w in range(wpc)
+    }
+    tl_p = decode.timeline_of(make(segs_p, wpc, size_log2=6), wpc, plan)
+    panels_p = figure.layout(tl_p, probe, Selection((0,), (0,)), sm_count=1)
+    pc_p = panels_p[1]
+    assert pc_p.folded is False and pc_p.panel_cta is None and pc_p.cta_count == 1
+    assert len(pc_p.rows) == wpc
+    assert "(C) SM 0 · CTA 0 — 4 warps" in pc_p.title
+    meta_p = figure._build_figure_metadata(panels_p, Selection((0,), (0,)))
+    assert meta_p["panel_c"]["scope"] == "single_cta"
 
 
 def test_panel_b_draws_per_sm_white_row_separators_for_148_sms(tmp_path):
