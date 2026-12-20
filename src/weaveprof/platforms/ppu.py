@@ -15,11 +15,12 @@ from pathlib import Path
 
 import numpy as np
 
-from weaveprof.model import Op
-from weaveprof.platforms.base import Platform
+from weaveprof.model import HardwareData, Op
+from weaveprof.platforms.base import Platform, TimerCalibration
 from weaveprof.platforms.nvidia import (
     ASK_TIMEOUT_S,
     NSYS_ENV,
+    _uuid,
 )
 
 MODEL = "ZW-M890P"
@@ -447,3 +448,334 @@ def _dispatch_offset(
     if len(offsets) != 1:
         raise ValueError(f"dispatch time offsets disagree: {sorted(offsets)}")
     return offsets.pop()
+
+
+def _hardware(
+    report: Path, database: Path, platform: Platform,
+    devices: Sequence[tuple[int, str]], frequency_hz: int | None,
+    targets: Sequence[tuple[int, int]] = (),
+    require_targets: bool = False,
+) -> HardwareData | None:
+    rows = _stats_csv(report, "metrics", METRIC_REPORT)
+    if not rows:
+        return None
+    kern = _stats_csv(report, "kernels", KERNEL_REPORT)
+    if not kern:
+        return None
+    offset = _dispatch_offset(database, kern, devices, targets, require_targets)
+    frequency_metrics = {
+        metric for curve in platform.curves if curve.unit == "mhz" for metric in curve.metrics
+    }
+    fractions = {
+        metric for curve in platform.curves if curve.unit == "pct" and curve.scale == 100.0
+        for metric in curve.metrics
+    }
+    explicit = platform.metric_set == "none"
+    requested = {metric for curve in platform.curves for metric in curve.metrics}
+    by_device: dict[int, dict[int, dict[str, float]]] = {}
+    for row in rows:
+        try:
+            index = int(row["Device ID"])
+            at = int(row["Start (ns)"]) + offset
+            value, column_unit = _metric_value(row)
+            name = row["Name"]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if name not in requested:
+            continue
+        if name in fractions and not 0.0 <= value <= 1.0:
+            raise ValueError(f"{name} outside the declared [0, 1] range: {value}")
+        if name in frequency_metrics:
+            value *= _frequency_scale_to_mhz(row, name, column_unit)
+        by_device.setdefault(index, {}).setdefault(at, {})[name] = value
+    dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
+    samples: dict[int, np.ndarray] = {}
+    for index, _ in devices:
+        table_rows = by_device.get(index, {})
+        times = sorted(table_rows)
+        table = np.empty(len(times), dtype)
+        table["time"] = times
+        for curve in platform.curves:
+            table[curve.name] = np.nan
+            for i, at in enumerate(times):
+                held = table_rows[at]
+                if all(m in held for m in curve.metrics):
+                    table[curve.name][i] = sum(held[m] for m in curve.metrics) * curve.scale
+            # The explicit PM group is sampled atomically. A finite counter at a
+            # different timestamp cannot supply a missing value inside the launch.
+            if explicit and (not len(table) or not np.isfinite(table[curve.name]).all()):
+                raise ValueError(
+                    f"PPU counter collection incomplete on device {index}: {curve.name}"
+                )
+        samples[index] = table
+    missing = tuple(
+        c.name for c in platform.curves
+        if any(not len(samples[i]) or bool(np.isnan(samples[i][c.name]).all()) for i, _ in devices)
+    )
+    actual = (frequency_hz if isinstance(frequency_hz, int) and frequency_hz > 0
+              else platform.metric_frequency_hz)
+    description = "PM counters" if explicit else platform.metric_set
+    return HardwareData(
+        f"asight device metrics {description}, requested {actual} Hz",
+        actual, samples, {i: _uuid(u) for i, u in devices}, missing,
+    )
+
+
+_CALIBRATION_ROUNDS = 16
+
+
+def _pingpong_offset(
+    rounds: Sequence[tuple[int, int, int]], timer_hz: int
+) -> tuple[int, int] | None:
+    """`(offset[1], uncertainty_ns)` from the handshake's raw wall-timer tick triples.
+
+    Each round is `(t0_a, t1, t0_b)`: domain 0 reads before sending and after receiving,
+    domain 1 reads in between. The two clocks are NOT comparable as they stand -- domain
+    1's timer reads `d` ticks off domain 0's -- so causality constrains the offset, not
+    the raw readings: `a_i <= t_i - d <= b_i`, i.e. `t_i - b_i <= d <= t_i - a_i`. A round
+    is usable when its own readings are ordered (`b_i >= a_i`); a legal offset may sit
+    far outside `[a_i, b_i]` (a one-way handshake delay smaller than the offset).
+
+    The offset must satisfy EVERY round at once, so the feasible intervals are
+    intersected: `lower = max(t_i - b_i)`, `upper = min(t_i - a_i)`. An empty intersection
+    (`lower > upper`) means the rounds contradict each other -- drift, or an offset that
+    is not constant -- and the calibration is refused. Otherwise the midpoint
+    `(lower + upper) // 2` is the offset and `max(offset - lower, upper - offset)` its
+    error in ticks, converted to ns at the wall timer's tick rate and rounded UP.
+    None when no rounds were given, a reading is not an integer tick count, a round's own
+    readings are unordered, or the intersection is empty -- never a guess.
+    """
+    if not len(rounds):
+        return None
+    lower: int | None = None
+    upper: int | None = None
+    for triple in rounds:
+        if len(triple) != 3 or not all(
+            isinstance(v, int) and not isinstance(v, bool) for v in triple
+        ):
+            return None
+        a, t, b = triple
+        if b < a:
+            return None
+        lo, hi = t - b, t - a
+        lower = lo if lower is None else max(lower, lo)
+        upper = hi if upper is None else min(upper, hi)
+    if lower is None or upper is None or lower > upper:
+        return None
+    offset = (lower + upper) // 2
+    uncertainty_ticks = max(offset - lower, upper - offset)
+    uncertainty_ns = (uncertainty_ticks * 1_000_000_000 + timer_hz - 1) // timer_hz
+    return offset, uncertainty_ns
+
+
+def _card_calibration(
+    stdout: str, platform: Platform, units0: Sequence[int], units1: Sequence[int], uuid: str
+) -> TimerCalibration | None:
+    """One card's measurement from its own probe run, or None when that run says nothing
+    usable: a FAULT, a missing representative, the wrong number of rounds, a representative
+    outside its domain, rounds whose feasible intervals do not intersect, or a probe that
+    does not self-report the SAME physical UUID it was meant to measure. The UUID closes
+    the identity loop (`expected == probe_reported`): a missing or mismatched self-report
+    refuses this card's calibration rather than attributing a measurement to the wrong card."""
+    try:
+        parsed = _parse_probe(stdout)
+    except ValueError:
+        return None
+    if parsed is None:
+        return None
+    rounds, smids, reported = parsed
+    if reported is None or not _uuid(uuid) or _uuid(reported) != _uuid(uuid):
+        return None
+    if (
+        len(rounds) != _CALIBRATION_ROUNDS
+        or smids[0] not in units0 or smids[1] not in units1
+    ):
+        return None
+    measured = _pingpong_offset(rounds, platform.timer_hz)
+    if measured is None:
+        return None
+    offset, uncertainty_ns = measured
+    return TimerCalibration(
+        {0: 0, 1: offset}, uncertainty_ns,
+        f"atomic ping-pong handshake, {_CALIBRATION_ROUNDS} rounds, feasible-interval "
+        f"midpoint (SM {smids[0]} <-> SM {smids[1]}) on GPU {uuid}",
+        representative_units=(smids[0], smids[1]),
+    )
+
+
+def _parse_probe(
+    text: str,
+) -> tuple[list[tuple[int, int, int]], tuple[int, int], str | None] | None:
+    """The probe's `UUID x`, `SM a b` and `ROUND t0_a t1 t0_b` lines; None on a FAULT or no
+    SM line. The UUID is the device's own runtime self-report, or None when the probe never
+    prints one (a legacy or silent probe whose card identity is then unproven)."""
+    rounds: list[tuple[int, int, int]] = []
+    smids: tuple[int, int] | None = None
+    uuid: str | None = None
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "FAULT":
+            return None
+        if parts[0] == "UUID" and len(parts) == 2:
+            uuid = parts[1]
+        elif parts[0] == "SM" and len(parts) == 3:
+            smids = (int(parts[1]), int(parts[2]))
+        elif parts[0] == "ROUND" and len(parts) == 4:
+            rounds.append((int(parts[1]), int(parts[2]), int(parts[3])))
+    if smids is None:
+        return None
+    return rounds, smids, uuid
+
+
+# The cross-domain calibration microkernel. One thread per CTA; each CTA reads its SM id
+# and the first CTA of each domain (elected by atomicCAS) becomes that domain's
+# representative. The two exchange ROUNDS handshakes through a global flag: domain 0
+# reads its wall timer before sending and after the reply arrives, domain 1 reads it
+# between. Every spin is bounded so a missing representative faults instead of hanging.
+# The wall timer read is the same one the recorder's anchors use (%globaltimer), so the
+# measured offset is in the anchors' own ticks.
+#
+# The flag carries a MONOTONIC round tag, never a recycled state: round r is announced
+# with `2*r+1` and answered with `2*r+2`, so the sequence is 1,2,3,4,... and the value 0
+# exists only before the first request. A three-state handshake that returns to 0 between
+# rounds loses a round deterministically: domain 0 can write 0 and then the next round's
+# 1 before domain 1 ever observed the 0, and domain 1 then waits for a state that already
+# came and went until it faults. Every read and write of the flag is atomic, and each
+# side fences system-wide before publishing (release) and after observing (acquire), so
+# the wall-timer readings written to `out` are visible to the other domain and the host.
+_CALIBRATION_PROBE = r"""
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cuda_runtime.h>
+
+#define ROUNDS 16
+
+__device__ __forceinline__ uint64_t wall_ticks() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ uint64_t cycles() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%clock64;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ int in_units(uint32_t sm, const uint32_t* units, int n) {
+    for (int i = 0; i < n; ++i) if (units[i] == sm) return 1;
+    return 0;
+}
+
+/* Acquire: spin on an atomic read until the wanted round tag is published, then fence
+ * so everything the other domain wrote before its release is visible here. */
+__device__ __forceinline__ int wait_flag(int* flag, int want, int* fault) {
+    uint64_t start = cycles();
+    while (atomicAdd(flag, 0) != want) {
+        if (cycles() - start > (1ULL << 31)) { *fault = 1; return 0; }
+    }
+    __threadfence_system();
+    return 1;
+}
+
+/* Release: publish this round's tag only after the readings it stands for are visible. */
+__device__ __forceinline__ void post_flag(int* flag, int tag) {
+    __threadfence_system();
+    atomicExch(flag, tag);
+}
+
+__global__ void pingpong(const uint32_t* u0, int n0, const uint32_t* u1, int n1,
+                         int* elect, unsigned long long* out, int* fault) {
+    uint32_t sm;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+    int side = in_units(sm, u0, n0) ? 0 : in_units(sm, u1, n1) ? 1 : -1;
+    if (side < 0) return;
+    if (atomicCAS(&elect[side], 0, 1) != 0) return;
+    out[3 * ROUNDS + side] = sm;
+    int* flag = &elect[2];
+    if (side == 0) {
+        for (int r = 0; r < ROUNDS; ++r) {
+            uint64_t a = wall_ticks();
+            out[3 * r] = a;
+            post_flag(flag, 2 * r + 1);          /* request of round r */
+            if (!wait_flag(flag, 2 * r + 2, fault)) return;   /* reply of round r */
+            uint64_t b = wall_ticks();
+            out[3 * r + 2] = b;
+        }
+    } else {
+        for (int r = 0; r < ROUNDS; ++r) {
+            if (!wait_flag(flag, 2 * r + 1, fault)) return;
+            out[3 * r + 1] = wall_ticks();
+            post_flag(flag, 2 * r + 2);
+        }
+    }
+    __threadfence_system();
+}
+
+static int fault(const char* what) { printf("FAULT %s\n", what); return 1; }
+
+#define CK(x) do { cudaError_t e = (x); \
+    if (e != cudaSuccess) return fault(cudaGetErrorString(e)); } while (0)
+
+static int parse_units(const char* text, uint32_t* units, int cap) {
+    int n = 0;
+    while (*text && n < cap) {
+        char* end;
+        long v = strtol(text, &end, 10);
+        if (end == text || v < 0) return -1;
+        units[n++] = (uint32_t)v;
+        text = end;
+        while (*text == ' ') ++text;
+        if (*text == ',') ++text;
+        else if (*text) return -1;
+    }
+    return n;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) return fault("usage: probe <units0-csv> <units1-csv>");
+    uint32_t u0[4096], u1[4096];
+    int n0 = parse_units(argv[1], u0, 4096), n1 = parse_units(argv[2], u1, 4096);
+    if (n0 <= 0 || n1 <= 0) return fault("bad unit lists");
+    int *elect, *fault_d;
+    unsigned long long* out;
+    uint32_t *d0, *d1;
+    CK(cudaMalloc(&elect, 3 * sizeof(int)));
+    CK(cudaMalloc(&fault_d, sizeof(int)));
+    CK(cudaMalloc(&out, (3 * ROUNDS + 2) * sizeof(unsigned long long)));
+    CK(cudaMalloc(&d0, n0 * sizeof(uint32_t)));
+    CK(cudaMalloc(&d1, n1 * sizeof(uint32_t)));
+    CK(cudaMemset(elect, 0, 3 * sizeof(int)));
+    CK(cudaMemset(fault_d, 0, sizeof(int)));
+    CK(cudaMemcpy(d0, u0, n0 * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d1, u1, n1 * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    pingpong<<<8 * (n0 + n1), 1>>>(d0, n0, d1, n1, elect, out, fault_d);
+    CK(cudaDeviceSynchronize());
+    int h_elect[3], h_fault = 0;
+    unsigned long long h_out[3 * ROUNDS + 2];
+    CK(cudaMemcpy(h_elect, elect, sizeof h_elect, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&h_fault, fault_d, sizeof h_fault, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_out, out, sizeof h_out, cudaMemcpyDeviceToHost));
+    if (h_fault || h_elect[0] != 1 || h_elect[1] != 1)
+        return fault("no representative on both domains");
+    /* Self-report the physical UUID of the device this probe actually ran on (the
+     * visibility restriction makes it the current device), so the caller can prove the
+     * measurement belongs to the card it was meant for -- expected == reported. */
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    cudaDeviceProp prop;
+    CK(cudaGetDeviceProperties(&prop, dev));
+    char uuid[33];
+    for (int i = 0; i < 16; ++i)
+        snprintf(uuid + 2 * i, 3, "%02x", (unsigned char)prop.uuid.bytes[i]);
+    uuid[32] = '\0';
+    printf("UUID %s\n", uuid);
+    printf("SM %llu %llu\n", h_out[3 * ROUNDS], h_out[3 * ROUNDS + 1]);
+    for (int r = 0; r < ROUNDS; ++r)
+        printf("ROUND %llu %llu %llu\n", h_out[3 * r], h_out[3 * r + 1], h_out[3 * r + 2]);
+    return 0;
+}
+"""
