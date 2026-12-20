@@ -23,8 +23,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from weaveprof.formats.probe import ProbeSpec, expand_warp_roles, resolve_warp_roles
-from weaveprof.model import RATE_OTHERS, Timeline, bimodal_empty_stats, warp_anchor_sets
+from weaveprof.engine.formats.probe import ProbeSpec, expand_warp_roles, resolve_warp_roles
+from weaveprof.engine.model import RATE_OTHERS, Timeline, bimodal_empty_stats, warp_anchor_sets
 
 
 @dataclass(frozen=True)

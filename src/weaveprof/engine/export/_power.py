@@ -12,16 +12,16 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.export._colors import (
+from weaveprof.engine.export._colors import (
     _FALLBACK_HEX,
     CLOCK_COLOR,
     POWER_COLOR,
 )
-from weaveprof.export._panel_b import (
+from weaveprof.engine.export._panel_b import (
     _draw_zoom_box,
     _eff_xlim,
 )
-from weaveprof.export._typography import (
+from weaveprof.engine.export._typography import (
     _COMPUTE_PREFIX_RE,
     _SCALE_MULT_RE,
     DPI,

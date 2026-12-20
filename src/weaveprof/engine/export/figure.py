@@ -33,191 +33,209 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.export import Selection, cta_spans
-from weaveprof.export._async import AsyncStrip as AsyncStrip
-from weaveprof.export._async import _analyze_async_ops as _analyze_async_ops
-from weaveprof.export._async import _async_op_name as _async_op_name
-from weaveprof.export._async import _async_wait_ops_by_warp as _async_wait_ops_by_warp
-from weaveprof.export._async import _AsyncAnalysis as _AsyncAnalysis
-from weaveprof.export._async import _compute_depth_segments as _compute_depth_segments
-from weaveprof.export._async import _dedup_times as _dedup_times
-from weaveprof.export._async import _is_explicit_idle as _is_explicit_idle
-from weaveprof.export._async import _merge_cta_depth_segments as _merge_cta_depth_segments
-from weaveprof.export._async import _merge_rail_spans as _merge_rail_spans
-from weaveprof.export._async import _merged_intervals_us as _merged_intervals_us
-from weaveprof.export._async import _PairedIssue as _PairedIssue
-from weaveprof.export._async import _reconstruct_async_strips as _reconstruct_async_strips
-from weaveprof.export._colors import _ASYNC_DEPTH_TABLE as _ASYNC_DEPTH_TABLE
-from weaveprof.export._colors import _CATEGORY_ALIASES as _CATEGORY_ALIASES
-from weaveprof.export._colors import _FALLBACK_HEX as _FALLBACK_HEX
-from weaveprof.export._colors import _NAME_FAMILY_RULES as _NAME_FAMILY_RULES
-from weaveprof.export._colors import _ROLE_FAMILY_RULES as _ROLE_FAMILY_RULES
-from weaveprof.export._colors import _SEMANTIC_SHADES as _SEMANTIC_SHADES
+from weaveprof.engine.export import Selection, cta_spans
+from weaveprof.engine.export._async import AsyncStrip as AsyncStrip
+from weaveprof.engine.export._async import _analyze_async_ops as _analyze_async_ops
+from weaveprof.engine.export._async import _async_op_name as _async_op_name
+from weaveprof.engine.export._async import _async_wait_ops_by_warp as _async_wait_ops_by_warp
+from weaveprof.engine.export._async import _AsyncAnalysis as _AsyncAnalysis
+from weaveprof.engine.export._async import _compute_depth_segments as _compute_depth_segments
+from weaveprof.engine.export._async import _dedup_times as _dedup_times
+from weaveprof.engine.export._async import _is_explicit_idle as _is_explicit_idle
+from weaveprof.engine.export._async import _merge_cta_depth_segments as _merge_cta_depth_segments
+from weaveprof.engine.export._async import _merge_rail_spans as _merge_rail_spans
+from weaveprof.engine.export._async import _merged_intervals_us as _merged_intervals_us
+from weaveprof.engine.export._async import _PairedIssue as _PairedIssue
+from weaveprof.engine.export._async import _reconstruct_async_strips as _reconstruct_async_strips
+from weaveprof.engine.export._colors import _ASYNC_DEPTH_TABLE as _ASYNC_DEPTH_TABLE
+from weaveprof.engine.export._colors import _CATEGORY_ALIASES as _CATEGORY_ALIASES
+from weaveprof.engine.export._colors import _FALLBACK_HEX as _FALLBACK_HEX
+from weaveprof.engine.export._colors import _NAME_FAMILY_RULES as _NAME_FAMILY_RULES
+from weaveprof.engine.export._colors import _ROLE_FAMILY_RULES as _ROLE_FAMILY_RULES
+from weaveprof.engine.export._colors import _SEMANTIC_SHADES as _SEMANTIC_SHADES
 
 # Re-exported so `figure.<name>` keeps working for callers and tests.
-from weaveprof.export._colors import ASYNC_DEPTH_STOPS as ASYNC_DEPTH_STOPS
-from weaveprof.export._colors import ASYNC_PIN_COLOR as ASYNC_PIN_COLOR
-from weaveprof.export._colors import ASYNC_RAIL_BG as ASYNC_RAIL_BG
-from weaveprof.export._colors import ASYNC_RAIL_EDGE as ASYNC_RAIL_EDGE
-from weaveprof.export._colors import CLOCK_COLOR as CLOCK_COLOR
-from weaveprof.export._colors import PANEL_B_UNOBSERVED_RGB as PANEL_B_UNOBSERVED_RGB
-from weaveprof.export._colors import PANEL_B_WAIT_RGB as PANEL_B_WAIT_RGB
-from weaveprof.export._colors import POWER_COLOR as POWER_COLOR
-from weaveprof.export._colors import UNOBSERVED_BG as UNOBSERVED_BG
-from weaveprof.export._colors import ZOOM_ACCENT as ZOOM_ACCENT
-from weaveprof.export._colors import ZOOM_FILL as ZOOM_FILL
-from weaveprof.export._colors import _colours as _colours
-from weaveprof.export._colors import _depth_color as _depth_color
-from weaveprof.export._colors import _has_neighbor_clash as _has_neighbor_clash
-from weaveprof.export._colors import _hex_to_rgb_f as _hex_to_rgb_f
-from weaveprof.export._colors import _hex_to_rgb_u8 as _hex_to_rgb_u8
-from weaveprof.export._colors import _hue_deg as _hue_deg
-from weaveprof.export._colors import _hue_dist_deg as _hue_dist_deg
-from weaveprof.export._colors import _is_non_grey_rgb as _is_non_grey_rgb
-from weaveprof.export._colors import _lab_delta_e as _lab_delta_e
-from weaveprof.export._colors import _region_colours as _region_colours
-from weaveprof.export._colors import _region_family as _region_family
-from weaveprof.export._colors import _region_hex_colours as _region_hex_colours
-from weaveprof.export._colors import _rgb_f_to_hex as _rgb_f_to_hex
-from weaveprof.export._colors import _srgb_to_lab as _srgb_to_lab
-from weaveprof.export._colors import _synth_non_grey_hex as _synth_non_grey_hex
-from weaveprof.export._colors import _tokenize_ident as _tokenize_ident
-from weaveprof.export._colors import _wait_hsl_neighbors as _wait_hsl_neighbors
-from weaveprof.export._panel_b import _FOLDED_CTA_BATCH as _FOLDED_CTA_BATCH
-from weaveprof.export._panel_b import _STAGE_PRIORITY as _STAGE_PRIORITY
-from weaveprof.export._panel_b import BAR as BAR
-from weaveprof.export._panel_b import PANEL_B_COARSE_BINS as PANEL_B_COARSE_BINS
-from weaveprof.export._panel_b import PANEL_B_FLICKER_THRESHOLD as PANEL_B_FLICKER_THRESHOLD
-from weaveprof.export._panel_b import PANEL_B_IMG_W as PANEL_B_IMG_W
-from weaveprof.export._panel_b import PANEL_B_MAX_SUBLANES as PANEL_B_MAX_SUBLANES
-from weaveprof.export._panel_b import PANEL_B_WAIT_DOM_RATIO as PANEL_B_WAIT_DOM_RATIO
-from weaveprof.export._panel_b import PANEL_C_DENSE_BINS as PANEL_C_DENSE_BINS
-from weaveprof.export._panel_b import PANEL_C_DENSE_MAX_MED_PX as PANEL_C_DENSE_MAX_MED_PX
-from weaveprof.export._panel_b import PANEL_C_DENSE_MIN_BARS as PANEL_C_DENSE_MIN_BARS
-from weaveprof.export._panel_b import PANEL_C_FOLD_THRESHOLD as PANEL_C_FOLD_THRESHOLD
-from weaveprof.export._panel_b import PANEL_C_PER_CTA_MAX as PANEL_C_PER_CTA_MAX
-from weaveprof.export._panel_b import TICK as TICK
-from weaveprof.export._panel_b import WAIT as WAIT
-from weaveprof.export._panel_b import GpuOverviewRow as GpuOverviewRow
-from weaveprof.export._panel_b import MultiGpuOverview as MultiGpuOverview
-from weaveprof.export._panel_b import Panel as Panel
-from weaveprof.export._panel_b import _accumulate_intervals as _accumulate_intervals
-from weaveprof.export._panel_b import (
+from weaveprof.engine.export._colors import ASYNC_DEPTH_STOPS as ASYNC_DEPTH_STOPS
+from weaveprof.engine.export._colors import ASYNC_PIN_COLOR as ASYNC_PIN_COLOR
+from weaveprof.engine.export._colors import ASYNC_RAIL_BG as ASYNC_RAIL_BG
+from weaveprof.engine.export._colors import ASYNC_RAIL_EDGE as ASYNC_RAIL_EDGE
+from weaveprof.engine.export._colors import CLOCK_COLOR as CLOCK_COLOR
+from weaveprof.engine.export._colors import PANEL_B_UNOBSERVED_RGB as PANEL_B_UNOBSERVED_RGB
+from weaveprof.engine.export._colors import PANEL_B_WAIT_RGB as PANEL_B_WAIT_RGB
+from weaveprof.engine.export._colors import POWER_COLOR as POWER_COLOR
+from weaveprof.engine.export._colors import UNOBSERVED_BG as UNOBSERVED_BG
+from weaveprof.engine.export._colors import ZOOM_ACCENT as ZOOM_ACCENT
+from weaveprof.engine.export._colors import ZOOM_FILL as ZOOM_FILL
+from weaveprof.engine.export._colors import _colours as _colours
+from weaveprof.engine.export._colors import _depth_color as _depth_color
+from weaveprof.engine.export._colors import _has_neighbor_clash as _has_neighbor_clash
+from weaveprof.engine.export._colors import _hex_to_rgb_f as _hex_to_rgb_f
+from weaveprof.engine.export._colors import _hex_to_rgb_u8 as _hex_to_rgb_u8
+from weaveprof.engine.export._colors import _hue_deg as _hue_deg
+from weaveprof.engine.export._colors import _hue_dist_deg as _hue_dist_deg
+from weaveprof.engine.export._colors import _is_non_grey_rgb as _is_non_grey_rgb
+from weaveprof.engine.export._colors import _lab_delta_e as _lab_delta_e
+from weaveprof.engine.export._colors import _region_colours as _region_colours
+from weaveprof.engine.export._colors import _region_family as _region_family
+from weaveprof.engine.export._colors import _region_hex_colours as _region_hex_colours
+from weaveprof.engine.export._colors import _rgb_f_to_hex as _rgb_f_to_hex
+from weaveprof.engine.export._colors import _srgb_to_lab as _srgb_to_lab
+from weaveprof.engine.export._colors import _synth_non_grey_hex as _synth_non_grey_hex
+from weaveprof.engine.export._colors import _tokenize_ident as _tokenize_ident
+from weaveprof.engine.export._colors import _wait_hsl_neighbors as _wait_hsl_neighbors
+from weaveprof.engine.export._panel_b import _FOLDED_CTA_BATCH as _FOLDED_CTA_BATCH
+from weaveprof.engine.export._panel_b import _STAGE_PRIORITY as _STAGE_PRIORITY
+from weaveprof.engine.export._panel_b import BAR as BAR
+from weaveprof.engine.export._panel_b import PANEL_B_COARSE_BINS as PANEL_B_COARSE_BINS
+from weaveprof.engine.export._panel_b import PANEL_B_FLICKER_THRESHOLD as PANEL_B_FLICKER_THRESHOLD
+from weaveprof.engine.export._panel_b import PANEL_B_IMG_W as PANEL_B_IMG_W
+from weaveprof.engine.export._panel_b import PANEL_B_MAX_SUBLANES as PANEL_B_MAX_SUBLANES
+from weaveprof.engine.export._panel_b import PANEL_B_WAIT_DOM_RATIO as PANEL_B_WAIT_DOM_RATIO
+from weaveprof.engine.export._panel_b import PANEL_C_DENSE_BINS as PANEL_C_DENSE_BINS
+from weaveprof.engine.export._panel_b import PANEL_C_DENSE_MAX_MED_PX as PANEL_C_DENSE_MAX_MED_PX
+from weaveprof.engine.export._panel_b import PANEL_C_DENSE_MIN_BARS as PANEL_C_DENSE_MIN_BARS
+from weaveprof.engine.export._panel_b import PANEL_C_FOLD_THRESHOLD as PANEL_C_FOLD_THRESHOLD
+from weaveprof.engine.export._panel_b import PANEL_C_PER_CTA_MAX as PANEL_C_PER_CTA_MAX
+from weaveprof.engine.export._panel_b import TICK as TICK
+from weaveprof.engine.export._panel_b import WAIT as WAIT
+from weaveprof.engine.export._panel_b import GpuOverviewRow as GpuOverviewRow
+from weaveprof.engine.export._panel_b import MultiGpuOverview as MultiGpuOverview
+from weaveprof.engine.export._panel_b import Panel as Panel
+from weaveprof.engine.export._panel_b import _accumulate_intervals as _accumulate_intervals
+from weaveprof.engine.export._panel_b import (
     _aggregate_dense_row_bars as _aggregate_dense_row_bars,
 )
-from weaveprof.export._panel_b import (
+from weaveprof.engine.export._panel_b import (
     _aggregate_dense_row_ribbon as _aggregate_dense_row_ribbon,
 )
-from weaveprof.export._panel_b import _aggregate_dominant_stages as _aggregate_dominant_stages
-from weaveprof.export._panel_b import _build_folded_cta_bars as _build_folded_cta_bars
-from weaveprof.export._panel_b import _build_panel_b_raster as _build_panel_b_raster
-from weaveprof.export._panel_b import _collector_gpu_offsets_us as _collector_gpu_offsets_us
-from weaveprof.export._panel_b import _compute_lane_weights as _compute_lane_weights
-from weaveprof.export._panel_b import _depth as _depth
-from weaveprof.export._panel_b import _draw_multi_gpu_panel as _draw_multi_gpu_panel
-from weaveprof.export._panel_b import _draw_panel_b as _draw_panel_b
-from weaveprof.export._panel_b import _draw_zoom_box as _draw_zoom_box
-from weaveprof.export._panel_b import _eff_xlim as _eff_xlim
-from weaveprof.export._panel_b import _every_sm as _every_sm
-from weaveprof.export._panel_b import _exclusive_region_grid as _exclusive_region_grid
-from weaveprof.export._panel_b import _executions as _executions
-from weaveprof.export._panel_b import (
+from weaveprof.engine.export._panel_b import (
+    _aggregate_dominant_stages as _aggregate_dominant_stages,
+)
+from weaveprof.engine.export._panel_b import _build_folded_cta_bars as _build_folded_cta_bars
+from weaveprof.engine.export._panel_b import _build_panel_b_raster as _build_panel_b_raster
+from weaveprof.engine.export._panel_b import _collector_gpu_offsets_us as _collector_gpu_offsets_us
+from weaveprof.engine.export._panel_b import _compute_lane_weights as _compute_lane_weights
+from weaveprof.engine.export._panel_b import _depth as _depth
+from weaveprof.engine.export._panel_b import _draw_multi_gpu_panel as _draw_multi_gpu_panel
+from weaveprof.engine.export._panel_b import _draw_panel_b as _draw_panel_b
+from weaveprof.engine.export._panel_b import _draw_zoom_box as _draw_zoom_box
+from weaveprof.engine.export._panel_b import _eff_xlim as _eff_xlim
+from weaveprof.engine.export._panel_b import _every_sm as _every_sm
+from weaveprof.engine.export._panel_b import _exclusive_region_grid as _exclusive_region_grid
+from weaveprof.engine.export._panel_b import _executions as _executions
+from weaveprof.engine.export._panel_b import (
     _flatten_and_segment_row_bars as _flatten_and_segment_row_bars,
 )
-from weaveprof.export._panel_b import _gpu_sort_key as _gpu_sort_key
-from weaveprof.export._panel_b import _matches_kernel_name as _matches_kernel_name
-from weaveprof.export._panel_b import _no_ticks as _no_ticks
-from weaveprof.export._panel_b import _pack_iv_batch as _pack_iv_batch
-from weaveprof.export._panel_b import _panel_b_flicker_rate as _panel_b_flicker_rate
-from weaveprof.export._panel_b import _places as _places
-from weaveprof.export._panel_b import (
+from weaveprof.engine.export._panel_b import _gpu_sort_key as _gpu_sort_key
+from weaveprof.engine.export._panel_b import _matches_kernel_name as _matches_kernel_name
+from weaveprof.engine.export._panel_b import _no_ticks as _no_ticks
+from weaveprof.engine.export._panel_b import _pack_iv_batch as _pack_iv_batch
+from weaveprof.engine.export._panel_b import _panel_b_flicker_rate as _panel_b_flicker_rate
+from weaveprof.engine.export._panel_b import _places as _places
+from weaveprof.engine.export._panel_b import (
     _proportional_pixel_heights as _proportional_pixel_heights,
 )
-from weaveprof.export._panel_b import _ribbon_target_height_px as _ribbon_target_height_px
-from weaveprof.export._panel_b import _sm_cta_set as _sm_cta_set
-from weaveprof.export._panel_b import _smooth_panel_b_noisy_sms as _smooth_panel_b_noisy_sms
-from weaveprof.export._panel_b import _subtract_sorted_intervals as _subtract_sorted_intervals
-from weaveprof.export._panel_b import _sweep_sm_cta_peaks as _sweep_sm_cta_peaks
-from weaveprof.export._panel_b import _timeline_gpu_overview_stats as _timeline_gpu_overview_stats
-from weaveprof.export._panel_b import _timeline_gpu_segments as _timeline_gpu_segments
-from weaveprof.export._power import CLOCK_CURVE as CLOCK_CURVE
-from weaveprof.export._power import CLOCK_MAX_CURVE as CLOCK_MAX_CURVE
-from weaveprof.export._power import CLOCK_STRIP_H_IN as CLOCK_STRIP_H_IN
-from weaveprof.export._power import POWER_CURVE as POWER_CURVE
-from weaveprof.export._power import POWER_STRIP_H_IN as POWER_STRIP_H_IN
-from weaveprof.export._power import PlottedCurve as PlottedCurve
-from weaveprof.export._power import _bin_curve_for_display as _bin_curve_for_display
-from weaveprof.export._power import _curve_style as _curve_style
-from weaveprof.export._power import _draw_clock_strip as _draw_clock_strip
-from weaveprof.export._power import _draw_curves as _draw_curves
-from weaveprof.export._power import _draw_hw_summary_card as _draw_hw_summary_card
-from weaveprof.export._power import _draw_power_strip as _draw_power_strip
-from weaveprof.export._power import _draw_run_power_strip as _draw_run_power_strip
-from weaveprof.export._power import _normalize_curve_display as _normalize_curve_display
-from weaveprof.export._power import _prepare_clock_strip as _prepare_clock_strip
-from weaveprof.export._power import _prepare_hardware_curves as _prepare_hardware_curves
-from weaveprof.export._power import _prepare_power_card_item as _prepare_power_card_item
-from weaveprof.export._power import _prepare_power_strip as _prepare_power_strip
-from weaveprof.export._power import _prepare_run_power_strip as _prepare_run_power_strip
-from weaveprof.export._power import _pretty_curve_name as _pretty_curve_name
-from weaveprof.export._typography import _COMPUTE_PREFIX_RE as _COMPUTE_PREFIX_RE
-from weaveprof.export._typography import _LABEL_PREFIX_RE as _LABEL_PREFIX_RE
-from weaveprof.export._typography import _LAYOUT_DPI as _LAYOUT_DPI
-from weaveprof.export._typography import _LAYOUT_FIG_W as _LAYOUT_FIG_W
-from weaveprof.export._typography import _LEGEND_SHARE_EPS as _LEGEND_SHARE_EPS
-from weaveprof.export._typography import _SCALE_MULT_RE as _SCALE_MULT_RE
-from weaveprof.export._typography import _WARP_TOKEN_RE as _WARP_TOKEN_RE
-from weaveprof.export._typography import DPI as DPI
-from weaveprof.export._typography import FIG_W as FIG_W
-from weaveprof.export._typography import FLAGGED as FLAGGED
-from weaveprof.export._typography import LEFT_M_INIT_MAX as LEFT_M_INIT_MAX
-from weaveprof.export._typography import LEFT_M_MAX as LEFT_M_MAX
-from weaveprof.export._typography import LEFT_M_MIN as LEFT_M_MIN
-from weaveprof.export._typography import LEFT_RESCUE_MAX_EXTRA_DRAWS as LEFT_RESCUE_MAX_EXTRA_DRAWS
-from weaveprof.export._typography import LEGEND_FILTER_MIN_REGIONS as LEGEND_FILTER_MIN_REGIONS
-from weaveprof.export._typography import LEGEND_MIN_VISIBLE_SHARE as LEGEND_MIN_VISIBLE_SHARE
-from weaveprof.export._typography import MIN_YTICK_GAP_PX as MIN_YTICK_GAP_PX
-from weaveprof.export._typography import RIGHT_M as RIGHT_M
-from weaveprof.export._typography import WHY_CHARS as WHY_CHARS
-from weaveprof.export._typography import _apply_left_margin_rescue as _apply_left_margin_rescue
-from weaveprof.export._typography import _build_warp_rows as _build_warp_rows
-from weaveprof.export._typography import _choose_ytick_fontsize as _choose_ytick_fontsize
-from weaveprof.export._typography import (
+from weaveprof.engine.export._panel_b import _ribbon_target_height_px as _ribbon_target_height_px
+from weaveprof.engine.export._panel_b import _sm_cta_set as _sm_cta_set
+from weaveprof.engine.export._panel_b import _smooth_panel_b_noisy_sms as _smooth_panel_b_noisy_sms
+from weaveprof.engine.export._panel_b import (
+    _subtract_sorted_intervals as _subtract_sorted_intervals,
+)
+from weaveprof.engine.export._panel_b import _sweep_sm_cta_peaks as _sweep_sm_cta_peaks
+from weaveprof.engine.export._panel_b import (
+    _timeline_gpu_overview_stats as _timeline_gpu_overview_stats,
+)
+from weaveprof.engine.export._panel_b import _timeline_gpu_segments as _timeline_gpu_segments
+from weaveprof.engine.export._power import CLOCK_CURVE as CLOCK_CURVE
+from weaveprof.engine.export._power import CLOCK_MAX_CURVE as CLOCK_MAX_CURVE
+from weaveprof.engine.export._power import CLOCK_STRIP_H_IN as CLOCK_STRIP_H_IN
+from weaveprof.engine.export._power import POWER_CURVE as POWER_CURVE
+from weaveprof.engine.export._power import POWER_STRIP_H_IN as POWER_STRIP_H_IN
+from weaveprof.engine.export._power import PlottedCurve as PlottedCurve
+from weaveprof.engine.export._power import _bin_curve_for_display as _bin_curve_for_display
+from weaveprof.engine.export._power import _curve_style as _curve_style
+from weaveprof.engine.export._power import _draw_clock_strip as _draw_clock_strip
+from weaveprof.engine.export._power import _draw_curves as _draw_curves
+from weaveprof.engine.export._power import _draw_hw_summary_card as _draw_hw_summary_card
+from weaveprof.engine.export._power import _draw_power_strip as _draw_power_strip
+from weaveprof.engine.export._power import _draw_run_power_strip as _draw_run_power_strip
+from weaveprof.engine.export._power import _normalize_curve_display as _normalize_curve_display
+from weaveprof.engine.export._power import _prepare_clock_strip as _prepare_clock_strip
+from weaveprof.engine.export._power import _prepare_hardware_curves as _prepare_hardware_curves
+from weaveprof.engine.export._power import _prepare_power_card_item as _prepare_power_card_item
+from weaveprof.engine.export._power import _prepare_power_strip as _prepare_power_strip
+from weaveprof.engine.export._power import _prepare_run_power_strip as _prepare_run_power_strip
+from weaveprof.engine.export._power import _pretty_curve_name as _pretty_curve_name
+from weaveprof.engine.export._typography import _COMPUTE_PREFIX_RE as _COMPUTE_PREFIX_RE
+from weaveprof.engine.export._typography import _LABEL_PREFIX_RE as _LABEL_PREFIX_RE
+from weaveprof.engine.export._typography import _LAYOUT_DPI as _LAYOUT_DPI
+from weaveprof.engine.export._typography import _LAYOUT_FIG_W as _LAYOUT_FIG_W
+from weaveprof.engine.export._typography import _LEGEND_SHARE_EPS as _LEGEND_SHARE_EPS
+from weaveprof.engine.export._typography import _SCALE_MULT_RE as _SCALE_MULT_RE
+from weaveprof.engine.export._typography import _WARP_TOKEN_RE as _WARP_TOKEN_RE
+from weaveprof.engine.export._typography import DPI as DPI
+from weaveprof.engine.export._typography import FIG_W as FIG_W
+from weaveprof.engine.export._typography import FLAGGED as FLAGGED
+from weaveprof.engine.export._typography import LEFT_M_INIT_MAX as LEFT_M_INIT_MAX
+from weaveprof.engine.export._typography import LEFT_M_MAX as LEFT_M_MAX
+from weaveprof.engine.export._typography import LEFT_M_MIN as LEFT_M_MIN
+from weaveprof.engine.export._typography import (
+    LEFT_RESCUE_MAX_EXTRA_DRAWS as LEFT_RESCUE_MAX_EXTRA_DRAWS,
+)
+from weaveprof.engine.export._typography import (
+    LEGEND_FILTER_MIN_REGIONS as LEGEND_FILTER_MIN_REGIONS,
+)
+from weaveprof.engine.export._typography import LEGEND_MIN_VISIBLE_SHARE as LEGEND_MIN_VISIBLE_SHARE
+from weaveprof.engine.export._typography import MIN_YTICK_GAP_PX as MIN_YTICK_GAP_PX
+from weaveprof.engine.export._typography import RIGHT_M as RIGHT_M
+from weaveprof.engine.export._typography import WHY_CHARS as WHY_CHARS
+from weaveprof.engine.export._typography import (
+    _apply_left_margin_rescue as _apply_left_margin_rescue,
+)
+from weaveprof.engine.export._typography import _build_warp_rows as _build_warp_rows
+from weaveprof.engine.export._typography import _choose_ytick_fontsize as _choose_ytick_fontsize
+from weaveprof.engine.export._typography import (
     _enforce_ytick_vertical_clearance as _enforce_ytick_vertical_clearance,
 )
-from weaveprof.export._typography import _estimate_left_margin as _estimate_left_margin
-from weaveprof.export._typography import _estimate_plot_width_px as _estimate_plot_width_px
-from weaveprof.export._typography import _fit_legend_to_width as _fit_legend_to_width
-from weaveprof.export._typography import _format_binned_row_ranges as _format_binned_row_ranges
-from weaveprof.export._typography import _format_cta_prefix as _format_cta_prefix
-from weaveprof.export._typography import _format_duration_us as _format_duration_us
-from weaveprof.export._typography import _format_gpu_scope as _format_gpu_scope
-from weaveprof.export._typography import _format_role_summary as _format_role_summary
-from weaveprof.export._typography import _format_span_us as _format_span_us
-from weaveprof.export._typography import _format_warp_row as _format_warp_row
-from weaveprof.export._typography import _label as _label
-from weaveprof.export._typography import _median_gap_px as _median_gap_px
-from weaveprof.export._typography import _min_left_x0 as _min_left_x0
-from weaveprof.export._typography import _min_ytick_vertical_gap as _min_ytick_vertical_gap
-from weaveprof.export._typography import _nice_sm_tick_step as _nice_sm_tick_step
-from weaveprof.export._typography import _ordered_slot_ctas as _ordered_slot_ctas
-from weaveprof.export._typography import _pack_balanced_legend_rows as _pack_balanced_legend_rows
-from weaveprof.export._typography import _resolve_display_roles as _resolve_display_roles
-from weaveprof.export._typography import _select_warp_yticks as _select_warp_yticks
-from weaveprof.export._typography import _truncate_text as _truncate_text
-from weaveprof.export._zoom import ZOOM_CAP_ITERS as ZOOM_CAP_ITERS
-from weaveprof.export._zoom import ZOOM_CRUSHED_MIN_ITERS as ZOOM_CRUSHED_MIN_ITERS
-from weaveprof.export._zoom import ZOOM_SINGLE_CTA_CAP_THRESHOLD as ZOOM_SINGLE_CTA_CAP_THRESHOLD
-from weaveprof.export._zoom import ZOOM_SUBPHASE_CRUSH_PX as ZOOM_SUBPHASE_CRUSH_PX
-from weaveprof.export._zoom import ZOOM_TRIGGER_DELTA_PX as ZOOM_TRIGGER_DELTA_PX
-from weaveprof.export._zoom import _cap_to_iters as _cap_to_iters
-from weaveprof.export._zoom import _draw_warp_panel as _draw_warp_panel
-from weaveprof.export._zoom import _one_cta_zoom as _one_cta_zoom
-from weaveprof.export._zoom import _pick_micro_zoom_window as _pick_micro_zoom_window
-from weaveprof.export._zoom import _steady_state_interval as _steady_state_interval
-from weaveprof.formats import paths
-from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
-from weaveprof.model import (
+from weaveprof.engine.export._typography import _estimate_left_margin as _estimate_left_margin
+from weaveprof.engine.export._typography import _estimate_plot_width_px as _estimate_plot_width_px
+from weaveprof.engine.export._typography import _fit_legend_to_width as _fit_legend_to_width
+from weaveprof.engine.export._typography import (
+    _format_binned_row_ranges as _format_binned_row_ranges,
+)
+from weaveprof.engine.export._typography import _format_cta_prefix as _format_cta_prefix
+from weaveprof.engine.export._typography import _format_duration_us as _format_duration_us
+from weaveprof.engine.export._typography import _format_gpu_scope as _format_gpu_scope
+from weaveprof.engine.export._typography import _format_role_summary as _format_role_summary
+from weaveprof.engine.export._typography import _format_span_us as _format_span_us
+from weaveprof.engine.export._typography import _format_warp_row as _format_warp_row
+from weaveprof.engine.export._typography import _label as _label
+from weaveprof.engine.export._typography import _median_gap_px as _median_gap_px
+from weaveprof.engine.export._typography import _min_left_x0 as _min_left_x0
+from weaveprof.engine.export._typography import _min_ytick_vertical_gap as _min_ytick_vertical_gap
+from weaveprof.engine.export._typography import _nice_sm_tick_step as _nice_sm_tick_step
+from weaveprof.engine.export._typography import _ordered_slot_ctas as _ordered_slot_ctas
+from weaveprof.engine.export._typography import (
+    _pack_balanced_legend_rows as _pack_balanced_legend_rows,
+)
+from weaveprof.engine.export._typography import _resolve_display_roles as _resolve_display_roles
+from weaveprof.engine.export._typography import _select_warp_yticks as _select_warp_yticks
+from weaveprof.engine.export._typography import _truncate_text as _truncate_text
+from weaveprof.engine.export._zoom import ZOOM_CAP_ITERS as ZOOM_CAP_ITERS
+from weaveprof.engine.export._zoom import ZOOM_CRUSHED_MIN_ITERS as ZOOM_CRUSHED_MIN_ITERS
+from weaveprof.engine.export._zoom import (
+    ZOOM_SINGLE_CTA_CAP_THRESHOLD as ZOOM_SINGLE_CTA_CAP_THRESHOLD,
+)
+from weaveprof.engine.export._zoom import ZOOM_SUBPHASE_CRUSH_PX as ZOOM_SUBPHASE_CRUSH_PX
+from weaveprof.engine.export._zoom import ZOOM_TRIGGER_DELTA_PX as ZOOM_TRIGGER_DELTA_PX
+from weaveprof.engine.export._zoom import _cap_to_iters as _cap_to_iters
+from weaveprof.engine.export._zoom import _draw_warp_panel as _draw_warp_panel
+from weaveprof.engine.export._zoom import _one_cta_zoom as _one_cta_zoom
+from weaveprof.engine.export._zoom import _pick_micro_zoom_window as _pick_micro_zoom_window
+from weaveprof.engine.export._zoom import _steady_state_interval as _steady_state_interval
+from weaveprof.engine.formats import paths
+from weaveprof.engine.formats.probe import ProbeSpec, expand_warp_roles
+from weaveprof.engine.model import (
     RATE_OTHERS,
     CaptureData,
     Timeline,
