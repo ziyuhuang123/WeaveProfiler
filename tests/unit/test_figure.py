@@ -1550,9 +1550,11 @@ def test_panel_b_concurrent_cta_aggregation_occupancy_and_unobserved():
     assert np.all(panel_b.raster[12:16, :, :] == 255)
 
 
-def test_panel_c_64_row_high_concurrency_slot_folding_and_zero_collision(tmp_path):
-    """64-row (4 slots x 16 warps) Panel C folds cleanly into per-slot rows,
-    unfolds 16 warps in Panel D without uniform slash chains, and keeps gaps >= 2.0 px."""
+def test_panel_c_several_waves_draw_full_serial_chain_and_keep_zero_collision(tmp_path):
+    """64 warp rows (4 slots x 2 waves x 16 warps) are never packed into summary rows and
+    never reduced to one lone CTA: Panel C draws the full-duration serial chain through
+    the steady-state CTA Panel D enlarges (both waves, 16 real warp rows), Panel D unfolds
+    that one CTA without uniform slash chains, and both keep gaps >= 2.0 px."""
     pytest.importorskip("matplotlib")
     import matplotlib.figure as mpl_fig
 
@@ -1610,7 +1612,7 @@ def test_panel_c_64_row_high_concurrency_slot_folding_and_zero_collision(tmp_pat
         t0 = wave * 120_000
         recs = []
         for i in range(len(stage_names)):
-            s_ns = t0 + i * 14_000
+            s_ns = i * 14_000  # record cycles are relative to the warp's own t0
             recs.append((s_ns, i * 2 + 1, 0))
             recs.append((s_ns + 12_000, (i * 2 + 2) | END, 0))
         for w in range(wpc):
@@ -1626,19 +1628,34 @@ def test_panel_c_64_row_high_concurrency_slot_folding_and_zero_collision(tmp_pat
     panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=4)
     assert len(panels) == 3
     panel_c, panel_d = panels[1], panels[2]
-    assert panel_c.folded is True
-    assert panel_c.folded_mode == "per_cta"
-    assert panel_c.y_label == "SM 0 CTA"
-    assert panel_c.rows == tuple(f"CTA {i}" for i in range(8))
-    assert "8 CTAs (peak 4 concurrent; 4×16 warps folded; detail in Panel D)" in panel_c.title
-    assert "64 warps folded" not in panel_c.title
-    # Verify per-CTA metadata scope and strict non-merging across CTAs
+    assert panel_c.folded is False and panel_c.folded_mode == ""
+    assert panel_c.y_label == "SM 0 warp"
+    assert panel_c.cta_count == 2 and panel_c.panel_cta == panel_d.zoom_cta
+    assert len(panel_c.rows) == wpc
+    assert all(lbl.startswith(f"W{w:02d}") for w, lbl in enumerate(panel_c.rows))
+    assert f"serial chain through CTA {panel_d.zoom_cta} (2 CTAs, {wpc} warps)" in panel_c.title
+    assert "Lane " not in panel_c.title and "not drawn" not in panel_c.x_label
+    assert "of 8 on this SM" in panel_c.x_label
+    # The chain covers the whole window: one CTA per wave on the anchor's place.
+    stage_bars = panel_c.bars[panel_c.bars["kind"] >= 0]
+    assert len(stage_bars) == 2 * wpc * len(stage_names)
+    assert float(stage_bars["start"].min()) == 0.0
+    assert float(stage_bars["end"].max()) == 216.0  # last stage of the second wave
+    for bar in stage_bars:
+        s, e = float(bar["start"]), float(bar["end"])
+        assert (0.0 <= s and e <= 110.0) or (120.0 <= s and e <= 230.0)
+    # The metadata names the chain's anchor CTA, not the one the caller asked for.
     meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
-    assert meta["panel_c"]["scope"] == "per_cta_summary"
-    assert meta["panel_c"]["folded"] is True
-    # Panel D auto-unfolds all 16 warps and collapses 4+-role uniform slash chains cleanly
+    assert meta["panel_c"]["scope"] == "serial_chain_on_sm"
+    assert meta["panel_c"]["folded"] is False
+    assert meta["panel_c"]["cta_count"] == 2
+    assert meta["panel_c"]["cta"] == panel_d.zoom_cta
+    # Panel D auto-unfolds all 16 warps of the ONE zoom CTA, collapsing slash chains.
     assert len(panel_d.rows) == 16
     assert all("/" not in lbl for lbl in panel_d.rows)
+    z_bars = panel_d.bars[panel_d.bars["kind"] >= 0]
+    z_wave = (int(panel_d.zoom_cta) // 4) * 120.0
+    assert all(z_wave <= float(b["start"]) and float(b["end"]) <= z_wave + 110.0 for b in z_bars)
 
     collisions = 0
     orig_savefig = mpl_fig.Figure.savefig
@@ -3878,15 +3895,15 @@ def test_panel_c_xlabel_annotates_binned_rows_only_when_triggered(tmp_path):
     assert "stage-share ribbon" not in sp_xlabels["C"]
 
 
-def test_panel_c_packed_lanes_prevent_cross_cta_fusion_and_draw_separators(tmp_path):
-    """When folded Panel C exceeds PANEL_C_PER_CTA_MAX (16) CTAs:
-    - Packs into concurrent `Lane p · k CTAs` rows (`scope='per_lane_summary'`);
-    - Clips dominant-stage bars strictly per CTA so back-to-back zero-gap same-stage CTAs
-      never merge into one continuous bar;
-    - Draws foreground white-haloed vertical boundary cut lines above the bars."""
+def test_panel_c_many_waves_draw_serial_chain_without_cross_cta_fusion(tmp_path):
+    """When one SM runs more CTAs than PANEL_C_PER_CTA_MAX (16) in several waves:
+    - Panel C draws the full-duration serial chain through the steady-state CTA
+      (`scope='serial_chain_on_sm'`), never a packed `Lane p · k CTAs` summary row
+      and never one lone CTA with blank margins;
+    - Every dominant-stage bar stays inside its own CTA's wave, so back-to-back
+      zero-gap same-stage neighbours never merge across CTAs or leak into its rows."""
     pytest.importorskip("matplotlib")
     import matplotlib.figure as mpl_fig
-    from matplotlib.collections import LineCollection
 
     probe = ProbeSpec.model_validate(
         {
@@ -3932,67 +3949,62 @@ def test_panel_c_packed_lanes_prevent_cross_cta_fusion_and_draw_separators(tmp_p
     panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=2)
     assert len(panels) == 3
     panel_c, panel_d = panels[1], panels[2]
-    assert panel_c.folded is True
-    assert panel_c.folded_mode == "per_lane"
-    assert panel_c.y_label == "SM 0 lane"
-    assert panel_c.rows == (
-        "Lane 0 · 6 CTAs",
-        "Lane 1 · 6 CTAs",
-        "Lane 2 · 6 CTAs",
-        "Lane 3 · 6 CTAs",
-    )
-    assert "24 CTAs in 4 lanes" in panel_c.title
-    assert "vertical dividers mark CTA boundaries" in panel_c.x_label
+    assert panel_c.folded is False and panel_c.folded_mode == ""
+    assert panel_c.y_label == "SM 0 warp"
+    assert len(panel_c.rows) == wpc
+    drawn = int(panel_d.zoom_cta)
+    assert panel_c.panel_cta == drawn and panel_c.cta_count == 6
+    assert f"serial chain through CTA {drawn} (6 CTAs, {wpc} warps)" in panel_c.title
+    assert "Lane " not in panel_c.title and "not drawn" not in panel_c.x_label
+    assert "of 24 on this SM" in panel_c.x_label
     assert len(panel_d.rows) == wpc
 
     meta = figure._build_figure_metadata(panels, Selection((0,), (0,)))
-    assert meta["panel_c"]["scope"] == "per_lane_summary"
-    assert meta["panel_c"]["cta_count"] == 24
+    assert meta["panel_c"]["scope"] == "serial_chain_on_sm"
+    assert meta["panel_c"]["cta_count"] == 6
+    assert meta["panel_c"]["cta"] == drawn
 
-    # Strict anti-fusion invariant: 6 separate bars per lane (never fused into 1 bar),
-    # and every bar lies strictly within one CTA's 50 us [t0, t1] envelope.
-    for lane in range(4):
-        lane_bars = panel_c.bars[panel_c.bars["row"] == lane]
-        assert len(lane_bars) == 6
-        starts = sorted(float(x) for x in lane_bars["start"])
-        ends = sorted(float(x) for x in lane_bars["end"])
-        for w_idx in range(6):
-            assert starts[w_idx] == pytest.approx(w_idx * 50.0, abs=1e-6)
-            assert ends[w_idx] == pytest.approx((w_idx + 1) * 50.0, abs=1e-6)
+    # Strict anti-fusion invariant: one bar per warp row per chain CTA, each exactly its
+    # own 50 us wave [w*50, w*50 + 50), never a neighbour's zero-gap continuation.
+    stage_bars = panel_c.bars[panel_c.bars["kind"] >= 0]
+    assert len(stage_bars) == 6 * wpc
+    assert sorted(set(stage_bars["row"].tolist())) == list(range(wpc))
+    assert float(stage_bars["start"].min()) == 0.0
+    assert float(stage_bars["end"].max()) == 300.0
+    for wave in range(6):
+        wave_bars = stage_bars[np.isclose(stage_bars["start"], wave * 50.0, atol=1e-6, rtol=0)]
+        assert len(wave_bars) == wpc
+        assert all(
+            float(b["end"]) == pytest.approx(wave * 50.0 + 50.0, abs=1e-6) for b in wave_bars
+        )
 
-    # Render and verify foreground white-halo + dark boundary divider coordinates & zorders
-    sep_info: list[tuple[float, list[float]]] = []
+    # Render: the unfolded warp rows keep their real labels and stay clear of the axis.
+    c_labels: list[str] = []
     orig_savefig = mpl_fig.Figure.savefig
 
     def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
         for ax in self_fig.axes:
             if (ax.get_title() or "").startswith("(C)"):
-                for col in ax.collections:
-                    if isinstance(col, LineCollection) and col.get_zorder() >= 3.6:
-                        xs = sorted(round(float(seg[0][0]), 3) for seg in col.get_segments())
-                        sep_info.append((float(col.get_zorder()), xs))
+                c_labels.extend(tk.get_text() for tk in ax.get_yticklabels())
         return orig_savefig(self_fig, *args, **kwargs)
 
     mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
     try:
-        info = figure._draw(panels, tl, probe, None, tmp_path / "packed_lanes_24.png")
+        info = figure._draw(panels, tl, probe, None, tmp_path / "one_cta_24.png")
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
 
     assert info["min_ytick_gap_px"] >= 2.0 and info["min_x0"] >= 2.0
-    expected_xs = sorted([50.0, 100.0, 150.0, 200.0, 250.0] * 4)
-    assert any(3.64 <= z < 3.70 and xs == expected_xs for z, xs in sep_info)
-    assert any(z >= 3.74 and xs == expected_xs for z, xs in sep_info)
+    assert c_labels and all("Lane " not in lbl for lbl in c_labels)
+    assert sum(lbl.startswith("W") for lbl in c_labels) == wpc
 
 
-def test_panel_c_folded_lane_no_cross_cta_bin_contamination_and_narrow_separators(tmp_path):
-    """Regime 3 strict per-CTA aggregation invariants:
-    - Non-bin-aligned adjacent CTAs with different stages never contaminate each other's bin;
-    - An unobserved CTA sharing a bin with an observed neighbor emits zero stage bars;
-    - Narrow CTAs (< 10 px) automatically switch to slimmer resolution-aware dividers."""
+def test_panel_c_chain_bars_are_exact_and_350_ctas_never_explode_rows(tmp_path):
+    """Strict per-CTA aggregation invariants of the extreme-concurrency serial chain:
+    - Non-bin-aligned neighbours with different stages never contaminate each other's bars;
+    - An unobserved chain CTA draws its warp rows but emits zero stage bars;
+    - 350 back-to-back CTAs draw one 16-row serial chain, never 350 summary rows."""
     pytest.importorskip("matplotlib")
-    import matplotlib.figure as mpl_fig
-    from matplotlib.collections import LineCollection
 
     probe = ProbeSpec.model_validate(
         {
@@ -4024,7 +4036,8 @@ def test_panel_c_folded_lane_no_cross_cta_bin_contamination_and_narrow_separator
         {},
     )
 
-    # 4 concurrent lanes x 5 waves = 20 CTAs (> 16), 16 warps/CTA -> Regime 3 packed lanes.
+    # 4 concurrent lanes x 5 waves = 20 CTAs (> 16), 16 warps/CTA -> the anchor's whole
+    # place chain (5 serial CTAs) on 16 warp rows.
     # Span = 300 us, PANEL_B_IMG_W = 2000 -> bin_width = 0.15 us.
     # Boundaries 50.080 us (in [49.95, 50.10)) & 100.120 us (in [100.05, 100.20)) split bins!
     wpc = 16
@@ -4054,32 +4067,30 @@ def test_panel_c_folded_lane_no_cross_cta_bin_contamination_and_narrow_separator
             cta_id += 1
 
     tl = decode.timeline_of(make(segs, cta_id * wpc, size_log2=6), wpc, plan)
-    panels = figure.layout(tl, probe, Selection((0,), (0,)), sm_count=2)
-    panel_c = panels[1]
-    assert panel_c.folded_mode == "per_lane"
+    ctas = figure.cta_spans(tl)
+    window = (float(tl.warps["start"].min()) / 1e3, float(tl.warps["end"].max()) / 1e3)
 
-    # Find lane 0 row (contains CTA 0)
-    lane0_row = next(r for r, cid, _, _ in panel_c.cta_envelopes if cid == 0)
-    l0_bars = panel_c.bars[panel_c.bars["row"] == lane0_row]
-    # CTA A [0, 50.08): strictly kind 0 (load)
-    bars_a = [b for b in l0_bars if float(b["end"]) <= 50.08 + 1e-6]
-    assert len(bars_a) == 1 and int(bars_a[0]["kind"]) == 0
-    # CTA B [50.08, 100.12): strictly kind 1 (compute) — ZERO load contamination from shared bin!
-    bars_b = [
-        b for b in l0_bars
-        if float(b["start"]) >= 50.08 - 1e-6 and float(b["end"]) <= 100.12 + 1e-6
-    ]
-    assert len(bars_b) == 1 and int(bars_b[0]["kind"]) == 1
-    assert float(bars_b[0]["start"]) == pytest.approx(50.08, abs=1e-6)
-    assert float(bars_b[0]["end"]) == pytest.approx(100.12, abs=1e-6)
-    # CTA C [100.12, 150.00): unobserved -> ZERO bars overlap (100.12, 150.00)!
-    bars_c = [
-        b for b in l0_bars
-        if float(b["end"]) > 100.12 + 1e-6 and float(b["start"]) < 150.0 - 1e-6
-    ]
-    assert bars_c == []
+    # Each observed chain CTA draws exactly its own stage over exactly its own [start, end):
+    # the shared 0.15 us bins at 50.08 and 100.12 leak nothing either way.
+    for cid, kind, beg, end in (
+        (0, 0, 0.0, 50.08), (1, 1, 50.08, 100.12), (3, 0, 150.0, 225.0), (4, 1, 225.0, 300.0)
+    ):
+        pnl = figure._one_sm(tl, probe, ctas, 0, window, zoom_cta=cid)
+        assert pnl.folded is False and pnl.panel_cta == cid and pnl.cta_count == 5
+        assert len(pnl.rows) == wpc
+        bars = pnl.bars[pnl.bars["kind"] >= 0]
+        assert len(bars) == 4 * wpc  # CTA 2 is unobserved: rows drawn, zero stage bars
+        own = bars[np.isclose(bars["start"], beg, atol=1e-6, rtol=0)]
+        assert len(own) == wpc
+        assert all(int(b["kind"]) == kind for b in own)
+        assert all(float(b["end"]) == pytest.approx(end, abs=1e-6) for b in own)
+        assert not ((bars["start"] >= 100.12) & (bars["start"] < 150.0)).any()
+    # Anchoring on the unobserved CTA 2 still draws the whole chain and its real bars.
+    pnl_unobs = figure._one_sm(tl, probe, ctas, 0, window, zoom_cta=2)
+    assert pnl_unobs.panel_cta == 2 and len(pnl_unobs.rows) == wpc
+    assert len(pnl_unobs.bars[pnl_unobs.bars["kind"] >= 0]) == 4 * wpc
 
-    # Narrow-CTA resolution-aware divider check: 350 back-to-back CTAs on 2 lanes (~7.5 px each)
+    # 350 back-to-back CTAs on 2 places: one full-duration 16-row chain, never 350 rows.
     segs_n: dict[int, dict[str, Any]] = {}
     n_waves = 350
     w_dur = 1_000
@@ -4094,25 +4105,15 @@ def test_panel_c_folded_lane_no_cross_cta_bin_contamination_and_narrow_separator
             cid += 1
     tl_n = decode.timeline_of(make(segs_n, cid * wpc, size_log2=5), wpc, plan)
     panels_n = figure.layout(tl_n, probe, Selection((0,), (0,)), sm_count=1)
-    narrow_lws: list[float] = []
-    orig_savefig = mpl_fig.Figure.savefig
-
-    def _hook_n(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
-        for ax in self_fig.axes:
-            if (ax.get_title() or "").startswith("(C)"):
-                for col in ax.collections:
-                    if isinstance(col, LineCollection) and col.get_zorder() >= 3.6:
-                        narrow_lws.extend(float(lw) for lw in col.get_linewidths())
-        return orig_savefig(self_fig, *args, **kwargs)
-
-    mpl_fig.Figure.savefig = _hook_n  # type: ignore[method-assign]
-    try:
-        figure._draw(panels_n, tl_n, probe, None, tmp_path / "narrow_lanes.png")
-    finally:
-        mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
-
-    # Slim narrow/dense dividers used (never full 2.0 pt wide white halos that swallow narrow bars)
-    assert narrow_lws and all(lw <= 1.15 for lw in narrow_lws)
+    panel_c_n = panels_n[1]
+    assert panel_c_n.folded is False and panel_c_n.cta_count == 350
+    assert len(panel_c_n.rows) == wpc
+    assert "of 700 on this SM" in panel_c_n.x_label
+    bars_n = panel_c_n.bars[panel_c_n.bars["kind"] >= 0]
+    assert float(bars_n["start"].min()) == 0.0
+    assert float(bars_n["end"].max()) == pytest.approx(350.0, abs=1e-6)
+    info_n = figure._draw(panels_n, tl_n, probe, None, tmp_path / "narrow_one_cta.png")
+    assert info_n["min_ytick_gap_px"] >= 2.0 and info_n["min_x0"] >= 2.0
 
 
 def test_panel_b_draws_per_sm_white_row_separators_for_148_sms(tmp_path):
@@ -4548,7 +4549,7 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
     assert set(caus_by_row) == {0}
     assert caus_by_row[0].segments == () and caus_by_row[0].issues == (0.1, 0.4)
 
-    # 3. Intra-warp & folded per-lane sequential valid/invalid/valid CTAs exclude [1, 2] rail
+    # 3. Intra-warp sequential valid/invalid/valid CTAs: the bad wave keeps pins only
     tl_intra = decode.timeline_of(
         make(
             {
@@ -4568,7 +4569,18 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
         PLAN,
     )
     pc_intra = figure.layout(tl_intra, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    # All 3 serial CTAs are drawn; the interior causal violation contributes no rail.
+    assert pc_intra.panel_cta is None and pc_intra.cta_count == 3
     assert pc_intra.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
+    assert [seg for s in pc_intra.async_strips for seg in s.segments] == [
+        (0.1, 0.4, 1), (2.1, 2.4, 1)
+    ]
+    ctas_intra = figure.cta_spans(tl_intra)
+    win_intra = (
+        float(tl_intra.warps["start"].min()) / 1e3, float(tl_intra.warps["end"].max()) / 1e3
+    )
+    pc_intra_v0 = figure._one_sm(tl_intra, PROBE, ctas_intra, 0, win_intra, zoom_cta=0)
+    assert pc_intra_v0.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
 
     segs_lane: dict[int, dict[str, Any]] = {}
     for c in range(17):
@@ -4586,9 +4598,20 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
                 "t0": c * 1000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0, "records": recs
             }
     tl_lane = decode.timeline_of(make(segs_lane, 17 * 32), 32, PLAN)
-    pc_lane = figure.layout(tl_lane, PROBE, Selection((0,), (0,)), sm_count=1)[1]
-    assert pc_lane.folded and pc_lane.folded_mode == "per_lane"
-    assert pc_lane.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
+    ctas_lane = figure.cta_spans(tl_lane)
+    win_lane = (
+        float(tl_lane.warps["start"].min()) / 1e3, float(tl_lane.warps["end"].max()) / 1e3
+    )
+    # 17 waves of 32-warp CTAs: Panel C draws every CTA on the 32 real warp rows; rails
+    # follow each CTA's own pairing - valid CTAs keep rails, the invalid one keeps pins only.
+    pc_all = figure._one_sm(tl_lane, PROBE, ctas_lane, 0, win_lane, zoom_cta=0)
+    assert pc_all.folded is False and pc_all.panel_cta is None and pc_all.cta_count == 17
+    assert len(pc_all.rows) == 32
+    assert pc_all.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0))
+    assert [seg for s in pc_all.async_strips for seg in s.segments] == [
+        (0.1, 0.4, 1), (2.1, 2.4, 1)
+    ]
+    assert 1.1 in pc_all.ticks["time"].tolist()  # invalid CTA 1 keeps its issue pins
 
     from matplotlib.collections import PolyCollection
     from matplotlib.colors import to_rgba
@@ -4596,7 +4619,10 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
 
     cols = figure._region_colours(PROBE.regions)
     exp_d1 = np.asarray(to_rgba(figure._depth_color(1)), dtype=np.float64)
-    for pnl in (pc_intra, pc_lane):
+    for pnl, exp_ivs in (
+        (pc_intra_v0, [(0.1, 0.4), (2.1, 2.4)]),
+        (pc_all, [(0.1, 0.4), (2.1, 2.4)]),
+    ):
         fig = Figure(figsize=(8, 3), dpi=100)
         ax = fig.add_subplot(111)
         figure._draw_warp_panel(ax, pnl, PROBE, cols, is_zoom=False, yt_fs=8.0, plot_w_px=800.0)
@@ -4613,7 +4639,7 @@ def test_async_pairing_causality_dedup_rail_spans_and_mixed_op_gating():
                 elif abs(z - 2.5) < 0.05:
                     z25_ivs.append(iv)
                     z25_fcs.append(np.asarray(fcs[idx_p] if len(fcs) > idx_p else fcs[0]))
-        assert z15_xs and sorted(z25_ivs) == [(0.1, 0.4), (2.1, 2.4)]
+        assert z15_xs and sorted(z25_ivs) == exp_ivs
         assert all(np.allclose(fc, exp_d1, atol=1e-3) for fc in z25_fcs)
         assert all(min(b, 2.0) <= max(a, 1.0) + 1e-6 for a, b in z15_xs)
 
@@ -4747,21 +4773,23 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
     assert all(not by_r[w].pure_async and by_r[w].max_depth == 2 for w in (0, 1))
     assert pc_ok.async_rail_spans == ((0, 0.0, 1.0), (1, 0.0, 1.0))
 
-    # Mixed CTA 0 (warp-local: W0 & W1) + CTA 1 (CTA-shared: W0 -> W1) in the same figure
+    # Sequential CTA 0 + CTA 1 on SM 0: Panel C draws both on the real warp rows, and
+    # each CTA's depth stays inside its own window (CTA 1's cross-warp rail is row 0).
     segs_mix = {
         0: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
             "records": [(100, iss, 0), (150, w_beg, 0), (250, w_end, 0)]},
         1: {"t0": 0, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
             "records": [(110, iss, 0), (160, w_beg, 0), (260, w_end, 0)]},
-        2: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+        2: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(100, iss, 0)]},
-        3: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+        3: {"t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(150, w_beg, 0), (250, w_end, 0)]},
     }
     tl_mix = decode.timeline_of(make(segs_mix, 4), 2, PLAN)
     pc_mix = figure.layout(tl_mix, PROBE, Selection((0,), (0,)), sm_count=1)[1]
+    assert pc_mix.panel_cta is None and pc_mix.cta_count == 2
     assert {s.row: s.max_depth for s in pc_mix.async_strips} == {0: 1, 1: 1}
-    assert pc_mix.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 3.0), (1, 0.0, 1.0))
+    assert pc_mix.async_rail_spans == ((0, 0.0, 1.0), (0, 2.0, 2.5), (1, 0.0, 1.0))
 
     # Crossed-slot mismatch & same-warp issue inside [wait_start, wait_end] both rejected cleanly
     for bad_segs in (
@@ -4790,9 +4818,10 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
         assert pc_b.async_rail_spans == ()
         assert all(s.segments == () for s in pc_b.async_strips)
 
-    # Folded mixed geometry: WAIT (0.05) and wave separators (0.065) stay above depth strip (0.07)
+    # Many-wave mixed geometry: Panel C draws the anchor's full-duration serial chain
+    # (9 CTAs), and the WAIT band (0.05) stays above the depth strip (0.07) on every row.
     pytest.importorskip("matplotlib")
-    from matplotlib.collections import LineCollection, PolyCollection
+    from matplotlib.collections import PolyCollection
     from matplotlib.colors import to_rgba
     from matplotlib.figure import Figure
 
@@ -4807,7 +4836,8 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
     }
     tl_f = decode.timeline_of(make(segs_f, 18 * wpc_f, size_log2=8), wpc_f, PLAN)
     pc_f = figure.layout(tl_f, PROBE, Selection((0,), (0,)), sm_count=1)[1]
-    assert pc_f.folded and pc_f.async_strips
+    assert not pc_f.folded and pc_f.cta_count == 9 and pc_f.async_strips
+    assert len(pc_f.rows) == wpc_f
     assert all(s.max_depth == 1 for s in pc_f.async_strips)
     fig_f = Figure(figsize=(8, 3), dpi=100)
     ax_f = fig_f.add_subplot(111)
@@ -4817,13 +4847,8 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
     )
     exp_w = np.asarray(to_rgba("#475569"), dtype=np.float64)
     exp_d = np.asarray(to_rgba(figure._depth_color(1)), dtype=np.float64)
-    w_bots, d_tops, sep_bots = [], [], []
+    w_bots, d_tops = [], []
     for coll in ax_f.collections:
-        if isinstance(coll, LineCollection) and abs(float(coll.get_zorder()) - 3.75) < 0.05:
-            for seg_xy in coll.get_segments():
-                if float(seg_xy[:, 1].min()) < 0.5:
-                    sep_bots.append(float(seg_xy[:, 1].max()))
-            continue
         if not isinstance(coll, PolyCollection) or not len(coll.get_facecolors()):
             continue
         fc0 = np.asarray(coll.get_facecolors()[0], dtype=np.float64)
@@ -4835,7 +4860,6 @@ def test_per_warp_multi_issuer_async_renders_split_depth_strips():
                 elif np.allclose(fc0, exp_d, atol=1e-3):
                     d_tops.append(ymn)
     assert w_bots and d_tops and max(w_bots) < min(d_tops) - 0.01
-    assert sep_bots and all(sb < min(d_tops) - 1e-3 for sb in sep_bots)
 
 
 def test_panel_b_wait_dominance_keeps_active_warp_specialized_compute_visible():
