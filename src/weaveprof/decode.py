@@ -103,146 +103,27 @@ _waits_of = _timeline._waits_of
 _counts = _timeline._counts
 _key = _timeline._key
 _rank_within = _timeline._rank_within
+Uncalibrated = _timeline.Uncalibrated
+read_timeline = _timeline.read_timeline
+timeline_of = _timeline.timeline_of
 
-
-def read_timeline(
-    records_file: Path, constants: RecorderConstants, plan: InjectionPlan
-) -> Timeline:
-    """Decode one GPU's record buffer. Unpaired or out-of-order records are
-    counted in the timeline, not raised: judging them is the records check's."""
-    raw = records_file.read_bytes()
-    buffer = records.split(raw, constants.segment_log2, constants.n_segments)
-    return timeline_of(buffer, constants.warps_per_cta, plan)
-
-
-def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan) -> Timeline:
-    """One GPU's records, decoded into its timeline (Spec 4.1 item 5).
-
-    Does: give every warp that opened a segment its own line from cycles to nanoseconds
-    (where a rate can come from is the ordered list in this module's docstring); pair
-    each region's begin with its end, and each wait of an async operation with its
-    issue, within a warp and across warps; group the warps by the declarations they
-    actually executed; and work out the software numbers of the summary.
-    Does not: judge any of it (`checks`) or show it (`export`). Where the arithmetic
-    proves a bound on a number it raises `Impossible` rather than writing the number
-    out, which is this module's rule and applies here like everywhere in it.
-
-    `warps_per_cta` is the recorded launch's, as the recorder wrote it down, and it is
-    the only thing that turns a segment's number into a CTA and a warp within it: a
-    segment is one warp, and nothing in the buffer says which CTA it belonged to.
-    """
-    opened = np.nonzero(buffer.state != 0)[0]
-    flat = buffer.records.reshape(-1)
-    size = buffer.records.shape[1]
-    base = opened * size
-    count = _record_count(buffer, opened)
-    # Closed with its exit anchor: the last two records are the anchor and its cycle count. A
-    # full segment is marked closed too, but has no room for them: its last records are probes.
-    last = base + np.maximum(count - 1, 2)
-    closed = (
-        (count >= _FIRST + 2)
-        & (flat["tag"][last - 1] == records.TAG_CLOSE)
-        & (flat["tag"][last] == records.TAG_CLOCK)
-    )
-    # Each warp's line from cycles to ns: the entry anchor and, if there is one, the exit anchor.
-    # The global timer counts ns since the epoch (about 1.8e18): subtract the earliest entry as
-    # integers first, or a float64 would keep it only to the nearest 256 ns.
-    wall0 = flat["clock"][base + 1].astype(np.int64)
-    origin = wall0.min() if len(opened) else 0
-    t0 = (wall0 - origin).astype(np.float64)
-    t1 = np.where(closed, flat["clock"][last - 1].astype(np.int64) - origin, 0).astype(np.float64)
-    c0 = flat["clock"][base + 2].astype(np.int64)
-    c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
-    sm = flat["aux"][base + 1].astype(np.int64)
-    rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
-    # The probes' records, all warps after one another, in each warp's order.
-    stop = np.where(closed, count - 2, count)
-    lengths = np.maximum(stop - _FIRST, 0)
-    row = np.repeat(np.arange(len(opened)), lengths)
-    offset = np.arange(lengths.sum()) - np.repeat(np.cumsum(lengths) - lengths, lengths)
-    chosen = flat[base[row] + _FIRST + offset]
-    cycles = chosen["clock"].astype(np.int64)
-    time = t0[row] + (cycles - c0[row]) * rate[row]
-    tags = chosen["tag"]
-    same = row[1:] == row[:-1]
-    # Before changing this mask, or anything that makes `c0` vary inside one warp,
-    # note numpy temporary elision: `cycles` above may be modified in place by
-    # `cycles - c0[row]` on an affected numpy build, and this line still gets the
-    # right answer only because `same` selects pairs within one warp (where the
-    # same `c0` is subtracted from both sides in int64, so it cancels). Widening
-    # the mask across warps or letting `c0` vary within a warp breaks that
-    # cancellation and silently corrupts `out_of_order`.
-    backwards = np.nonzero((np.diff(cycles) < 0) & same)[0]
-    first_out_of_order = (
-        (int(tags[backwards[0]]), int(tags[backwards[0] + 1])) if len(backwards) else None
-    )
-    warps = np.zeros(len(opened), WARP)
-    warps["segment"] = opened
-    warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
-    warps["sm"] = sm
-    warps["start"] = t0
-    end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
-    warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
-    warps["closed"], warps["lost"], warps["records"] = closed, buffer.lost[opened], lengths
-    warps["launches"] = buffer.launches[opened]
-    warps["unwrapped"], warps["stale"] = buffer.unwrapped[opened], buffer.stale[opened]
-    warps["start_cycles"], warps["rate"], warps["rate_from"] = c0, rate, rate_from
-
-    tag_of = {
-        (mark.ref, mark.kind): site.id | (0 if site.before else END)
-        for site in plan.sites
-        for mark in site.marks
-    }
-    spans, unpaired, nested, refs = {}, {}, [], []
-    for (ref, kind), begin in sorted(tag_of.items()):
-        if kind not in _PAIRS:
-            continue
-        pairs, lost = _pair(tags, begin, tag_of[(ref, _PAIRS[kind])], row)
-        span = np.zeros(len(pairs), SPAN)
-        span["segment"] = opened[row[pairs[:, 0]]]
-        span["start"], span["end"] = time[pairs[:, 0]], time[pairs[:, 1]]
-        span["slot"] = chosen["aux"][pairs[:, 0]]
-        span["parent"] = -1
-        spans[ref], unpaired[ref] = span, lost
-        if kind == SiteKind.REGION_BEGIN:
-            nested.append((len(refs), pairs, span))
-            refs.append(ref)
-    table = _nest(nested)
-    for index, ref in enumerate(refs):
-        spans[ref]["parent"] = table["parent"][table["ref"] == index]
-    unknown = int((~np.isin(tags, np.fromiter(tag_of.values(), np.uint32, len(tag_of)))).sum())
-    issues = {}
-    for (ref, kind), tag in sorted(tag_of.items()):
-        if kind == SiteKind.ISSUE:
-            hit = np.nonzero(tags == tag)[0]
-            issue = np.zeros(len(hit), ISSUE)
-            issue["segment"], issue["time"] = opened[row[hit]], time[hit]
-            issue["slot"] = chosen["aux"][hit]
-            issues[ref.rsplit("/", 1)[0]] = issue
-    waits_without_issue, back_to_back = {}, {}
-    for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
-        waits, issue = _waits_of(spans, op), issues.get(op, np.zeros(0, ISSUE))
-        loc_ctas = local_async_ctas(waits, issue, warps_per_cta)
-        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta, loc_ctas).sum())
-        back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
-    return Timeline(
-        warps_per_cta,
-        warps,
-        spans,
-        table,
-        tuple(refs),
-        issues,
-        unpaired,
-        len(backwards),
-        unknown,
-        waits_without_issue,
-        first_out_of_order,
-        back_to_back,
-        buffer.grid,
-        buffer.block,
-        len(buffer.state),
-        buffer.dynamic_shared if any(buffer.grid) else None,
-    )
+_alignment = import_module("weaveprof.decode._alignment")
+_INTERVAL = _alignment._INTERVAL
+_LIMIT_CODE_NAMES = _alignment._LIMIT_CODE_NAMES
+_PAIR_KEY = _alignment._PAIR_KEY
+ALIGN_ABS_FLOOR_NS = _alignment.ALIGN_ABS_FLOOR_NS
+ALIGN_LIMIT_PCT = _alignment.ALIGN_LIMIT_PCT
+ALIGN_PERIOD_FACTOR = _alignment.ALIGN_PERIOD_FACTOR
+ALIGN_RELAXED_LIMIT_PCT = _alignment.ALIGN_RELAXED_LIMIT_PCT
+POWER_CLOCK_SKEW_LIMIT_NS = _alignment.POWER_CLOCK_SKEW_LIMIT_NS
+POWER_MAX_QUERY_NS = _alignment.POWER_MAX_QUERY_NS
+POWER_MIN_SAMPLES = _alignment.POWER_MIN_SAMPLES
+POWER_SKEW_FLOOR_NS = _alignment.POWER_SKEW_FLOOR_NS
+_build_run_power_trace = _alignment._build_run_power_trace
+_limit_kind_of = _alignment._limit_kind_of
+_sample_period_ns = _alignment._sample_period_ns
+_select_verified_power_indices = _alignment._select_verified_power_indices
+align_power = _alignment.align_power
 
 
 def summarize(
@@ -272,25 +153,6 @@ def summarize(
         tuple(flags),
     )
     return {name: metric(facts) for name, metric in METRICS.items()}
-
-
-ALIGN_LIMIT_PCT = 1.0  # high-confidence relative duration mismatch limit (%)
-ALIGN_RELAXED_LIMIT_PCT = 3.0  # upper relative cap for short-kernel joint tolerance (%)
-ALIGN_ABS_FLOOR_NS = 5_000.0  # minimum absolute boundary slack (ns) for short kernels
-ALIGN_PERIOD_FACTOR = 1.5  # sample-period multiplier for joint boundary slack
-
-_PAIR_KEY = np.dtype([("cta", "<i8"), ("slot", "<u4"), ("rank", "<i8")])
-_INTERVAL = np.dtype([("segment", "<i8"), ("start", "<f8"), ("end", "<f8")])
-
-
-def _sample_period_ns(samples: np.ndarray) -> float | None:
-    """Median positive timestamp spacing (ns) across hardware samples, or None."""
-    if len(samples) < 2:
-        return None
-    times = np.sort(samples["time"].astype(np.int64))
-    diffs = np.diff(times)
-    positive = diffs[diffs > 0]
-    return float(np.median(positive)) if len(positive) else None
 
 
 def align_hardware(
