@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.test_hip_runonce import _FAKE_HIP_HEADER
 from weaveprof.formats import records
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -313,6 +314,337 @@ def test_two_overlapping_launches_never_splice_one_valid_buffer(recorder_overlap
     assert ok.summary["mixed_launch_gpus"] == []
 
 
+_FAKE_HIP_C = r"""
+#include <hip/hip_runtime_api.h>
+#include <stdio.h>
+#include <string.h>
+#define WP_BASE 0x600000000000ULL
+static char calls[4096];
+static int failures[16];
+static void note(char call) {
+    size_t n = strlen(calls);
+    if (n + 1 < sizeof(calls)) { calls[n] = call; calls[n + 1] = 0; }
+}
+static hipError_t fail_at(int op, char call) {
+    note(call);
+    return failures[op];
+}
+void fake_reset(void) { memset(calls, 0, sizeof(calls)); memset(failures, 0, sizeof(failures)); }
+void fake_fail(int op, int code) { failures[op] = code; }
+const char* fake_calls(void) { return calls; }
+hipError_t hipInit(unsigned int flags) { (void)flags; return hipSuccess; }
+const char* hipGetErrorName(hipError_t error) { (void)error; return "fake HIP failure"; }
+hipError_t hipGetDevice(int* device) { *device = 0; return hipSuccess; }
+hipError_t hipDeviceSynchronize(void) { return hipSuccess; }
+hipError_t hipDeviceGetUuid(hipUUID* id, hipDevice_t device) {
+    (void)device; memcpy(id->bytes, "0123456789abcdef", 16); return hipSuccess;
+}
+hipError_t hipDeviceGetPCIBusId(char* bus, int size, int device) {
+    (void)device; snprintf(bus, (size_t)size, "0000:a4:00.0"); return hipSuccess;
+}
+hipError_t hipMemGetAllocationGranularity(
+    size_t* granularity, const hipMemAllocationProp* prop,
+    hipMemAllocationGranularity_flags flags) {
+    (void)prop; (void)flags; *granularity = 4096; return hipSuccess;
+}
+hipError_t hipMemAddressReserve(
+    void** out, size_t size, size_t alignment, void* address, unsigned long long flags) {
+    (void)size; (void)alignment; (void)address; (void)flags;
+    hipError_t error = fail_at(1, 'R');
+    if (error) return error;
+    *out = failures[9] ? (void*)0x700000000000ULL : (void*)WP_BASE;
+    return hipSuccess;
+}
+hipError_t hipMemAddressFree(void* address, size_t size) {
+    (void)address; (void)size; return fail_at(8, 'F');
+}
+hipError_t hipMemCreate(
+    hipMemGenericAllocationHandle_t* handle, size_t size, const hipMemAllocationProp* prop,
+    unsigned long long flags) {
+    (void)size; (void)prop; (void)flags;
+    hipError_t error = fail_at(2, 'C');
+    if (!error) *handle = (void*)0x1234;
+    return error;
+}
+hipError_t hipMemRelease(hipMemGenericAllocationHandle_t handle) {
+    (void)handle; return fail_at(7, 'H');
+}
+hipError_t hipMemMap(
+    void* address, size_t size, size_t offset, hipMemGenericAllocationHandle_t handle,
+    unsigned long long flags) {
+    (void)address; (void)size; (void)offset; (void)handle; (void)flags;
+    return fail_at(3, 'M');
+}
+hipError_t hipMemUnmap(void* address, size_t size) {
+    (void)address; (void)size; return fail_at(6, 'U');
+}
+hipError_t hipMemSetAccess(
+    void* address, size_t size, const hipMemAccessDesc* desc, size_t count) {
+    (void)address; (void)size; (void)desc; (void)count; return fail_at(4, 'A');
+}
+hipError_t hipMemsetD8(hipDeviceptr_t address, unsigned char value, size_t size) {
+    (void)address; (void)value; (void)size; return fail_at(5, 'Z');
+}
+hipError_t hipMemcpyDtoH(void* host, hipDeviceptr_t device, size_t size) {
+    (void)device; note('D'); memset(host, 0, size); return hipSuccess;
+}
+hipError_t hipProfilerStart(void) { return hipSuccess; }
+hipError_t hipProfilerStop(void) { return hipSuccess; }
+"""
+
+_RUNONCE_HARNESS = r"""
+#include <hip/hip_runtime_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+void fake_reset(void);
+void fake_fail(int, int);
+const char* fake_calls(void);
+int wp_open(int*, char[33], char[32]);
+int wp_map(unsigned long long);
+int wp_zero(void);
+int wp_read(void*, unsigned long long, unsigned long long);
+int wp_unmap(void);
+const char* wp_error(void);
+#define CHECK(condition, code) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "check failed line %d: %s; calls=%s error=%s\n", \
+                __LINE__, #condition, fake_calls(), wp_error()); \
+        return code; \
+    } \
+} while (0)
+static int open_runtime(void) {
+    int ordinal = -1;
+    char uuid[33], bus[32];
+    return wp_open(&ordinal, uuid, bus) == 0 && ordinal == 0 ? 0 : 2;
+}
+static int cleanup_cases(void) {
+    struct Case { int op, code; const char* calls; const char* error; };
+    const struct Case cases[] = {
+        {1, 41, "R", "cannot reserve"},
+        {9, hipErrorInvalidValue, "RF", "must be at device address"},
+        {2, 42, "RCF", "cannot allocate"},
+        {3, 43, "RCMHF", "cannot map"},
+        {4, 44, "RCMAUHF", "cannot give access"},
+        {5, 45, "RCMAZUHF", "cannot clear"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        fake_reset();
+        fake_fail(cases[i].op, cases[i].code);
+        CHECK(wp_map(65536) == cases[i].code, 10);
+        CHECK(!strcmp(fake_calls(), cases[i].calls), 11);
+        CHECK(strstr(wp_error(), cases[i].error) != NULL, 12);
+        // Every failed map reset all ownership/resource state, so a clean map works.
+        fake_reset();
+        CHECK(wp_map(65536) == 0, 13);
+        CHECK(wp_unmap() == 0, 14);
+    }
+    puts("RUNONCE map-failures=reverse-cleanup state=reset");
+    return 0;
+}
+static int unmap_failures(void) {
+    CHECK(wp_map(65536) == 0, 20);
+    fake_reset();
+    fake_fail(6, 61);
+    fake_fail(7, 62);
+    fake_fail(8, 63);
+    CHECK(wp_unmap() == 61, 21);
+    CHECK(!strcmp(fake_calls(), "UHF"), 22);
+    CHECK(strstr(wp_error(), "cannot unmap") != NULL, 23);
+    fake_reset();
+    CHECK(wp_unmap() == 0, 24);
+    CHECK(!strcmp(fake_calls(), ""), 25);
+    CHECK(wp_map(65536) == 0, 26);
+    CHECK(wp_unmap() == 0, 27);
+    puts("RUNONCE unmap=UHF first-error=61 state=reset");
+    return 0;
+}
+static int fork_isolation(void) {
+    CHECK(wp_map(65536) == 0, 30);
+    fake_reset();
+    pid_t child = fork();
+    CHECK(child >= 0, 31);
+    if (child == 0) {
+        unsigned char byte = 0;
+        int zero = wp_zero();
+        int read = wp_read(&byte, 0, 1);
+        int unmap = wp_unmap();
+        int map = wp_map(65536);
+        _exit(zero != 0 && read != 0 && unmap != 0 && map != 0
+                      && !strcmp(fake_calls(), "") ? 0 : 1);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child, 32);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, 33);
+    CHECK(!strcmp(fake_calls(), ""), 34);
+    CHECK(wp_zero() == 0, 35);
+    unsigned char byte = 1;
+    CHECK(wp_read(&byte, 0, 1) == 0 && byte == 0, 36);
+    fake_reset();
+    CHECK(wp_unmap() == 0, 37);
+    CHECK(!strcmp(fake_calls(), "UHF"), 38);
+    puts("RUNONCE fork-child-calls=0 parent-mapping=intact");
+    return 0;
+}
+int main(int argc, char** argv) {
+    if (argc != 2 || open_runtime()) return 64;
+    if (!strcmp(argv[1], "cleanup")) return cleanup_cases();
+    if (!strcmp(argv[1], "unmap")) return unmap_failures();
+    if (!strcmp(argv[1], "fork")) return fork_isolation();
+    return 64;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def runonce_program(tmp_path_factory):
+    if CC is None:
+        pytest.skip("no offline C compiler")
+    root = tmp_path_factory.mktemp("runonce-native")
+    include = root / "include/hip"
+    include.mkdir(parents=True)
+    (include / "hip_runtime_api.h").write_text(_FAKE_HIP_HEADER)
+    fake = root / "fake_hip.c"
+    fake.write_text(_FAKE_HIP_C)
+    fake_lib = root / "libamdhip64.so"
+    _compile([
+        CC, "-O1", "-std=gnu99", "-shared", "-fPIC", f"-I{root / 'include'}",
+        str(fake), "-Wl,-soname,libamdhip64.so", "-o", str(fake_lib),
+    ])
+    shim_lib = root / "libwp_runonce_test.so"
+    _compile([
+        CC, "-O1", "-std=gnu99", "-shared", "-fPIC", "-D__HIP_PLATFORM_AMD__",
+        f"-I{root / 'include'}", str(RUNONCE_SOURCE), "-o", str(shim_lib), "-ldl",
+    ])
+    harness = root / "runonce_harness.c"
+    harness.write_text(_RUNONCE_HARNESS)
+    program = root / "runonce_harness"
+    _compile([
+        CC, "-O1", "-std=gnu99", f"-I{root / 'include'}", str(harness),
+        f"-L{root}", "-lwp_runonce_test", "-lamdhip64", f"-Wl,-rpath,{root}",
+        "-o", str(program), "-ldl",
+    ])
+    return program
+
+
+def test_hip_runonce_every_map_failure_cleans_up_in_reverse_order(runonce_program):
+    output = _run([runonce_program, "cleanup"])
+    assert "map-failures=reverse-cleanup" in output
+    assert "state=reset" in output
+
+
+def test_hip_runonce_unmap_runs_all_cleanup_and_keeps_first_error(runonce_program):
+    output = _run([runonce_program, "unmap"])
+    assert "unmap=UHF first-error=61 state=reset" in output
+
+
+def test_hip_runonce_fork_child_never_touches_parent_mapping(runonce_program):
+    output = _run([runonce_program, "fork"])
+    assert "fork-child-calls=0" in output
+    assert "parent-mapping=intact" in output
+
+
+def _make_dcs_headers(root):
+    include = root / "include/rocprofiler-sdk"
+    include.mkdir(parents=True)
+    (include / "fake.h").write_text(r"""
+#ifndef WP_FAKE_ROCPROFILER_H
+#define WP_FAKE_ROCPROFILER_H
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef int rocprofiler_status_t;
+typedef uint64_t rocprofiler_timestamp_t;
+typedef struct { uint64_t handle; } rocprofiler_context_id_t;
+typedef struct { uint64_t handle; } rocprofiler_counter_config_id_t;
+typedef struct { uint64_t handle; } rocprofiler_agent_id_t;
+typedef struct { uint64_t handle; } rocprofiler_counter_id_t;
+typedef struct { uint64_t handle; } rocprofiler_buffer_id_t;
+typedef struct { uint64_t value; } rocprofiler_user_data_t;
+typedef struct { const char* name; } rocprofiler_client_id_t;
+typedef void (*rocprofiler_client_finalize_t)(void*);
+typedef struct { uint64_t id; double counter_value; } rocprofiler_counter_record_t;
+typedef struct { const char* name; } rocprofiler_counter_info_v0_t;
+typedef struct { uint64_t instance_id; } fake_dimension_instance_t;
+typedef struct {
+    size_t size;
+    size_t dimensions_instances_count;
+    fake_dimension_instance_t** dimensions_instances;
+} rocprofiler_counter_info_v1_t;
+typedef int rocprofiler_agent_version_t;
+typedef struct {
+    int type;
+    rocprofiler_agent_id_t id;
+    unsigned domain;
+    unsigned location_id;
+    unsigned cu_count;
+    unsigned num_xcc;
+} rocprofiler_agent_v0_t;
+typedef void (*rocprofiler_device_counting_agent_cb_t)(
+    rocprofiler_context_id_t, rocprofiler_counter_config_id_t);
+typedef struct {
+    size_t size;
+    rocprofiler_status_t (*initialize)(rocprofiler_client_finalize_t, void*);
+    void (*finalize)(void*);
+    void* data;
+} rocprofiler_tool_configure_result_t;
+#define ROCPROFILER_STATUS_SUCCESS 0
+#define ROCPROFILER_STATUS_ERROR_FINALIZED -1
+#define ROCPROFILER_STATUS_ERROR -2
+#define ROCPROFILER_AGENT_TYPE_GPU 2
+#define ROCPROFILER_AGENT_INFO_VERSION_0 0
+#define ROCPROFILER_COUNTER_INFO_VERSION_0 0
+#define ROCPROFILER_COUNTER_INFO_VERSION_1 1
+#define ROCPROFILER_COUNTER_FLAG_NONE 0
+rocprofiler_status_t rocprofiler_get_timestamp(rocprofiler_timestamp_t*);
+rocprofiler_status_t rocprofiler_create_context(rocprofiler_context_id_t*);
+rocprofiler_status_t rocprofiler_start_context(rocprofiler_context_id_t);
+rocprofiler_status_t rocprofiler_stop_context(rocprofiler_context_id_t);
+rocprofiler_status_t rocprofiler_query_counter_info(
+    rocprofiler_counter_id_t, int, void*);
+rocprofiler_status_t rocprofiler_create_counter_config(
+    rocprofiler_agent_id_t, rocprofiler_counter_id_t*, size_t,
+    rocprofiler_counter_config_id_t*);
+rocprofiler_status_t rocprofiler_query_available_agents(
+    rocprofiler_agent_version_t,
+    rocprofiler_status_t (*)(rocprofiler_agent_version_t, const void**, size_t, void*),
+    size_t, void*);
+rocprofiler_status_t rocprofiler_iterate_agent_supported_counters(
+    rocprofiler_agent_id_t,
+    rocprofiler_status_t (*)(rocprofiler_agent_id_t, rocprofiler_counter_id_t*, size_t,
+                             void*),
+    void*);
+rocprofiler_status_t rocprofiler_configure_device_counting_service(
+    rocprofiler_context_id_t, rocprofiler_buffer_id_t, rocprofiler_agent_id_t,
+    void (*)(rocprofiler_context_id_t, rocprofiler_agent_id_t,
+             rocprofiler_device_counting_agent_cb_t, void*),
+    void*);
+rocprofiler_status_t rocprofiler_sample_device_counting_service(
+    rocprofiler_context_id_t, rocprofiler_user_data_t, int,
+    rocprofiler_counter_record_t*, size_t*);
+#ifdef __cplusplus
+}
+#endif
+#endif
+""")
+    for name in (
+        "agent.h",
+        "context.h",
+        "counter_config.h",
+        "counters.h",
+        "device_counting_service.h",
+        "fwd.h",
+        "registration.h",
+        "rocprofiler.h",
+    ):
+        (include / name).write_text('#include "fake.h"\n')
+
+
 # --- Astra Round-4 precise counterexample regressions (1 P0 + 3 P1) -------------------
 
 
@@ -450,3 +782,77 @@ def test_processes_seen_requires_every_declared_index(tmp_path, monkeypatch):
         "PID 7 is using 2 DRM device(s):\n0\nPID 8 is using 1 DRM device(s):\n1\n"
     ))
     assert amd._processes_seen(drm_root=drm) is None
+
+
+def test_half_overlap_counter_windows_flagged_and_excluded_from_pure_mean():
+    """P1-3: a DCS counter window whose bracket straddles the kernel boundary is flagged and
+    kept out of the pure in-kernel mean; every window's bracket, SCLK sample instant and
+    kernel_overlap_ratio are recorded."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from weaveprof.decode import _alignment
+
+    # Kernel window [1000, 2000] on the collector clock; the records' span matches it exactly.
+    timeline = SimpleNamespace(warps=np.array([(1000,)], dtype=[("end", "<f8")]))
+    dtype = np.dtype([("time", "<i8"), ("sm_active_pct", "<f8"),
+                      ("counter_window_begin_ns", "<i8"), ("counter_window_end_ns", "<i8"),
+                      ("sclk_sample_ns", "<i8")])
+    samples = np.array([
+        (1150, 50.0, 1100, 1200, 1190),   # fully inside
+        (2000, 90.0, 1900, 2100, 2090),   # straddles the kernel's end: half overlap
+        (1350, 70.0, 1300, 1400, 1390),   # fully inside
+    ], dtype=dtype)
+    aligned, block = _alignment.align_hardware(
+        timeline, (1000, 2000), samples, "dcs", resolution="time_series"
+    )
+    assert block["available"] is True
+    assert len(aligned) == 3  # the boundary window still rides along for the figure
+    # The pure in-kernel mean excludes the half-overlap window: (50 + 70) / 2, not with 90.
+    assert block["curves"]["sm_active_pct"]["mean"] == 60.0
+    assert block["boundary_windows_excluded"] == 1
+    windows = block["counter_windows"]
+    assert len(windows) == 3
+    assert [w["boundary_crossing"] for w in windows] == [False, True, False]
+    assert [w["kernel_overlap_ratio"] for w in windows] == [1.0, 0.5, 1.0]
+    assert windows[1]["counter_window_begin_ns"] == 1900
+    assert windows[1]["counter_window_end_ns"] == 2100
+    assert windows[1]["sclk_sample_ns"] == 2090
+
+
+def test_all_boundary_crossing_windows_keep_pure_curves_empty():
+    """P1-1 (Astra R4): when EVERY in-window counter window crosses the kernel boundary,
+    `boundary_windows_excluded` must agree with the pure in-kernel statistic. `curves` stays
+    empty (mean None, never the crossing windows' 50%); the rough crossing-window estimate is
+    reported separately in `boundary_inclusive_curves`, and the block stays JSON-safe."""
+    import json
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from weaveprof.decode import _alignment
+
+    # Kernel [100_000, 300_000] ns; the records' span matches it exactly (200_000 ns).
+    timeline = SimpleNamespace(warps=np.array([(200_000,)], dtype=[("end", "<f8")]))
+    dtype = np.dtype([("time", "<i8"), ("mfma_active_pct", "<f8"),
+                      ("counter_window_begin_ns", "<i8"), ("counter_window_end_ns", "<i8"),
+                      ("sclk_sample_ns", "<i8")])
+    samples = np.array([
+        (150_000, 20.0, 60_000, 160_000, 150_000),   # straddles the kernel's start: 0.6 overlap
+        (250_000, 80.0, 240_000, 340_000, 250_000),  # straddles the kernel's end: 0.6 overlap
+    ], dtype=dtype)
+    aligned, block = _alignment.align_hardware(
+        timeline, (100_000, 300_000), samples, "dcs", resolution="time_series"
+    )
+    assert block["available"] is True
+    assert len(aligned) == 2  # the crossing windows still ride along for the figure
+    assert block["boundary_windows_excluded"] == 2
+    # The pure in-kernel statistic is empty, never the crossing windows' (20 + 80) / 2.
+    assert block["curves"]["mfma_active_pct"]["mean"] is None
+    assert block["curves"]["mfma_active_pct"]["peak"] is None
+    assert block["boundary_inclusive_curves"]["mfma_active_pct"]["mean"] == pytest.approx(50.0)
+    assert block["boundary_note"]
+    assert [w["boundary_crossing"] for w in block["counter_windows"]] == [True, True]
+    assert [w["kernel_overlap_ratio"] for w in block["counter_windows"]] == [0.6, 0.6]
+    json.dumps(block, allow_nan=False)  # no NaN / non-serializable value leaks into summary.json
