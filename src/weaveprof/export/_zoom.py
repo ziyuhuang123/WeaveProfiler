@@ -38,10 +38,12 @@ from weaveprof.export._panel_b import (
     WAIT,
     Panel,
     _accumulate_intervals,
-    _aggregate_dense_row_bars,
+    _aggregate_dense_row_ribbon,
     _draw_zoom_box,
+    _eff_xlim,
     _executions,
     _places,
+    _ribbon_target_height_px,
 )
 from weaveprof.export._typography import (
     _build_warp_rows,
@@ -639,6 +641,8 @@ def _pick_micro_zoom_window(
 def _draw_warp_panel(
     ax: Any, panel: Panel, probe: ProbeSpec, colours: list[tuple[float, float, float]],
     *, is_zoom: bool, yt_fs: float, plot_w_px: float,
+    xlim_span: tuple[float, float] | None = None,
+    save_dpi: float | None = None,
 ) -> None:
     """Shared renderer for Panel C (unfolded warps or folded CTA/lane tracks) and Panel D."""
     from matplotlib.collections import LineCollection
@@ -651,7 +655,14 @@ def _draw_warp_panel(
     main_bar_rows_draw = set(bars["row"][bars["kind"] >= 0].tolist()) if len(bars) else set()
     x0_ax, x1_ax = panel.span
     x_span = max(x1_ax - x0_ax, 1e-9)
-    px_per_us = plot_w_px / x_span
+    eff_xlim = _eff_xlim(panel.span, xlim_span)
+    disp_span = max(eff_xlim[1] - eff_xlim[0], 1e-9)
+    px_per_us = plot_w_px / disp_span
+    # The full-core activity union row (extreme-concurrency serial chain) sits above row 0 and
+    # widens the y-span, so ribbon pixel budgets must divide by the real span, not the row count.
+    core_row_y, core_row_h = -1.25, 0.62
+    top_ylim = -1.9 if panel.core_activity else -0.5
+    ylim_span = max(n_rows, 1) - 0.5 - top_ylim
 
     def _has_sub_strip(row_id: int) -> bool:
         st = strip_by_row.get(row_id)
@@ -694,9 +705,29 @@ def _draw_warp_panel(
                     facecolors="#F1F5F9", edgecolors="none", linewidth=0.0, zorder=1.1,
                 )
 
+    # 0c. Full-core activity union row above the serial chain's real warp rows. It carries the
+    #     busy time of CTAs that span the representative chain and can never be gap-filled into
+    #     the warp rows, so the core's whole life is never left blank. A crisp divider separates
+    #     it from the W00..W{n-1} rows below; Panel D still magnifies only the representative CTA.
+    if panel.core_activity and x1_ax > x0_ax:
+        core_by_col: dict[Any, list[tuple[float, float]]] = {}
+        for c_s, c_e, c_k in panel.core_activity:
+            a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
+            if b_c <= a_c:
+                continue
+            col = colours[c_k] if 0 <= c_k < len(colours) else "#64748B"
+            core_by_col.setdefault(col, []).append((a_c, b_c - a_c))
+        for col, segs_c in core_by_col.items():
+            ax.broken_barh(
+                segs_c, (core_row_y - core_row_h / 2.0, core_row_h),
+                facecolors=col, edgecolors="none", linewidth=0.0, zorder=2.0,
+            )
+        ax.axhline(-0.62, color="#94A3B8", linewidth=1.0, zorder=1.3)
+
     # 1. Main region bars (zero `///` hatching) + async WAIT sub-bars
     row_tot_dur: dict[int, float] = {}
-    dense_rows: set[int] = set()
+    dense_rows: set[int] = set()  # rows whose raw bars are replaced by aggregated runs
+    ribbon_rows: set[int] = set()  # subset of dense_rows that actually painted a ribbon
     if not is_zoom and not panel.folded and len(bars):
         pos_b = bars[bars["kind"] >= 0]
         for r_i, d_i in zip(
@@ -709,18 +740,32 @@ def _draw_warp_panel(
                 sub_r = pos_b[pos_b["row"] == row_id]
                 if len(sub_r) < PANEL_C_DENSE_MIN_BARS:
                     continue
-                med_px = float(np.median(sub_r["end"] - sub_r["start"])) * px_per_us
-                if med_px >= PANEL_C_DENSE_MAX_MED_PX:
+                durs_r = np.maximum(0.0, sub_r["end"] - sub_r["start"])
+                widths_r = durs_r * px_per_us
+                med_px = float(np.median(widths_r))
+                tot_w = float(widths_r.sum())
+                wide_thresh = 2.0 * PANEL_C_DENSE_MAX_MED_PX
+                wide_share = (
+                    float(widths_r[widths_r >= wide_thresh].sum()) / tot_w
+                    if tot_w > 0.0
+                    else 0.0
+                )
+                if med_px >= PANEL_C_DENSE_MAX_MED_PX or wide_share > 0.5:
                     continue
-                runs = _aggregate_dense_row_bars(sub_r, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol)
-                if not runs:
-                    continue
-                dense_rows.add(row_id)
                 has_s = _has_sub_strip(row_id)
                 h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
+                sparse_runs, ribbons = _aggregate_dense_row_ribbon(
+                    sub_r, colours, n_bins=PANEL_C_DENSE_BINS, gap_tol=gap_tol,
+                    height_px=_ribbon_target_height_px(ax, h, ylim_span, save_dpi=save_dpi),
+                )
+                if not sparse_runs and not ribbons:
+                    continue
+                dense_rows.add(row_id)
+                if ribbons:
+                    ribbon_rows.add(row_id)
                 yrange = (yc - h / 2.0, h)
                 by_kind: dict[int, list[tuple[float, float]]] = {}
-                for a_r, c_r, k_r in runs:
+                for a_r, c_r, k_r in sparse_runs:
                     by_kind.setdefault(k_r, []).append((a_r, c_r - a_r))
                 for k_r, segs_k in by_kind.items():
                     ax.broken_barh(
@@ -734,13 +779,53 @@ def _draw_warp_panel(
                                 wide_segs, (yc + h / 2.0 - 0.06, 0.06),
                                 facecolors="#A87E45", edgecolors="none", linewidth=0.0, zorder=2.05,
                             )
+                for seg_s, seg_e, rgba in ribbons:
+                    ax.imshow(
+                        rgba,
+                        aspect="auto",
+                        interpolation="nearest",
+                        extent=(seg_s, seg_e, yc + h / 2.0, yc - h / 2.0),
+                        zorder=2.0,
+                    )
 
     if len(bars):
+        # Pre-index sorted level-0 bar starts per row so sliver/sparse widening never overwrites a
+        # subsequent stage on the same row or pulls off-window events into view.
+        nonwait_starts_by_row: dict[int, np.ndarray] = {}
+        any_starts_by_row: dict[int, np.ndarray] = {}
+        if not panel.folded:
+            lvl0_pos = bars[(bars["level"] == 0) & (bars["kind"] >= 0)]
+            if len(lvl0_pos):
+                for r_all in np.unique(lvl0_pos["row"]).tolist():
+                    any_starts_by_row[int(r_all)] = np.sort(
+                        lvl0_pos["start"][lvl0_pos["row"] == r_all]
+                    )
+                nw_mask = np.array(
+                    [not bool(probe.regions[int(k)].waiting) for k in lvl0_pos["kind"].tolist()],
+                    dtype=bool,
+                )
+                lvl0_nw = lvl0_pos[nw_mask]
+                for r_nw in np.unique(lvl0_nw["row"]).tolist():
+                    s_nw = lvl0_nw["start"][lvl0_nw["row"] == r_nw]
+                    nonwait_starts_by_row[int(r_nw)] = np.sort(s_nw)
+
+        def _row_cap_ends(
+            row_i: int, ends_arr: np.ndarray, *, nonwait_only: bool
+        ) -> np.ndarray:
+            src_map = nonwait_starts_by_row if nonwait_only else any_starts_by_row
+            s_sorted = src_map.get(row_i)
+            if s_sorted is None or not len(s_sorted):
+                return np.full(len(ends_arr), x1_ax, dtype=np.float64)
+            nxt_idx = np.searchsorted(s_sorted, ends_arr, side="left")
+            nxt_pos = np.minimum(nxt_idx, len(s_sorted) - 1)
+            nxt_cap = np.where(nxt_idx < len(s_sorted), s_sorted[nxt_pos], x1_ax)
+            return np.minimum(x1_ax, np.maximum(ends_arr, nxt_cap))
+
         for level in np.unique(bars["level"]):
             for kind in np.unique(bars["kind"][(bars["level"] == level) & (bars["kind"] >= 0)]):
                 these = bars[(bars["level"] == level) & (bars["kind"] == kind)]
                 is_wait = bool(probe.regions[kind].waiting)
-                z_base = 2.0 + 0.1 * int(level)
+                z_base = 2.0 + 0.1 * int(level) + (0.0 if is_wait else 0.015)
                 edge_col = "#9C7A4C" if is_wait else "#334155"
                 for row_id in np.unique(these["row"]).tolist():
                     if row_id in dense_rows:
@@ -753,33 +838,59 @@ def _draw_warp_panel(
                         h, yc = max(0.16, 0.42 - 0.08 * int(level)), row_id - 0.18
                     else:
                         h, yc = max(0.24, 0.72 - 0.14 * int(level)), float(row_id)
-                    starts, durs = sub["start"], sub["end"] - sub["start"]
+                    starts, ends = sub["start"], sub["end"]
+                    durs = ends - starts
                     yrange = (yc - h / 2.0, h)
+                    vis = (durs > 0.0) & (starts < x1_ax) & (ends > x0_ax)
+                    n_vis = max(1, int(vis.sum()))
+                    pitch_px = plot_w_px / n_vis
+                    min_sliver = (
+                        (not panel.folded)
+                        and int(level) == 0
+                        and (not is_wait)
+                        and pitch_px >= 4.0
+                    )
+                    if min_sliver and vis.any():
+                        cap_nw = _row_cap_ends(int(row_id), ends, nonwait_only=True)
+                        min_us = 1.35 / max(px_per_us, 1e-6)
+                        eff_ends = np.where(
+                            vis, np.maximum(ends, np.minimum(starts + min_us, cap_nw)), ends
+                        )
+                        eff_durs = eff_ends - starts
+                    else:
+                        eff_durs = durs
                     if is_zoom:
-                        wide = (durs * px_per_us) >= 6.0
+                        wide = (eff_durs * px_per_us) >= 6.0
                         if wide.any():
                             ax.broken_barh(
-                                list(zip(starts[wide], durs[wide], strict=True)), yrange,
+                                list(zip(starts[wide], eff_durs[wide], strict=True)), yrange,
                                 facecolors=colours[kind], edgecolors=edge_col,
-                                linewidth=0.45 if is_wait else 0.30, zorder=z_base,
+                                linewidth=0.45 if is_wait else 0.35, zorder=z_base,
                             )
                         if (~wide).any():
                             ax.broken_barh(
-                                list(zip(starts[~wide], durs[~wide], strict=True)), yrange,
+                                list(zip(starts[~wide], eff_durs[~wide], strict=True)), yrange,
                                 facecolors=colours[kind], edgecolors="none",
                                 linewidth=0.0, zorder=z_base,
                             )
                     else:
                         sparse = (
-                            not panel.folded and row_tot_dur.get(row_id, x_span) < 0.01 * x_span
+                            not panel.folded
+                            and int(level) == 0
+                            and row_tot_dur.get(row_id, x_span) < 0.01 * x_span
                         )
-                        draw_durs = (
-                            np.minimum(
-                                np.maximum(durs, 3.2 / max(px_per_us, 1e-6)),
-                                np.maximum(0.0, x1_ax - starts),
+                        if sparse and vis.any():
+                            cap_any = _row_cap_ends(int(row_id), ends, nonwait_only=False)
+                            sp_us = 3.2 / max(px_per_us, 1e-6)
+                            cur_ends = starts + eff_durs
+                            sp_ends = np.where(
+                                vis,
+                                np.maximum(cur_ends, np.minimum(starts + sp_us, cap_any)),
+                                cur_ends,
                             )
-                            if sparse else durs
-                        )
+                            draw_durs = sp_ends - starts
+                        else:
+                            draw_durs = eff_durs
                         ax.broken_barh(
                             list(zip(starts, draw_durs, strict=True)), yrange,
                             facecolors=colours[kind],
@@ -794,6 +905,72 @@ def _draw_warp_panel(
                                 (yc + h / 2.0 - 0.06, 0.06), facecolors="#A87E45",
                                 edgecolors="none", linewidth=0.0, zorder=z_base + 0.05,
                             )
+
+        # 1a. Crisp per-tile anti-fusion white dividers on unfolded rows (Panel C & Panel D)
+        if not panel.folded and x1_ax > x0_ax:
+            top_bars = bars[(bars["level"] == 0) & (bars["kind"] >= 0)]
+            t_sep_wide: list[list[tuple[float, float]]] = []
+            t_sep_med: list[list[tuple[float, float]]] = []
+            t_sep_compact: list[list[tuple[float, float]]] = []
+            for row_id in np.unique(top_bars["row"]).tolist() if len(top_bars) else ():
+                if row_id in dense_rows:
+                    continue
+                sub_t = top_bars[top_bars["row"] == row_id]
+                if len(sub_t) < 2:
+                    continue
+                ord_t = np.argsort(sub_t["start"], kind="mergesort")
+                s_arr = sub_t["start"][ord_t].tolist()
+                e_arr = sub_t["end"][ord_t].tolist()
+                k_arr = sub_t["kind"][ord_t].tolist()
+                clipped = [
+                    (max(x0_ax, s), min(x1_ax, e), k)
+                    for s, e, k in zip(s_arr, e_arr, k_arr, strict=True)
+                    if min(x1_ax, e) > max(x0_ax, s)
+                    and (
+                        (min(x1_ax, e) - max(x0_ax, s)) * px_per_us >= 1.2
+                        or not bool(probe.regions[int(k)].waiting)
+                    )
+                ]
+                if len(clipped) < 2:
+                    continue
+                has_s = _has_sub_strip(row_id)
+                h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
+                y_lo, y_hi = yc - h / 2.0, yc + h / 2.0
+                last_x = -math.inf
+                for (ps, pe, pk), (ns, ne, nk) in zip(clipped, clipped[1:], strict=False):
+                    gap_px = (ns - pe) * px_per_us
+                    if not (-1e-6 <= gap_px < 2.2):
+                        continue
+                    if pk != nk and not is_zoom:
+                        continue
+                    local_px = min(pe - ps, ne - ns) * px_per_us
+                    if local_px < 3.4:
+                        continue
+                    x_cut = min(max(0.5 * (pe + ns), x0_ax), x1_ax)
+                    if local_px >= 12.0:
+                        min_gap, bkt = 6.0, t_sep_wide
+                    elif local_px >= 5.5:
+                        min_gap, bkt = 4.2, t_sep_med
+                    else:
+                        min_gap, bkt = 3.4, t_sep_compact
+                    if (x_cut - last_x) * px_per_us >= min_gap:
+                        bkt.append([(x_cut, y_lo), (x_cut, y_hi)])
+                        last_x = x_cut
+            if t_sep_wide:
+                ax.add_collection(LineCollection(
+                    t_sep_wide, colors="#FFFFFF",
+                    linewidths=1.55 if is_zoom else 1.35, zorder=2.085,
+                ))
+            if t_sep_med:
+                ax.add_collection(LineCollection(
+                    t_sep_med, colors="#FFFFFF",
+                    linewidths=1.05 if is_zoom else 0.90, zorder=2.085,
+                ))
+            if t_sep_compact:
+                ax.add_collection(LineCollection(
+                    t_sep_compact, colors="#FFFFFF",
+                    linewidths=0.65, alpha=0.88, zorder=2.085,
+                ))
 
         waits = bars[bars["kind"] == WAIT]
         if len(waits):
@@ -878,8 +1055,8 @@ def _draw_warp_panel(
 
     # 2. Lower async depth strip + adaptive LOD indigo ▼ issue pins
     pin_stems, pin_x, pin_y, tick_segs = [], [], [], []
-    min_pin_gap = x_span * ((10.5 if is_zoom else 26.0) / max(plot_w_px, 400.0))
-    min_tick_gap = x_span * (3.0 / max(plot_w_px, 400.0))
+    min_pin_gap = disp_span * ((10.5 if is_zoom else 26.0) / max(plot_w_px, 400.0))
+    min_tick_gap = disp_span * (3.0 / max(plot_w_px, 400.0))
 
     if panel.async_rail_spans and x1_ax > x0_ax:
         rail_by_row: dict[int, list[tuple[float, float]]] = {}
@@ -989,29 +1166,32 @@ def _draw_warp_panel(
         else:
             _draw_zoom_box(ax, z0, z1, -0.5, n_rows, lw=1.55, fill=False)
 
-    ax.set_ylim(max(n_rows, 1) - 0.5, -0.5)
+    ax.set_ylim(max(n_rows, 1) - 0.5, top_ylim)
     t_locs, t_lbls = _select_warp_yticks(
         panel.rows, panel.row_roles, n_slots=panel.n_slots, slot_size=panel.slot_size
     )
+    if panel.core_activity and panel.core_activity_label:
+        t_locs = [core_row_y, *t_locs]
+        t_lbls = [panel.core_activity_label, *t_lbls]
     if t_locs:
         ax.set_yticks(t_locs, t_lbls, fontsize=yt_fs)
     else:
         ax.set_yticks([])
-    ax.set_xlim(*(panel.span if panel.span[1] > panel.span[0] else (0.0, 1.0)))
-    ax.tick_params(axis="x", labelsize=7.9, colors="#334155")
+    ax.set_xlim(*eff_xlim)
+    ax.tick_params(axis="x", labelsize=8.3, colors="#334155")
     ax.tick_params(axis="y", colors="#334155")
-    ax.set_ylabel(panel.y_label, fontsize=8.6, fontweight="bold", color="#1E293B")
+    ax.set_ylabel(panel.y_label, fontsize=9.1, fontweight="bold", color="#1E293B")
     x_label_text = panel.x_label
-    if not is_zoom and not panel.folded and dense_rows:
-        binned_rng = _format_binned_row_ranges(sorted(dense_rows), panel.rows)
-        binned_note = f"binned dominant stage on {binned_rng} (raw events in D)"
+    if not is_zoom and not panel.folded and ribbon_rows:
+        binned_rng = _format_binned_row_ranges(sorted(ribbon_rows), panel.rows)
+        binned_note = f"stage-share ribbon on {binned_rng} (raw events in D)"
         x_label_text = f"{x_label_text} · {binned_note}" if x_label_text else binned_note
-    ax.set_xlabel(x_label_text, fontsize=8.4, fontweight="bold", color="#1E293B")
+    ax.set_xlabel(x_label_text, fontsize=8.8, fontweight="bold", color="#1E293B")
     for s in ("top", "right"):
         ax.spines[s].set_color("#E2E8F0")
     for s in ("left", "bottom"):
         ax.spines[s].set_color("#94A3B8")
     ax.set_title(
-        panel.title, loc="center", fontsize=9.9, fontweight="bold",
+        panel.title, loc="center", fontsize=10.4, fontweight="bold",
         color=ZOOM_ACCENT if is_zoom else "#0F172A", pad=6,
     )
