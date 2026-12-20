@@ -8,7 +8,7 @@ Not responsible for: the recorder itself (recorders), building or running.
 """
 
 from weaveprof.backends.runtimes import hip as recorder
-from weaveprof.frontends.cuda_cpp import CudaCpp
+from weaveprof.engine.frontends.cuda_cpp import CudaCpp
 
 
 class HipCpp(CudaCpp):

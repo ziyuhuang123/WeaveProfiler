@@ -16,12 +16,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 from weaveprof.backends.runtimes import cuda as recorder
-from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import InjectionPlan, RecorderConstants
-from weaveprof.frontends.cuda_cpp import instrument, local, scope
-from weaveprof.frontends.cuda_cpp.tree import parse_files
+from weaveprof.engine.formats.feedback import Problem, Rejected
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.frontends.base import InjectionPlan, RecorderConstants
+from weaveprof.engine.frontends.cuda_cpp import instrument, local, scope
+from weaveprof.engine.frontends.cuda_cpp.tree import parse_files
 
 
 class CudaCpp:

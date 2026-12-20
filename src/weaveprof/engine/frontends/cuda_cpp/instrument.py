@@ -22,7 +22,7 @@ lines. A probe's comment names the declarations it records for.
 import re
 from collections import defaultdict
 
-from weaveprof.frontends.base import InjectionPlan, ProbeSite
+from weaveprof.engine.frontends.base import InjectionPlan, ProbeSite
 
 END = 0x8000_0000  # set in the id of a probe that ends something
 LAST_ID = 0x07FF_FFFF  # the bits above belong to the recorder's own tags

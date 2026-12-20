@@ -18,11 +18,11 @@ from typing import Any
 
 from tree_sitter import Node
 
-from weaveprof.formats.feedback import Problem, Rejected, pointer
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import Mark, ProbeSite, SiteKind
-from weaveprof.frontends.cuda_cpp.tree import (
+from weaveprof.engine.formats.feedback import Problem, Rejected, pointer
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.frontends.base import Mark, ProbeSite, SiteKind
+from weaveprof.engine.frontends.cuda_cpp.tree import (
     LOOPS,
     MACROS,
     Source,
