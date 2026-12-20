@@ -7,12 +7,12 @@ from types import SimpleNamespace
 import pytest
 
 import weaveprof
-from weaveprof import seal
-from weaveprof.formats import artifacts
-from weaveprof.formats import run as run_format
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.seal import Dependency, SealFile, Status
-from weaveprof.formats.vocab import ExitCode
+from weaveprof.engine import seal
+from weaveprof.engine.formats import artifacts
+from weaveprof.engine.formats import run as run_format
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.seal import Dependency, SealFile, Status
+from weaveprof.engine.formats.vocab import ExitCode
 
 SOURCE = "matmul.cu"
 KERNEL = "__global__ void gemm() {}\n"

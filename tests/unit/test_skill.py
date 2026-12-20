@@ -8,9 +8,9 @@ import subprocess
 
 import pytest
 
-from weaveprof import cli, hosts, install
-from weaveprof.hosts.base import NAME, SKILL
-from weaveprof.install._hosts import SKILL_FILE
+from weaveprof.integrations import cli, hosts, install
+from weaveprof.integrations.hosts.base import NAME, SKILL
+from weaveprof.integrations.install._hosts import SKILL_FILE
 
 pytest.importorskip("mcp", reason="the MCP SDK is only needed by `weaveprof mcp`")
 from tests.unit.test_mcp_server import asked  # noqa: E402 - needs the skip above

@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from weaveprof import runonce
-from weaveprof.formats import records
+from weaveprof.engine.formats import records
 from weaveprof.runonce import RunOnceError
 
 
