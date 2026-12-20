@@ -25,6 +25,7 @@ from weaveprof.engine.frontends.sass_binary import (
     _matches_symbol,
     _nvbit,
     _parse_sass,
+    _plan_identity,
 )
 
 SAMPLE_SASS = """\
@@ -271,9 +272,11 @@ def test_offline_plan_diff_has_zero_side_effects_and_blocks_symlinks(
     tsv = (copy / PLAN_FILE).read_text("utf-8").strip().splitlines()
     meta = tsv[0].split("\t")
     assert meta[:6] == ["#meta", "sm_90a", "_Z4gemmPfPKfS1_i", "10", "0", "90"]
+    assert len(meta) == 8 and meta[7] == "90"
     assert meta[6] == _cfg.func_digest(_parse_sass("kernel.sass", SAMPLE_SASS)[0].insts)
-    rows = "".join(ln + "\n" for ln in tsv[1:])
-    assert meta[7] == hashlib.sha256(rows.encode("utf-8")).hexdigest() and meta[8] == "90"
+    identity = _plan_identity(plan)
+    assert identity[0] == hashlib.sha256((copy / PLAN_FILE).read_bytes()).hexdigest()
+    assert identity[3] == (copy / PLAN_FILE).read_text("utf-8")
     by_pc = {(r.split("\t")[1], r.split("\t")[2]): r.split("\t")[4] for r in tsv[1:]}
     assert by_pc[("20", "0")] == "1" and by_pc[("30", "0")] == "0" and by_pc[("30", "1")] == "0"
     assert any(m.kind == SiteKind.ISSUE for s in plan.sites for m in s.marks)
@@ -338,7 +341,8 @@ _PEELED = (
     "        /*0020*/                   STG.E [R8], R5 ;\n"
     "        /*0030*/                   EXIT ;\n"
     "        /*0040*/                   FFMA R5, R5, R6, R7 ;\n"
-    "        /*0050*/              @P1  BRA 0x0020 ;\n"
+    "        /*0050*/                   BRA 0x0020 ;\n"
+    "        /*0060*/                   EXIT ;\n"
 )
 _TWO_ENTRIES = (
     "arch = sm_90a\nFunction : _Z1kPf\n"
@@ -456,7 +460,7 @@ def test_p1_5_the_tool_cache_key_covers_every_rebuild_dependency(
     core = tmp_path / "core"
     core.mkdir()
     (core / "libnvbit.a").write_bytes(b"nvbit-core-1")
-    for header in _nvbit._HEADERS:
+    for header in ("nvbit.h", "nvbit_tool.h", "cuda.h"):
         (core / header).write_text("#pragma once\n", encoding="utf-8")
     seen: list[object] = []
 
@@ -465,8 +469,12 @@ def test_p1_5_the_tool_cache_key_covers_every_rebuild_dependency(
         return subprocess.CompletedProcess(cmd, 0, "nvcc release 13.3\n", "")
 
     monkeypatch.setattr(_nvbit.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        _nvbit.shutil, "which",
+        lambda name: f"/tool/{name}" if name in ("nvcc", "c++") else None,
+    )
     key = _nvbit._cache_key("SRC", "90", core, ("-O3",))
-    assert seen == [["nvcc", "--version"]]
+    assert seen == [["/tool/nvcc", "--version"], ["/tool/c++", "--version"]]
     assert _nvbit._cache_key("SRC2", "90", core, ("-O3",)) != key  # the recorder
     assert _nvbit._cache_key("SRC", "100", core, ("-O3",)) != key  # the exact SM
     assert _nvbit._cache_key("SRC", "90", core, ("-O2",)) != key  # the flags
@@ -481,6 +489,14 @@ def test_p1_5_the_tool_cache_key_covers_every_rebuild_dependency(
     (core / "transitive_extra.h").write_text("#pragma once // v1\n", encoding="utf-8")
     assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key
     (core / "transitive_extra.h").unlink()
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) == key
+    nested = core / "nested" / "detail" / "inner.h"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("#pragma once // v1\n", encoding="utf-8")
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key
+    nested.write_text("#pragma once // v2\n", encoding="utf-8")
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key
+    nested.unlink()
     assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) == key
     for name, extra in (("_HOST_FLAGS", "-cloning=yes"), ("_LINK_LIBS", "-lcudart")):
         old = getattr(_nvbit, name)
@@ -505,7 +521,7 @@ def test_p1_5_the_placed_tool_is_addressed_by_its_own_sha256(
 
     def fake_run(cmd, **kw):
         cmds.append(list(cmd))
-        if cmd[:2] == ["nvcc", "--version"]:
+        if cmd[1:] == ["--version"]:
             return subprocess.CompletedProcess(cmd, 0, "v13.3", "")
         Path(cmd[cmd.index("-o") + 1]).write_bytes(payload)
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -563,3 +579,19 @@ def test_p0_7_an_ordinary_last_instruction_leaves_the_function() -> None:
     assert ("open_at_exit", 5) in bad and ("unreachable_end", 6) in bad
     # The same shape with the end on the last instruction stays legal: it closes before exit.
     assert _cfg.prove_region(fall_off, (3,), 5, 3) == []
+
+
+def test_p0_n8_trailing_dead_and_predicated_direct_branches_report_open_at_exit() -> None:
+    dead = _cfg_insts(
+        "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0010*/              @!PT NOP ;\n"
+    )
+    assert _cfg.successors(dead)[4] == ((), True)
+    assert ("open_at_exit", 4) in _cfg.prove_region(dead, (3,), 6, 3)
+    for mnem in ("BRA", "JMP"):
+        branch = _cfg_insts(
+            "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+            f"        /*0010*/              @P0  {mnem} 0x0 ;\n"
+        )
+        assert _cfg.successors(branch)[4] == ((3,), True)
+        assert ("open_at_exit", 4) in _cfg.prove_region(branch, (3,), 6, 3)

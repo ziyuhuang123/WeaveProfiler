@@ -20,9 +20,7 @@ SOURCE = Path(runtime_pkg.__file__).parent / "wp_nvbit_tool.cu"
 TEXT = SOURCE.read_text(encoding="utf-8")
 DEVICE = TEXT.split("#else  // host half")[0]
 HOST = TEXT.split("#else  // host half")[1]
-REFUSE_INSTALL = (
-    "if (!install(ctx, f, dev, name)) { nvbit_enable_instrumented(ctx, f, false); return; }"
-)
+REFUSE_INSTALL = "if (!install(ctx, f, dev, name)) { revoke(ctx, f); return; }"
 REVOKE = "nvbit_enable_instrumented(ctx, f, false)"
 
 
@@ -70,7 +68,10 @@ def test_p0_1_the_allocation_descriptor_binds_run_process_and_device():
     assert 'field(text, "pid")' in HOST
     assert 'field(text, "gpu_uuid") != uuid' in HOST
     assert 'strtoull(field(text, "base").c_str(), nullptr, 0) != WP_BASE' in HOST
-    assert 'strtoull(field(text, "bytes").c_str(), nullptr, 0) < need_bytes()' in HOST
+    assert "file_bytes < need_bytes() || !file_bid || !file_handle" in HOST
+    assert "CU_POINTER_ATTRIBUTE_BUFFER_ID" in HOST
+    assert "cuMemRetainAllocationHandle(&live_h, (void*)WP_BASE)" in HOST
+    assert "live_bid == file_bid && retained && (uint64_t)live_h == file_handle" in HOST
     assert "alloc_ok(dev)" in HOST
 
 
@@ -88,10 +89,12 @@ def test_p0_1_every_refusal_after_enabling_revokes_the_instrumentation():
 def test_p0_2_the_launch_ordinal_is_central_on_the_host_and_mutex_protected():
     """Audit P0-2: with target_launch=1 and two segments, L1 opened segment 0 and L2
     opened segment 1, splicing one timeline out of two dispatches."""
-    assert "std::map<std::pair<CUcontext, CUfunction>, uint64_t> g_ord;" in HOST
-    assert "const uint64_t ordinal = ++g_ord[{ctx, f}];" in HOST
+    assert "std::map<FuncKey, uint64_t> g_ord;" in HOST
+    assert "pending.next_ord = g_ord[{ctx, f}] + 1ull;" in HOST
+    assert "g_ord[{ctx, f}] = pending.next_ord;" in HOST
+    assert "++g_ord" not in HOST
     assert "std::lock_guard<std::mutex> lk(g_mu);" in HOST
-    assert "nvbit_set_at_launch(ctx, f, token, stream);" in HOST
+    assert "nvbit_set_at_launch(ctx, f, pending.token, stream);" in HOST
     assert "nvbit_add_call_arg_launch_val64" in HOST
     # The device never selects on its own per-segment count.
     assert "seen != target_launch" not in DEVICE
@@ -158,18 +161,27 @@ def test_p0_3_exact_arch_and_every_site_and_exit_are_checked_before_enabling():
 def test_p0_3_a_plan_without_metadata_or_a_foreign_digest_never_reaches_the_device():
     init = HOST.split("void nvbit_at_init()")[1].split("void nvbit_at_cuda_event")[0]
     assert "meta && !g_func.empty() && g_n_ins > 0" in init
-    assert "!g_func_digest.empty() && !g_plan_digest.empty()" in init
-    assert "!want.empty() && computed == g_plan_digest && computed == want" in init
-    assert 'g_rules.push_back(r); plan.update(ln + "\\n");' in init
-    assert 'g_valid = meta' in init
+    assert "plan.update(ln + \"\\n\");" in init
+    assert 'g_func_digest == env("WP_SASS_FUNC_DIGEST")' in init
+    assert 'std::to_string(g_sm) == env("WP_SASS_EXPECTED_SM")' in init
+    assert "g_plan_digest == want" in init
+    assert "g_valid = !bad && meta" in init
     assert "g_valid = !g_rules.empty()" not in HOST
 
 
 def test_p0_4_the_manifest_name_carries_run_id_pid_and_gpu_uuid():
     """Audit P0-4 counterexample A: two GPUs of one PID both wrote .wp_sass_runtime.<pid>.json."""
     assert 'g_runtime + "." + g_run_id + "." + std::to_string(pid) + "." + uuid + ".json"' in HOST
-    assert 'const std::string tmp = dst + "." + std::to_string(pid) + ".tmp";' in HOST
-    assert "std::rename(tmp.c_str(), dst.c_str()) != 0" in HOST
+    assert (
+        'const std::string tmp = it->second.dst + "." + '
+        'std::to_string((long)getpid()) + ".tmp";'
+    ) in HOST
+    assert "std::rename(tmp.c_str(), it->second.dst.c_str()) != 0" in HOST
+    install = HOST.split("bool install(")[1].split("void reset_ordinals")[0]
+    assert "std::rename" not in install and "launch_committed" not in install
+    assert '\\"launch_committed\\":true' in HOST
+    assert '\\"launch_ordinal\\":" << ordinal' in HOST
+    assert '\\"launch_token\\":" << token' in HOST
     assert '"run_id":"' not in HOST  # the run id is the one this run was handed, not a literal
     assert 'json_str(g_run_id)' in HOST and 'json_str(uuid)' in HOST
 
@@ -183,13 +195,17 @@ def test_p0_5_no_instruction_is_ever_synthesized_from_a_resource_delta():
     assert "m[mn] += 1;" in counts  # every count comes from one real instruction
     assert "+ sb" not in HOST and "max(1," not in HOST and "Op(" not in HOST
     assert '\\"inst_binary_observed\\":' in HOST
-    assert "post.size() != pre_n || digest_of(post) != g_func_digest" in HOST
+    assert "post.size() != pre_n || inst_fd != g_func_digest" in HOST
+    assert '\\"inst_func_digest\\":" << json_str(inst_fd)' in HOST
+    assert '\\"inserted_open\\":" << inserted_open' in HOST
+    assert '\\"inserted_close\\":" << inserted_close' in HOST
     assert '\\"inst_stl\\":" << istl' in HOST and '\\"orig_stl\\":" << ostl' in HOST
 
 
 def test_p1_2_the_lowest_active_lane_records_and_predicated_sites_are_guarded():
     assert "__activemask()" in DEVICE
-    assert "if (wp_lane() != (uint32_t)(__ffs((int)__activemask()) - 1)) return;" in DEVICE
+    assert "if (wp_lane() != (uint32_t)(__ffs((int)active) - 1)) return;" in DEVICE
+    assert "atomicExch(reinterpret_cast<uint32_t*>(live_ptr) + seg, active);" in DEVICE
     assert "if (lane != 0u) return" not in DEVICE
     install = HOST.split("bool install(")[1]
     assert install.count("nvbit_add_call_arg_guard_pred_val(ins)") == 2  # guarded probe + EXIT
@@ -264,6 +280,7 @@ def test_p0_1_the_helper_hands_over_the_exact_mapped_size(tmp_path, monkeypatch)
     assert json.loads(path.read_text()) == {
         "run_id": "run42", "pid": os.getpid(), "gpu_uuid": uuid,
         "base": records.BASE, "bytes": (1 << 21) + 4096,
+        "buffer_id": 0, "alloc_handle": 0, "clear_seq": 0,
     }
     assert not list(tmp_path.glob("*.tmp"))
     assert 'g_alloc + "." + pid + "." + uuid + ".json"' in HOST
@@ -308,10 +325,10 @@ def test_p0_n2_a_partial_predicated_exit_never_closes_the_warp():
     """Audit P0-N2: with only some lanes taking a predicated EXIT, closing the whole warp
     dropped every later probe of the surviving lanes and truncated the timeline."""
     body = DEVICE.split("void wp_sass_close(")[1].split("\n}")[0]
-    guard = next(ln.strip() for ln in body.splitlines() if "return;" in ln and "lanes" in ln)
-    assert "lanes != active" in guard
-    assert body.index("lanes != active") < body.index("h[0] = WP_STATE_CLOSED")
-    # A surviving lane's probe is NOT restricted to all-active: it still records.
+    assert "uint32_t prev = atomicAnd(live + seg, ~lanes);" in body
+    assert "if ((prev & ~lanes) != 0u) return;" in body
+    assert body.index("atomicAnd") < body.index("WP_STATE_CLOSED")
+    assert "lanes != active" not in body
     probe = DEVICE.split("void wp_sass_probe(")[1].split("\n}")[0]
     assert "lanes != active" not in probe
 
@@ -321,10 +338,11 @@ def test_p0_1_every_launch_rechecks_the_allocation_even_when_already_installed()
     being written as if it were still the mapping the helper described."""
     event = HOST.split("void nvbit_at_cuda_event(")[1]
     assert "} else if (!alloc_ok(dev)) {" in event
-    branch = event.split("} else if (!alloc_ok(dev)) {")[1].split("\n    }")[0]
-    assert "nvbit_enable_instrumented(ctx, f, false)" in branch
-    assert "g_done[ctx].erase(f);" in branch and "return;" in branch
-    assert event.index("} else if (!alloc_ok(dev))") < event.index("const uint64_t ordinal")
+    branch = event.split("} else if (!alloc_ok(dev)) {")[1].split("\n")[0]
+    assert "revoke(ctx, f); return;" in branch
+    assert "nvbit_enable_instrumented(ctx, f, false)" in HOST.split("void revoke(")[1]
+    assert "g_done[ctx].erase(f);" in HOST.split("void revoke(")[1]
+    assert event.index("} else if (!alloc_ok(dev))") < event.index("pending.next_ord")
 
 
 def test_p0_2_ordinals_reset_only_after_a_successful_memset_and_owner_is_read_atomically():
@@ -332,8 +350,10 @@ def test_p0_2_ordinals_reset_only_after_a_successful_memset_and_owner_is_read_at
     and owner mixed an atomicCAS write with a plain read."""
     event = HOST.split("void nvbit_at_cuda_event(")[1]
     memset = event.split("API_CUDA_cuMemsetD8_v2 ||")[1].split("\n    }")[0]
-    assert "is_exit && (!status || *status == CUDA_SUCCESS)" in memset
-    assert "!is_exit &&" not in event
+    assert "is_exit && status != nullptr && *status == CUDA_SUCCESS" in memset
+    assert "p->uc == 0" in memset and "p->N == mapped_bytes" in memset
+    assert "cseq > g_clear_seq[ctx]" in memset
+    assert "cuMemsetD8Async" not in event
     assert "atomicAdd((unsigned long long*)(info + WP_INFO_OWNER_), 0ull)" in DEVICE
     assert "*reinterpret_cast<uint64_t*>(info + WP_INFO_OWNER_)" not in DEVICE
 
@@ -344,12 +364,78 @@ def test_p1_4_the_segment_index_and_the_probe_slot_bound_are_explicit():
     assert "return (uint64_t)cta * (uint64_t)w + (uint64_t)(tid >> 5);" in DEVICE
     assert "if (seg >= (uint64_t)n_seg)" in DEVICE
     probe = DEVICE.split("void wp_sass_probe(")[1].split("\n}")[0]
-    assert "idx + 1u >= (1u << log2)" in probe
+    assert "wp_reserve(h + 1, 1u, cap)" in probe
+    assert "if (old > cap || need > cap - old) return 0u;" in DEVICE
+    assert "uint32_t old = atomicAdd(p, 0u);" in DEVICE
+    assert "wp_sat_add(h + 1, 1u" not in probe.split("uint64_t cyc")[0].split("if (co)")[0]
 
 
 def test_p1_5_unload_invalidates_the_contexts_install_state_and_ordinals():
     """Audit P1-5: a reused CUfunction handle after module/library unload must re-verify."""
     event = HOST.split("void nvbit_at_cuda_event(")[1]
     unload = event.split("API_CUDA_cuCtxDestroy_v2")[1].split("\n    }")[0]
-    assert "is_exit && (!status || *status == CUDA_SUCCESS)" in unload
-    assert "reset_ordinals(ctx); g_done.erase(ctx);" in unload
+    assert "is_exit && status != nullptr && *status == CUDA_SUCCESS" in unload
+    assert "reset_ordinals(ctx); g_done.erase(ctx); g_clear_seq.erase(ctx);" in unload
+    assert "cuMemFree(lit->second); g_live.erase(lit);" in event
+
+
+def test_p1_5_teardown_preserves_committed_manifests():
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    unload = event.split("API_CUDA_cuCtxDestroy_v2")[1].split("\n    }")[0]
+    assert "if (!it->second.committed) unlink(it->second.dst.c_str());" in unload
+    assert "it = g_pending.erase(it);" in unload
+
+
+def test_p0_1_alloc_descriptor_clear_sequence_precedes_zero_and_unlink_precedes_unmap(
+    tmp_path, monkeypatch,
+):
+    from weaveprof import runonce
+
+    prefix, uuid = tmp_path / "alloc", "ab" * 16
+    path = Path(f"{prefix}.{os.getpid()}.{uuid}.json")
+    events = []
+
+    class Core:
+        def open(self):
+            return {"uuid": uuid, "ordinal": 0}
+
+        def sync(self, context):
+            pass
+
+        def map(self, nbytes):
+            events.append("map")
+
+        def base(self):
+            return records.BASE
+
+        def mapped_size(self):
+            return 4096
+
+        def buffer_id(self):
+            return 17
+
+        def alloc_handle(self):
+            return 19
+
+        def zero(self):
+            events.append(("zero", json.loads(path.read_text())["clear_seq"]))
+
+        def unmap(self):
+            events.append(("unmap", path.exists()))
+
+    core = Core()
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "calls": 2, "out_dir": str(tmp_path / "out"), "lib_dir": str(tmp_path / "lib"),
+        "buffer_bytes": 4096,
+    }))
+    monkeypatch.setattr(runonce, "_core", lambda *a, **k: core)
+    monkeypatch.setattr(runonce, "_ran", False)
+    monkeypatch.setenv(runonce.PLAN, str(plan))
+    monkeypatch.setenv(runonce.ALLOC_ENV, str(prefix))
+    monkeypatch.setenv(runonce.RUN_ID_ENV, "run-life")
+    runonce.run(lambda: None, outputs={})
+    assert [e for e in events if isinstance(e, tuple) and e[0] == "zero"] == [
+        ("zero", 1), ("zero", 2),
+    ]
+    assert ("unmap", False) in events and not path.exists()

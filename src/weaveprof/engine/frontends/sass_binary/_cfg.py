@@ -33,14 +33,14 @@ def successors(insts: dict) -> dict[int, tuple[tuple[int, ...] | None, bool]]:
     for ln, ins in insts.items():
         fall = (nxt[ln],) if ln in nxt else ()
         if ins.dead:
-            out[ln] = (fall, False)
+            out[ln] = (fall, not fall)
         elif ins.mnem in ("EXIT", "RET"):
             out[ln] = (fall if ins.pred else (), True)
         elif ins.mnem in IND_BR or (ins.mnem in DIR_BR and ins.target not in pcs):
             out[ln] = (None, False)
         elif ins.mnem in DIR_BR:
             taken = (pcs[ins.target],)
-            out[ln] = (taken + fall if ins.pred else taken, False)
+            out[ln] = (taken + fall if ins.pred else taken, bool(ins.pred and not fall))
         else:
             out[ln] = (fall, not fall)
     return out

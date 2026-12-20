@@ -77,6 +77,7 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
         "outputs": {},
     }
     core = None
+    alloc = None
     try:
         backend = plan.get("backend") or _DEFAULT_BACKEND
         if backend == _DEFAULT_BACKEND:
@@ -93,10 +94,10 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
         if plan.get("buffer_bytes"):
             core.map(plan["buffer_bytes"])
             result["buffer_at"] = hex(core.base())
-            _alloc_descriptor(plan, core, result)
+            alloc = _alloc_descriptor(plan, core, result)
             _write_status(out, "mapped")
         for number in range(1, plan["calls"] + 1):
-            _one_call(call, outputs, plan, core, out, number, result)
+            _one_call(call, outputs, plan, core, out, number, result, alloc)
         _write_status(out, "done")
     except BaseException as error:
         result["error"] = f"{type(error).__name__}: {error}"
@@ -104,6 +105,8 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
     finally:
         try:
             if core is not None:
+                if alloc is not None:
+                    alloc["path"].unlink(missing_ok=True)
                 core.unmap()
         except RunOnceError as error:
             result.setdefault("error", f"{type(error).__name__}: {error}")
@@ -127,33 +130,38 @@ def _write_status(out: Path, stage: str) -> None:
 ALLOC_ENV, RUN_ID_ENV = "WP_SASS_ALLOC", "WP_SASS_RUN_ID"
 
 
-def _alloc_descriptor(plan: Mapping[str, Any], core: "_Core", result: dict) -> None:
-    """Describe this process's record-buffer allocation for the runtime injector.
+def _write_alloc(path: Path, body: Mapping[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(body))
+    os.replace(tmp, path)
 
-    The injector runs inside this same process but cannot ask the helper what it mapped:
-    a first-address access check would accept any mapping anyone else put at that address,
-    and would not notice a buffer too short for its trailing launch metadata. So the
-    allocator itself writes the identity (run, process, device) and the exact base and
-    byte size, and the injector verifies the driver's own address range against it.
-    """
+
+def _alloc_descriptor(
+    plan: Mapping[str, Any], core: "_Core", result: dict
+) -> dict[str, Any] | None:
+    """Publish the driver's allocation identity and its helper-clear sequence."""
     prefix = os.environ.get(ALLOC_ENV)
     run_id = os.environ.get(RUN_ID_ENV)
     if not prefix or not run_id:
-        return
+        return None
     uuid = (result.get("device") or {}).get("uuid") or ""
     if not uuid:
         raise RunOnceError("the record buffer was mapped but the device reported no UUID")
     path = Path(f"{prefix}.{os.getpid()}.{uuid}.json")
     body = {
-        "run_id": run_id,
-        "pid": os.getpid(),
-        "gpu_uuid": uuid,
-        "base": core.base(),
-        "bytes": core.mapped_size(),
+        "run_id": run_id, "pid": os.getpid(), "gpu_uuid": uuid,
+        "base": core.base(), "bytes": core.mapped_size(),
+        "buffer_id": getattr(core, "buffer_id", lambda: 0)(),
+        "alloc_handle": getattr(core, "alloc_handle", lambda: 0)(), "clear_seq": 0,
     }
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(body))
-    os.replace(tmp, path)
+    _write_alloc(path, body)
+    return {"path": path, "body": body}
+
+
+def _before_zero(alloc: dict[str, Any] | None) -> None:
+    if alloc is not None:
+        alloc["body"]["clear_seq"] += 1
+        _write_alloc(alloc["path"], alloc["body"])
 
 
 def _parse_timeout(raw: Any, *, allow_str: bool) -> float | None:
@@ -259,8 +267,9 @@ def _serialized_mark(plan: dict, core: "_Core", start: bool) -> None:
         _wait_barrier(out_root, "mark.start.*", expected, phase, timeout_s)
 
 
-def _one_call(call, outputs, plan, core, out: Path, number: int, result: dict) -> None:
+def _one_call(call, outputs, plan, core, out: Path, number: int, result: dict, alloc=None) -> None:
     if plan.get("buffer_bytes"):
+        _before_zero(alloc)
         core.zero()
     first, last = plan.get("mark_calls") or (None, None)
     core.sync(f"before call {number}")
@@ -335,6 +344,9 @@ class _Core:
         library.wp_error.restype = ctypes.c_char_p
         library.wp_base.restype = ctypes.c_ulonglong
         library.wp_mapped_size.restype = ctypes.c_ulonglong
+        for name in ("wp_buffer_id", "wp_alloc_handle"):
+            if (fn := getattr(library, name, None)) is not None:
+                fn.restype = ctypes.c_ulonglong
         library.wp_map.argtypes = [ctypes.c_ulonglong]
         library.wp_read.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
         library.wp_copy.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
@@ -363,6 +375,14 @@ class _Core:
     def mapped_size(self) -> int:
         """Bytes the driver really backed and mapped: the request rounded to granularity."""
         return self.lib.wp_mapped_size()
+
+    def buffer_id(self) -> int:
+        fn = getattr(self.lib, "wp_buffer_id", None)
+        return int(fn()) if fn is not None else 0
+
+    def alloc_handle(self) -> int:
+        fn = getattr(self.lib, "wp_alloc_handle", None)
+        return int(fn()) if fn is not None else 0
 
     def map(self, nbytes: int) -> None:
         self._check(self.lib.wp_map(nbytes))
