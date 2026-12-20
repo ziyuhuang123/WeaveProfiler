@@ -6,8 +6,9 @@ Not responsible for: aligning collector samples, or computing summary metrics.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,7 +19,7 @@ from weaveprof.formats.probe import (
     ProbeSpec,
 )
 from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import InjectionPlan, SiteKind
+from weaveprof.frontends.base import InjectionPlan, RecorderConstants, SiteKind
 from weaveprof.model import (
     CROSS_WARP_JITTER_NS,
     RATE_NONE,
@@ -26,6 +27,7 @@ from weaveprof.model import (
     RATE_OWN,
     RATE_SM_FIT,
     Timeline,
+    local_async_ctas,
 )
 
 END = 0x8000_0000
@@ -270,6 +272,452 @@ def _exactly(got: int, want: int, what: str, where: str = "") -> None:
         f"{what}{f' ({where})' if where else ''}: {got} instead of {want} (off by {got - want})",
         measured,
     )
+
+
+def read_timeline(
+    records_file: Path,
+    constants: RecorderConstants,
+    plan: InjectionPlan,
+    cu_rows: Mapping[int, int] | None = None,
+    *,
+    timer_hz: int = 1_000_000_000,
+    timer_domains: Sequence[Sequence[int]] = (),
+    timer_domain_offsets_ticks: Mapping[int, int] | None = None,
+    timer_domain_uncertainty_ns: int | None = None,
+) -> Timeline:
+    """Decode one GPU's record buffer. Unpaired or out-of-order records are
+    counted in the timeline, not raised: judging them is the records check's.
+
+    `timer_hz` is the device description's wall-anchor tick rate: the anchors are
+    counts of that timer, and every time below is in nanoseconds. `timer_domains`
+    are its groups of compute units with independent static timer zeros, and
+    `timer_domain_offsets_ticks` the calibrated constant offset of each domain's
+    timer relative to domain 0 (see `timeline_of`).
+    """
+    raw = records_file.read_bytes()
+    buffer = records.split(raw, constants.segment_log2, constants.n_segments)
+    return timeline_of(
+        buffer, constants.warps_per_cta, plan, cu_rows,
+        timer_hz=timer_hz, timer_domains=timer_domains,
+        timer_domain_offsets_ticks=timer_domain_offsets_ticks,
+        timer_domain_uncertainty_ns=timer_domain_uncertainty_ns,
+    )
+
+
+def timeline_of(
+    buffer: records.Buffer,
+    warps_per_cta: int,
+    plan: InjectionPlan,
+    cu_rows: Mapping[int, int] | None = None,
+    *,
+    timer_hz: int = 1_000_000_000,
+    timer_domains: Sequence[Sequence[int]] = (),
+    timer_domain_offsets_ticks: Mapping[int, int] | None = None,
+    timer_domain_uncertainty_ns: int | None = None,
+) -> Timeline:
+    """One GPU's records, decoded into its timeline (Spec 4.1 item 5).
+
+    Does: give every warp that opened a segment its own line from cycles to nanoseconds
+    (where a rate can come from is the ordered list in this module's docstring); pair
+    each region's begin with its end, and each wait of an async operation with its
+    issue, within a warp and across warps; group the warps by the declarations they
+    actually executed; and work out the software numbers of the summary.
+    Does not: judge any of it (`checks`) or show it (`export`). Where the arithmetic
+    proves a bound on a number it raises `Impossible` rather than writing the number
+    out, which is this module's rule and applies here like everywhere in it.
+
+    `warps_per_cta` is the recorded launch's, as the recorder wrote it down, and it is
+    the only thing that turns a segment's number into a CTA and a warp within it: a
+    segment is one warp, and nothing in the buffer says which CTA it belonged to.
+
+    `cu_rows` is the device's persisted physical-unit -> display-row map. A warp keeps its
+    `physical_id` exactly as the anchor carried it, and its `sm` is the row that map gives
+    that unit (the unit's own id when the map has no row for it yet). Neither depends on
+    which units this run happened to observe, so one physical unit is the same row in
+    every subset of them.
+
+    `timer_hz` is the wall-anchor tick rate the device description declares. The
+    anchors count that timer, not nanoseconds: a timer slower than 1 GHz makes every
+    duration below longer than its tick count, so the two anchor deltas are scaled
+    once, here, before any rate is fitted from them.
+
+    `timer_domains` are the device's groups of compute units whose wall timers have
+    independent static zeros. The constant offset of each group's timer is NOT measured
+    from the records: activity may reach the groups at genuinely different times, and
+    zeroing each group at its own earliest entry would erase that scheduling delay.
+    Instead `timer_domain_offsets_ticks` carries the offsets calibrated on the machine
+    (`offset[d] = T_d(t_sync) - T_0(t_sync)`, domain 0 the reference, so `offset[0]` is
+    0). Each anchor has its domain's offset subtracted as an integer, then ONE global
+    origin -- the earliest adjusted entry -- is removed, preserving real cross-domain
+    scheduling. When activity spans more than one declared domain and the offsets are
+    missing or incomplete, `Uncalibrated` refuses the unified timeline; a single active
+    domain needs no offsets. `timer_domain_uncertainty_ns` is the calibration's error
+    bound, validated and carried for the metadata, not used in the arithmetic.
+    """
+    if not isinstance(timer_hz, int) or isinstance(timer_hz, bool) or timer_hz <= 0:
+        raise Uncalibrated(
+            f"timer_hz must be a positive integer, got {timer_hz!r}",
+            {"timer_hz": timer_hz if isinstance(timer_hz, int) else str(timer_hz)},
+        )
+    if timer_domain_uncertainty_ns is not None and (
+        not isinstance(timer_domain_uncertainty_ns, int)
+        or isinstance(timer_domain_uncertainty_ns, bool)
+        or timer_domain_uncertainty_ns < 0
+    ):
+        raise Uncalibrated(
+            "timer_domain_uncertainty_ns must be a non-negative integer, "
+            f"got {timer_domain_uncertainty_ns!r}",
+            {"uncertainty_ns": str(timer_domain_uncertainty_ns)},
+        )
+    opened = np.nonzero(buffer.state != 0)[0]
+    flat = buffer.records.reshape(-1)
+    size = buffer.records.shape[1]
+    base = opened * size
+    count = _record_count(buffer, opened)
+    # Closed with its exit anchor: the last two records are the anchor and its cycle count. A
+    # full segment is marked closed too, but has no room for them: its last records are probes.
+    last = base + np.maximum(count - 1, 2)
+    closed = (
+        (count >= _FIRST + 2)
+        & (flat["tag"][last - 1] == records.TAG_CLOSE)
+        & (flat["tag"][last] == records.TAG_CLOCK)
+    )
+    # Each warp's line from cycles to ns: the entry anchor and, if there is one, the exit anchor.
+    # The wall timer counts ticks since the epoch (about 1.8e18): subtract the earliest entry as
+    # integers first, or a float64 would keep it only to the nearest 256 ticks.
+    wall0 = flat["clock"][base + 1].astype(np.int64)
+    anchor = flat["aux"][base + 1].astype(np.int64)
+    sparse = (anchor & records.AUX_SPARSE_PHYSICAL) != 0
+    if sparse.any():
+        if not sparse.all():
+            raise Impossible("mixed sparse and dense physical compute-unit anchor encodings")
+    physical = np.where(sparse, anchor & ~records.AUX_SPARSE_PHYSICAL, anchor)
+    is_sparse = bool(sparse.any())
+    # The display row comes from the device's persisted map, never from ranking the units
+    # this run observed: that ranking renumbers one physical unit in every subset of them.
+    # A natively dense platform keeps its hardware numbering: the map is a sparse-only aid.
+    sm = (
+        physical
+        if cu_rows is None or not is_sparse
+        else np.array([cu_rows.get(int(p), int(p)) for p in physical], dtype=np.int64)
+    )
+    # Time domains and cycle counters belong to hardware units, independent of display rows.
+    zero_shift = _domain_shifts(physical, timer_domains, timer_domain_offsets_ticks)
+    wall0 = wall0 - zero_shift
+    origin = wall0.min() if len(opened) else 0
+    ns_per_tick = 1e9 / timer_hz
+    t0 = (wall0 - origin).astype(np.float64) * ns_per_tick
+    t1 = np.where(
+        closed, flat["clock"][last - 1].astype(np.int64) - zero_shift - origin, 0
+    ).astype(np.float64) * ns_per_tick
+    c0 = flat["clock"][base + 2].astype(np.int64)
+    c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
+    rate, rate_from = _rates(closed, t0, t1, c0, c1, physical)
+    # The probes' records, all warps after one another, in each warp's order.
+    stop = np.where(closed, count - 2, count)
+    lengths = np.maximum(stop - _FIRST, 0)
+    row = np.repeat(np.arange(len(opened)), lengths)
+    offset = np.arange(lengths.sum()) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+    chosen = flat[base[row] + _FIRST + offset]
+    cycles = chosen["clock"].astype(np.int64)
+    time = t0[row] + (cycles - c0[row]) * rate[row]
+    tags = chosen["tag"]
+    same = row[1:] == row[:-1]
+    # Before changing this mask, or anything that makes `c0` vary inside one warp,
+    # note numpy temporary elision: `cycles` above may be modified in place by
+    # `cycles - c0[row]` on an affected numpy build, and this line still gets the
+    # right answer only because `same` selects pairs within one warp (where the
+    # same `c0` is subtracted from both sides in int64, so it cancels). Widening
+    # the mask across warps or letting `c0` vary within a warp breaks that
+    # cancellation and silently corrupts `out_of_order`.
+    backwards = np.nonzero((np.diff(cycles) < 0) & same)[0]
+    first_out_of_order = (
+        (int(tags[backwards[0]]), int(tags[backwards[0] + 1])) if len(backwards) else None
+    )
+    warps = np.zeros(len(opened), WARP)
+    warps["segment"] = opened
+    warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
+    warps["sm"], warps["physical_id"] = sm, physical
+    warps["start"] = t0
+    end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
+    warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
+    warps["closed"], warps["lost"], warps["records"] = closed, buffer.lost[opened], lengths
+    warps["launches"] = buffer.launches[opened]
+    warps["unwrapped"], warps["stale"] = buffer.unwrapped[opened], buffer.stale[opened]
+    warps["start_cycles"], warps["rate"], warps["rate_from"] = c0, rate, rate_from
+
+    tag_of = {
+        (mark.ref, mark.kind): site.id | (0 if site.before else END)
+        for site in plan.sites
+        for mark in site.marks
+    }
+    spans, unpaired, nested, refs = {}, {}, [], []
+    for (ref, kind), begin in sorted(tag_of.items()):
+        if kind not in _PAIRS:
+            continue
+        pairs, lost = _pair(tags, begin, tag_of[(ref, _PAIRS[kind])], row)
+        span = np.zeros(len(pairs), SPAN)
+        span["segment"] = opened[row[pairs[:, 0]]]
+        span["start"], span["end"] = time[pairs[:, 0]], time[pairs[:, 1]]
+        span["slot"] = chosen["aux"][pairs[:, 0]]
+        span["parent"] = -1
+        spans[ref], unpaired[ref] = span, lost
+        if kind == SiteKind.REGION_BEGIN:
+            nested.append((len(refs), pairs, span))
+            refs.append(ref)
+    table = _nest(nested)
+    for index, ref in enumerate(refs):
+        spans[ref]["parent"] = table["parent"][table["ref"] == index]
+    unknown = int((~np.isin(tags, np.fromiter(tag_of.values(), np.uint32, len(tag_of)))).sum())
+    issues = {}
+    for (ref, kind), tag in sorted(tag_of.items()):
+        if kind == SiteKind.ISSUE:
+            hit = np.nonzero(tags == tag)[0]
+            issue = np.zeros(len(hit), ISSUE)
+            issue["segment"], issue["time"] = opened[row[hit]], time[hit]
+            issue["slot"] = chosen["aux"][hit]
+            issues[ref.rsplit("/", 1)[0]] = issue
+    waits_without_issue, back_to_back = {}, {}
+    for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
+        waits, issue = _waits_of(spans, op), issues.get(op, np.zeros(0, ISSUE))
+        loc_ctas = local_async_ctas(waits, issue, warps_per_cta)
+        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta, loc_ctas).sum())
+        back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
+    ordering = (
+        _cross_domain_ordering(
+            warps, spans, issues, _domain_map(timer_domains), timer_domain_uncertainty_ns
+        )
+        if timer_domain_uncertainty_ns and len(timer_domains) > 1
+        else None
+    )
+    return Timeline(
+        warps_per_cta,
+        warps,
+        spans,
+        table,
+        tuple(refs),
+        issues,
+        unpaired,
+        len(backwards),
+        unknown,
+        waits_without_issue,
+        first_out_of_order,
+        back_to_back,
+        buffer.grid,
+        buffer.block,
+        len(buffer.state),
+        buffer.dynamic_shared if any(buffer.grid) else None,
+        mixed_launch=buffer.mixed_launch,
+        sparse_physical=is_sparse,
+        cross_domain_ordering=ordering,
+    )
+
+
+def _domain_map(timer_domains: Sequence[Sequence[int]]) -> dict[int, int]:
+    """Unit -> domain index, from declarations that must be non-empty, pairwise disjoint,
+    and made of plain integers.
+
+    A unit is a compute-unit number, so a `bool` or a fractional value is not one: `0.9`
+    truncated to 0 would silently place a warp in the reference domain, and `True` would
+    claim unit 1. Both are refused instead of coerced.
+    """
+    domain_of: dict[int, int] = {}
+    for index, units in enumerate(timer_domains):
+        if not len(units):
+            raise Uncalibrated(
+                f"timer domain {index} declares no units", {"domain": index}
+            )
+        for unit in units:
+            if not isinstance(unit, int) or isinstance(unit, bool):
+                raise Uncalibrated(
+                    f"unit {unit!r} of timer domain {index} is not an integer compute-unit "
+                    "number",
+                    {"domain": index, "unit": str(unit)},
+                )
+            if unit in domain_of:
+                raise Uncalibrated(
+                    f"unit {unit} belongs to timer domains {domain_of[unit]} and {index}",
+                    {"unit": unit, "domains": [domain_of[unit], index]},
+                )
+            domain_of[unit] = index
+    return domain_of
+
+
+_INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def _domain_shifts(
+    sm: np.ndarray,
+    timer_domains: Sequence[Sequence[int]],
+    offsets: Mapping[int, int] | None,
+) -> np.ndarray:
+    """Per warp: the calibrated constant of its domain's wall timer, to subtract from
+    both its anchors (integer ticks).
+
+    The declarations must be non-empty and pairwise disjoint, and every observed unit
+    must belong to exactly one declared domain. When the observed activity spans more
+    than one domain, a calibrated offset must cover every active domain (domain 0 the
+    reference, offset 0). Anything else raises `Uncalibrated`: the unified timeline is
+    refused, never fabricated by zeroing each domain at its own earliest entry.
+    """
+    shift = np.zeros(len(sm), dtype=np.int64)
+    if not len(timer_domains):
+        return shift
+    domain_of = _domain_map(timer_domains)
+    if not len(sm):
+        return shift
+    unassigned = sorted({int(s) for s in sm} - set(domain_of))
+    if unassigned:
+        raise Uncalibrated(
+            f"observed units {unassigned} belong to no declared timer domain",
+            {"units": unassigned, "domains": [list(map(int, u)) for u in timer_domains]},
+        )
+    active = sorted({domain_of[int(s)] for s in sm})
+    if len(active) < 2:
+        return shift
+    if offsets is None:
+        raise Uncalibrated(
+            f"activity spans timer domains {active} but no calibrated cross-domain "
+            "offsets were provided; a unified timeline would fabricate concurrency",
+            {"domains": active},
+        )
+    uncalibrated = [d for d in active if d not in offsets]
+    if uncalibrated:
+        raise Uncalibrated(
+            f"timer domains {uncalibrated} have no calibrated offset (active: {active})",
+            {"domains": active, "uncalibrated": uncalibrated},
+        )
+    for d in active:
+        value = offsets[d]
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise Uncalibrated(
+                f"offset of timer domain {d} is not an integer: {value!r}",
+                {"domain": d, "offset": str(value)},
+            )
+        if not _INT64_MIN <= value <= _INT64_MAX:
+            raise Uncalibrated(
+                f"offset of timer domain {d} does not fit the int64 tick arithmetic: "
+                f"{value!r}",
+                {"domain": d, "offset": str(value), "int64_max": _INT64_MAX},
+            )
+    if 0 in active and offsets[0] != 0:
+        raise Uncalibrated(
+            f"domain 0 is the calibration reference: its offset must be 0, got {offsets[0]}",
+            {"offset_0": offsets[0]},
+        )
+    for i, s in enumerate(sm):
+        shift[i] = offsets[domain_of[int(s)]]
+    return shift
+
+
+_ORDERING_EXAMPLES = 8  # named ambiguous pairs kept for the reader; the counts are complete
+
+
+def _ordering_window(a: int, b: int, uncertainty_ns: int) -> int:
+    """The error bound on a time DIFFERENCE between two domains: each non-reference
+    domain's offset is known only to +/- `uncertainty_ns`, and the reference (domain 0)
+    contributes nothing, so the two bounds add."""
+    return uncertainty_ns * ((a != 0) + (b != 0))
+
+
+def _cross_domain_ordering(
+    warps: np.ndarray,
+    spans: dict[str, np.ndarray],
+    issues: dict[str, np.ndarray],
+    domain_of: Mapping[int, int],
+    uncertainty_ns: int,
+) -> dict[str, Any] | None:
+    """Which cross-domain orderings the calibration's error window cannot decide.
+
+    A calibrated offset is not exact: it is the midpoint of the handshake's feasible
+    interval, with `uncertainty_ns` on either side. Two events on different domains whose
+    gap falls inside that window are therefore NOT provably ordered -- the measurement
+    cannot say which came first -- and a reader who takes their printed order as causality
+    claims more than was measured. This counts those pairs (warp entries, and the issue
+    and wait events of each async operation) and names a few of them.
+
+    None when there is nothing cross-domain to be unsure about: one active domain, no
+    warps, or an exact calibration (`uncertainty_ns == 0`).
+    """
+    if uncertainty_ns <= 0 or not len(warps):
+        return None
+    dom = np.array([domain_of[int(s)] for s in warps["physical_id"]], dtype=np.int64)
+    active = sorted(set(dom.tolist()))
+    if len(active) < 2:
+        return None
+    by_domain = {d: np.nonzero(dom == d)[0] for d in active}
+    examples: list[dict[str, Any]] = []
+    starts, segments = warps["start"], warps["segment"]
+    warp_pairs = warp_ambiguous = 0
+    for i, a in enumerate(active):
+        for b in active[i + 1:]:
+            window = _ordering_window(a, b, uncertainty_ns)
+            ia, ib = by_domain[a], by_domain[b]
+            warp_pairs += len(ia) * len(ib)
+            order = np.argsort(starts[ib], kind="stable")
+            other = starts[ib][order]
+            lo = np.searchsorted(other, starts[ia] - window, side="left")
+            hi = np.searchsorted(other, starts[ia] + window, side="right")
+            warp_ambiguous += int((hi - lo).sum())
+            for k in np.nonzero(hi > lo)[0][: _ORDERING_EXAMPLES - len(examples)]:
+                j = order[lo[k]]
+                examples.append({
+                    "kind": "warp_start",
+                    "segments": [int(segments[ia[k]]), int(segments[ib[j]])],
+                    "domains": [a, b],
+                    "times_ns": [round(float(starts[ia[k]]), 3), round(float(starts[ib[j]]), 3)],
+                    "gap_ns": round(float(starts[ib[j]] - starts[ia[k]]), 3),
+                    "window_ns": window,
+                })
+    async_pairs = async_ambiguous = 0
+    for op, issue in sorted(issues.items()):
+        waits = _waits_of(spans, op)
+        if not len(issue) or not len(waits):
+            continue
+        i_dom = dom[np.searchsorted(segments, issue["segment"])]
+        w_dom = dom[np.searchsorted(segments, waits["segment"])]
+        for a in active:
+            times_a = np.sort(issue["time"][i_dom == a])
+            if not len(times_a):
+                continue
+            for b in active:
+                if a == b:
+                    continue
+                window = _ordering_window(a, b, uncertainty_ns)
+                mine = waits["start"][w_dom == b]
+                async_pairs += len(times_a) * len(mine)
+                lo = np.searchsorted(times_a, mine - window, side="left")
+                hi = np.searchsorted(times_a, mine + window, side="right")
+                async_ambiguous += int((hi - lo).sum())
+                for k in np.nonzero(hi > lo)[0][: _ORDERING_EXAMPLES - len(examples)]:
+                    examples.append({
+                        "kind": "async_issue_wait",
+                        "op": op,
+                        "domains": [a, b],
+                        "wait_start_ns": round(float(mine[k]), 3),
+                        "issue_time_ns": round(float(times_a[lo[k]]), 3),
+                        "gap_ns": round(float(mine[k] - times_a[lo[k]]), 3),
+                        "window_ns": window,
+                    })
+    return {
+        "cross_domain_ordering_uncertainty_ns": uncertainty_ns,
+        "domains_active": active,
+        "widest_ordering_window_ns": max(
+            _ordering_window(a, b, uncertainty_ns)
+            for i, a in enumerate(active) for b in active[i + 1:]
+        ),
+        "cross_domain_warp_pairs": warp_pairs,
+        "ordering_ambiguous_warp_pairs": warp_ambiguous,
+        "cross_domain_async_pairs": async_pairs,
+        "ordering_ambiguous_async_pairs": async_ambiguous,
+        "examples": examples,
+        "note": (
+            "the cross-domain offsets are calibrated to +/- "
+            f"{uncertainty_ns} ns each, so a gap between two domains smaller than the "
+            "sum of their bounds is not a proven ordering: the pairs counted here may "
+            "have happened in the other order, and are not evidence of causality"
+        ),
+    }
 
 
 def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
