@@ -41,11 +41,16 @@ def _compact_diagnostics(diag: Mapping[str, Any]) -> dict[str, Any]:
     return {str(k): _json_safe(v) for k, v in diag.items()}
 
 
+def _count_key(raw: Any) -> int | str:
+    """A PID stays an int and a GPU label stays a string: GPU "0" is never read as PID 0."""
+    return str(raw) if isinstance(raw, str) else int(raw)
+
+
 def launches_per_call(
-    counts: Mapping[int, int],
+    counts: Mapping[int | str, int],
     calls: int,
     launch: int | None,
-    diagnostics: Mapping[int, Mapping[str, Any]] | None = None,
+    diagnostics: Mapping[int | str, Mapping[str, Any]] | None = None,
     run_name: str | None = None,
 ) -> tuple[int | None, list[Problem]]:
     """How many times each traced call launched the profiled kernel, from each
@@ -58,19 +63,28 @@ def launches_per_call(
     a missing process/empty capture (`capture_missing`) from a process that ran other
     kernels without matching the profiled symbol (`symbol_mismatch`). More than one a
     call needs probe.json's `launch`, below that number (UI 1.8 item 1).
+
+    A key is a PID, or the GPU label when several GPUs share one PID. Its type is kept:
+    a label is never coerced to a number, so GPU "0" neither collides with PID 0 nor
+    misses its own `diagnostics` entry, and every problem says which kind it names.
     """
     calls = int(calls)
     launch = int(launch) if launch is not None else None
     if calls <= 0:
         raise ValueError(f"calls must be positive, got {calls}")
     problems: list[Problem] = []
-    per_call: dict[int, int] = {}
-    items = sorted((int(raw_pid), int(raw_count)) for raw_pid, raw_count in counts.items())
-    for pid, count in items:
-        raw_diag = diagnostics.get(pid) if diagnostics is not None else None
+    per_call: dict[int | str, int] = {}
+    items = sorted(
+        ((_count_key(raw), int(raw_count)) for raw, raw_count in counts.items()),
+        key=lambda item: (isinstance(item[0], str), item[0]),
+    )
+    for key, count in items:
+        raw_diag = diagnostics.get(key) if diagnostics is not None else None
         diag = _compact_diagnostics(raw_diag) if raw_diag is not None else None
+        named = f"GPU {key}" if isinstance(key, str) else f"process {key}"
+        ident: dict[str, Any] = {"gpu": key} if isinstance(key, str) else {"pid": key}
         if count == 0:
-            measured: dict[str, Any] = {"pid": pid, "launches": 0, "calls": calls}
+            measured: dict[str, Any] = {**ident, "launches": 0, "calls": calls}
             if run_name is not None:
                 measured["run"] = run_name
             if diag is not None:
@@ -79,13 +93,13 @@ def launches_per_call(
                 if not seen or total <= 0:
                     origin = "capture_missing"
                     what = (
-                        f"process {pid} had 0 traced kernels in {calls} traced calls "
+                        f"{named} had 0 traced kernels in {calls} traced calls "
                         "(PID absent or outside capture range)"
                     )
                 else:
                     origin = "symbol_mismatch"
                     what = (
-                        f"process {pid} ran {total} other traced kernels in {calls} traced "
+                        f"{named} ran {total} other traced kernels in {calls} traced "
                         "calls but 0 matched the profiled kernel symbol"
                     )
                 measured["origin"] = origin
@@ -93,12 +107,12 @@ def launches_per_call(
                 measured["diagnostics"] = diag
             else:
                 what = (
-                    f"process {pid} matched 0 launches of the profiled kernel in "
+                    f"{named} matched 0 launches of the profiled kernel in "
                     f"{calls} traced calls"
                 )
             problems.append(_problem(Check.OVERHEAD, what, Action.NONE, "user", measured=measured))
         elif count < 0 or count % calls:
-            measured = {"pid": pid, "launches": count, "calls": calls}
+            measured = {**ident, "launches": count, "calls": calls}
             if run_name is not None:
                 measured["run"] = run_name
             if diag is not None:
@@ -106,7 +120,7 @@ def launches_per_call(
             problems.append(
                 _problem(
                     Check.OVERHEAD,
-                    f"process {pid} launched the profiled kernel {count} times in "
+                    f"{named} launched the profiled kernel {count} times in "
                     f"{calls} traced calls: not the same number in each call",
                     Action.NONE,
                     "user",
@@ -114,7 +128,7 @@ def launches_per_call(
                 )
             )
         else:
-            per_call[pid] = count // calls
+            per_call[key] = count // calls
     if len(set(per_call.values())) > 1:
         diff_measured: dict[str, Any] = {"per_call": {str(p): n for p, n in per_call.items()}}
         if run_name is not None:

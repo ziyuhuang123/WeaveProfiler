@@ -289,6 +289,7 @@ def test_records_of_a_well_formed_run_pass_with_their_numbers(tmp_path):
         "unknown": 0,
         "unwrapped_warps": 0,
         "stale_warps": 0,
+        "mixed_launch_gpus": [],
         "back_to_back_issues": 0,
         "flags": [],
     }
