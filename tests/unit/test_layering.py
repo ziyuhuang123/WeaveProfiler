@@ -20,11 +20,11 @@ from weaveprof.formats import artifacts
 
 ROOT = Path(weaveprof.__file__).parent
 
-DESCRIPTIONS = {"formats", "model", "frontends", "platforms", "hosts"}
+DESCRIPTIONS = {"_moved", "formats", "model", "frontends", "backends", "hosts"}
 CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal"}
 ORCHESTRATION = {"pipeline", "doctor"}
 ACCESS = {"cli", "mcp_server", "install"}
-IN_KERNEL = {"recorders", "runonce"}
+IN_KERNEL = {"runtimes", "runonce"}
 
 # Names of devices, vendors, vendor tools and kernel languages: the ones in
 # use now and the ones on the roadmap (Spec 4.2). Short ones match as words.
@@ -36,34 +36,42 @@ SPECIFIC_NAMES = re.compile(
 )
 
 
+def _component(parts: list[str]) -> str:
+    """Resolve a qualified name to the component whose import rules apply."""
+    if parts[0] in {"engine", "integrations"}:
+        return parts[1] if len(parts) > 1 else parts[0]
+    if parts[:2] == ["backends", "runtimes"]:
+        return "runtimes"
+    return {"platforms": "backends", "recorders": "runtimes"}.get(parts[0], parts[0])
+
+
 def _imported(path: Path) -> set[str]:
-    """Top-level weaveprof modules that the file at `path` imports."""
     found = set()
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.ImportFrom):
-            # A relative import would hide the module name from this test.
             assert node.level == 0, f"relative import in {path}"
-            parts = node.module.split(".")
-            if parts[0] == "weaveprof":
-                found.update(parts[1:2] or [alias.name for alias in node.names])
+            names = [f"{node.module}.{alias.name}" for alias in node.names]
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                parts = alias.name.split(".")
-                if parts[0] == "weaveprof":
-                    found.update(parts[1:2])
+            names = [alias.name for alias in node.names]
+        else:
+            continue
+        for name in names:
+            root, *parts = name.split(".")
+            if root == "weaveprof" and parts:
+                found.add(_component(parts))
     return found
 
 
+def _owner(path: Path) -> str:
+    return _component(list(path.relative_to(ROOT).with_suffix("").parts))
+
+
 def _files(layer: set[str]) -> list[Path]:
-    files = []
-    for name in sorted(layer):
-        single = ROOT / f"{name}.py"
-        files += [single] if single.exists() else sorted((ROOT / name).rglob("*.py"))
-    return files
+    return sorted(p for p in ROOT.rglob("*.py") if _owner(p) in layer)
 
 
 def test_every_module_belongs_to_a_layer():
-    present = {path.stem for path in ROOT.iterdir() if not path.name.startswith("_")}
+    present = {_owner(p) for p in ROOT.rglob("*.py") if not _owner(p).startswith("__")}
     assert present == DESCRIPTIONS | CAPABILITIES | ORCHESTRATION | ACCESS | IN_KERNEL
 
 
@@ -74,7 +82,7 @@ def test_descriptions_import_only_descriptions_and_the_layer_below(path):
 
 @pytest.mark.parametrize("path", _files(CAPABILITIES), ids=lambda p: p.stem)
 def test_capabilities_do_not_import_each_other(path):
-    own_package = path.relative_to(ROOT).parts[0]
+    own_package = _owner(path)
     assert _imported(path) - {own_package} <= DESCRIPTIONS
 
 
