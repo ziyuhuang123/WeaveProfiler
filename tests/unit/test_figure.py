@@ -3559,7 +3559,7 @@ def test_hardware_alignment_note_and_unicode_scale_multiplier(tmp_path):
     )
     card_joined = " | ".join(info["hw_card_texts"])
     assert "Tensor Active ×4: peak 24.0%, mean 24.0%" in card_joined
-    assert "100 kHz · low alignment (±1.1%)" in card_joined
+    assert "100 kHz requested · low alignment (±1.1%)" in card_joined
 
     # 3. Default `None` keeps card clean; overly long note truncates cleanly without overflow
     info_none = figure._draw(
