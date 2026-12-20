@@ -18,7 +18,7 @@ import pytest
 
 from tests.unit.test_decode import PLAN, make
 from tests.unit.test_pipeline import call  # noqa: F401 - the offline profile fixture
-from tests.unit.test_ppu_platform import _Done, _gpu
+from tests.unit.test_ppu_platform import _Done, _gpu, _kern_row, _kernel_db
 from weaveprof import decode, pipeline, platforms
 from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.vocab import ExitCode, HardwareMode
@@ -29,7 +29,10 @@ from weaveprof.platforms.ppu import (
     _CALIBRATION_PROBE,
     _CALIBRATION_ROUNDS,
     Ppu,
+    _branch_target,
     _card_calibration,
+    _dispatch_offset,
+    _pingpong_offset,
 )
 
 # --- P0: one card's offsets are not another card's -----------------------------
@@ -465,3 +468,446 @@ def test_env_offsets_that_disagree_with_the_gpus_own_card_refuse_the_export(call
     with pytest.raises(Rejected) as refused:
         pipeline.export_trace(out, 1, Selection((3,), None), None)
     assert "disagrees with itself" in refused.value.problems[0].what
+
+
+def test_a_legacy_broadcast_offset_cannot_answer_for_several_gpus(call, monkeypatch):  # noqa: F811 - the imported profile fixture
+    """P0: an artifact with one broadcast offset and no per-UUID record cannot say which
+    card it was measured on, so it is refused for a multi-GPU call."""
+    from weaveprof.export import Selection
+
+    source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards())
+    assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
+    summary_path = out / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    del summary["calibration_by_uuid"]
+    summary["env"]["timer_domain_offsets_ticks"] = {"0": 0, "1": 100}
+    summary_path.write_text(json.dumps(summary))
+    with pytest.raises(Rejected) as refused:
+        pipeline.export_trace(out, 1, Selection((3,), None), None)
+    assert "no per-UUID calibration" in refused.value.problems[0].what
+
+
+def test_a_legacy_offset_cannot_answer_for_a_gpu_whose_row_lost_its_uuid():
+    """Astra P0-1 counterexample: `per_gpu` has two rows, gpu 0 -> GPU-A and gpu 1 -> {}
+    (empty UUID). The old `cards = len(uuids - {""}) or len(rows)` counted ONE card and
+    let the legacy global offset answer for gpu 1. The missing UUID must now refuse the
+    legacy attribution for every GPU, and gpu 1 must never borrow GPU-A's identity."""
+    summary = {
+        "per_gpu": [
+            {"gpu": 0, "device": {"uuid": UUID_A}},
+            {"gpu": 1, "device": {}},
+        ],
+        # The call's other card is recorded here, but it is NOT proof gpu 1 ran on it.
+        "env": {"gpus_used": [{"uuid": UUID_A}]},
+    }
+    assert pipeline._artifact_cards(summary) == 2  # not collapsed to 1
+    assert not pipeline._artifact_proves_one_card(summary)
+    assert pipeline._gpu_uuid(summary, 1) is None  # no blind env.gpus_used fallback
+    assert pipeline._gpu_uuid(summary, 0) == UUID_A
+    offsets = {0: 0, 1: 100}
+    domains = [(0,), (20,)]
+    for gpu in (0, 1):
+        with pytest.raises(decode.Uncalibrated):
+            pipeline._export_calibration(summary, summary["env"], offsets, gpu, domains)
+
+
+def test_single_card_attribution_needs_a_positive_proof():
+    """The legacy single-card measurement is attributed only when every row names the same
+    non-empty normalized UUID; a missing or conflicting UUID proves nothing."""
+    assert pipeline._proves_one_card([UUID_A, UUID_A])
+    assert pipeline._proves_one_card([UUID_A, REPORTED_A])  # same card, two spellings
+    assert not pipeline._proves_one_card([UUID_A, ""])
+    assert not pipeline._proves_one_card([UUID_A, UUID_B])
+    assert not pipeline._proves_one_card([""])
+    assert not pipeline._proves_one_card([])
+    legacy = TimerCalibration({0: 0, 1: 100}, 5, "one unnamed card")
+    assert pipeline._bound_calibration(legacy, UUID_A, single_card=True) is legacy
+    assert pipeline._bound_calibration(legacy, UUID_A, single_card=False) is None
+
+
+def test_the_single_view_requires_the_calibrated_set_to_cover_the_target_cards():
+    """`_calibration_single_view` broadcasts an offset only when the successfully
+    calibrated cards cover EVERY target card of the call; a target left uncalibrated (or
+    unnamed) leaves no offset true of all, so nothing is broadcast."""
+    card_a = TimerCalibration({0: 0, 1: 100}, 5, f"probe on {UUID_A}", (3, 23))
+    per_uuid = TimerCalibration({}, 0, "per-UUID", by_uuid={UUID_A: card_a})
+    # Only A measured, but the call targeted A and B: B is uncovered -> no single view.
+    assert pipeline._calibration_single_view(per_uuid, [UUID_A, UUID_B]) == (None, None, None)
+    # A target that never named its card is also uncovered.
+    assert pipeline._calibration_single_view(per_uuid, [UUID_A, ""]) == (None, None, None)
+    # Covered single target: its own measurement is the view.
+    assert pipeline._calibration_single_view(per_uuid, [UUID_A]) == (
+        {0: 0, 1: 100}, 5, card_a.source
+    )
+    # A legacy measurement is only attributed to a positively proven single card.
+    legacy = TimerCalibration({0: 0, 1: 100}, 5, "legacy")
+    assert pipeline._calibration_single_view(legacy, [UUID_A])[0] == {0: 0, 1: 100}
+    assert pipeline._calibration_single_view(legacy, [UUID_A, UUID_B]) == (None, None, None)
+    assert pipeline._calibration_single_view(legacy, [""]) == (None, None, None)
+
+
+# --- P1-1: causality constrains the offset, not the raw readings -----------------
+
+
+def test_a_legal_offset_larger_than_the_one_way_delay_is_calibrated():
+    """a=1000, t=1105, b=1010 with d=100: 1000 <= 1105-100 <= 1010 holds, although t is
+    outside [a,b]. Comparing the uncalibrated clocks would refuse every real offset."""
+    assert _pingpong_offset([(1000, 1105, 1010)], 1_000_000_000) == (100, 5)
+
+
+def test_contradictory_rounds_are_intersected_not_min_rtt_picked():
+    """Round 1 allows [-1,9] (min-RTT would pick 4), round 2 only [-11,1]: the answer
+    must satisfy both, and an empty intersection refuses the calibration."""
+    round1, round2 = (0, 9, 10), (0, 1, 12)
+    offset, uncertainty = _pingpong_offset([round1, round2], 1_000_000_000)
+    assert (offset, uncertainty) == (0, 1)
+    assert -1 <= offset <= 9 and -11 <= offset <= 1
+    assert _pingpong_offset([(0, 9, 10), (10, 30, 20)], 1_000_000_000) is None
+    assert _pingpong_offset([(100, 150, 50)], 1_000_000_000) is None  # b < a
+
+
+# --- P1-2: the handshake has no transient zero state ---------------------------
+
+
+def test_the_probe_handshake_tags_are_monotonic_and_never_return_to_zero():
+    """The protocol's source: round r is announced with 2*r+1 and answered with 2*r+2,
+    every flag access is atomic, and both sides fence system-wide. A handshake that
+    recycled 0 between rounds could write 0 and then the next 1 before the other domain
+    ever saw the 0, which waits until it faults."""
+    source = _CALIBRATION_PROBE
+    assert "post_flag(flag, 2 * r + 1)" in source
+    assert "post_flag(flag, 2 * r + 2)" in source
+    assert "wait_flag(flag, 2 * r + 2, fault)" in source
+    assert "wait_flag(flag, 2 * r + 1, fault)" in source
+    assert "atomicExch(flag, tag)" in source and "atomicAdd(flag, 0)" in source
+    assert source.count("__threadfence_system()") >= 3
+    # No write of a recycled 0 to the handshake flag anywhere in the kernel.
+    assert not re.search(r"atomicExch\([^)]*,\s*0\s*\)", source)
+    assert not re.search(r"wait_flag\([^)]*,\s*0\s*,", source)
+
+
+def test_the_monotonic_protocol_survives_a_domain_that_runs_ahead():
+    """Drive the source's own tag expressions through an adversarial schedule: domain 0
+    posts every request before domain 1 reads any of them. With recycled states this
+    loses a round; with 2*r+1 / 2*r+2 every wait is satisfied and no tag is ever 0."""
+    source = _CALIBRATION_PROBE
+    request = re.search(r"post_flag\(flag, (2 \* r \+ 1)\)", source).group(1)
+    reply = re.search(r"post_flag\(flag, (2 \* r \+ 2)\)", source).group(1)
+    waited_reply = re.search(r"wait_flag\(flag, (2 \* r \+ 2), fault\)", source).group(1)
+    waited_request = re.search(r"wait_flag\(flag, (2 \* r \+ 1), fault\)", source).group(1)
+    assert request == waited_request and reply == waited_reply
+    flag, seen, rounds = 0, [], 16
+    for r in range(rounds):
+        # Domain 0 runs ahead: it posts the request and only then waits for the reply.
+        flag = eval(request, {"r": r})  # the source's own tag expression, matched above
+        seen.append(flag)
+        assert flag != 0
+        # Domain 1 arrives late, reads the request, answers, and domain 0 observes it.
+        assert flag == eval(waited_request, {"r": r})
+        flag = eval(reply, {"r": r})
+        seen.append(flag)
+        assert flag == eval(waited_reply, {"r": r})
+    assert seen == list(range(1, 2 * rounds + 1))  # strictly monotonic, no transient 0
+    assert len(set(seen)) == len(seen)
+
+
+# --- P1-3: a same-named foreign report is not aligned by one coincidence ---------
+
+
+def test_a_foreign_report_with_one_coincident_dispatch_is_refused(tmp_path):
+    """The export holds (device 2, pid 347322); a report of another capture shares that
+    one dispatch and adds a group the export does not know. Skipping the unknown group
+    would align the two through the single coincidence."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(347322 << 24, 2, 1000, 1100)])
+    report = tmp_path / "collect-x.asysrep"
+    report.write_bytes(b"")
+    foreign = [_kern_row(2, 347322, 500), _kern_row(0, 999, 500)]
+    with pytest.raises(ValueError, match="same device/process groups"):
+        _dispatch_offset(database, foreign, [(2, "GPU-a")])
+    # The same report without the foreign group is the same capture, and aligns.
+    assert _dispatch_offset(database, foreign[:1], [(2, "GPU-a")]) == 500
+
+
+def test_a_traced_group_the_report_omits_is_refused(tmp_path):
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(347322 << 24, 2, 1000, 1100), (347322 << 24, 3, 2000, 2100)])
+    with pytest.raises(ValueError, match="same device/process groups"):
+        _dispatch_offset(database, [_kern_row(2, 347322, 500)], [(2, "GPU-a")])
+
+
+def test_a_target_device_verified_in_neither_report_is_refused(tmp_path):
+    """The run's own device must be verified in both views: a report that only matches
+    some other device's process is not this run's capture."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(347322 << 24, 2, 1000, 1100)])
+    rows = [_kern_row(2, 347322, 500)]
+    with pytest.raises(ValueError, match="none of the run's devices"):
+        _dispatch_offset(database, rows, [(7, "GPU-other")])
+
+
+def test_a_report_of_another_pid_on_the_target_device_is_refused(tmp_path):
+    """Astra P1-2 counterexample: the export and the report both hold (device 2, pid 987)
+    and agree dispatch-by-dispatch, but the run's own process was pid 123 on device 2. The
+    old non-empty device intersection (`target & verified`) passed this foreign-process
+    report because device 2 is verified in both; the full target (device, pid) set must
+    refuse it -- a shared device does not prove the report belongs to the target PID."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(987 << 24, 2, 1000, 1100)])
+    rows = [_kern_row(2, 987, 500)]
+    # Without target pairs the device-level check still sees device 2 verified in both.
+    assert _dispatch_offset(database, rows, [(2, "GPU-a")]) == 500
+    # The run's actual (device, pid) is (2, 123): pid 987's report is not its capture.
+    with pytest.raises(ValueError, match="not all verified"):
+        _dispatch_offset(database, rows, [(2, "GPU-a")], [(2, 123)])
+    # The honest target (2, 987) is verified in both views and aligns.
+    assert _dispatch_offset(database, rows, [(2, "GPU-a")], [(2, 987)]) == 500
+
+
+def test_every_target_device_pid_pair_must_be_verified_in_both_views(tmp_path):
+    """The target set is verified as a WHOLE: both views agree with each other, but the
+    run's second process was pid 456 while they hold pid 999 on that device. Covering only
+    one of the run's (device, pid) groups is not the full capture."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(123 << 24, 2, 1000, 1100), (999 << 24, 3, 2000, 2100)])
+    rows = [_kern_row(2, 123, 500), _kern_row(3, 999, 1500)]
+    devices = [(2, "GPU-a"), (3, "GPU-b")]
+    with pytest.raises(ValueError, match="not all verified"):
+        _dispatch_offset(database, rows, devices, [(2, 123), (3, 456)])
+    # The honest full target set is present in both views and aligns.
+    assert _dispatch_offset(database, rows, devices, [(2, 123), (3, 999)]) == 500
+
+
+# --- P1-1 (R5): a lost target identity never degrades to a device intersection ----
+
+
+def test_a_production_capture_without_target_identities_is_refused(tmp_path):
+    """Astra R5 P1-1 counterexample: the run was (device 2, pid 123) but its helper
+    result.json was missing/corrupt/mistyped, so no target pair reached the reader. The
+    export and the report both hold pid 987 on device 2 and agree dispatch by dispatch,
+    which the device intersection alone accepts. A production capture must refuse the
+    alignment outright instead of falling through to `elif devices:`."""
+    database = tmp_path / "collect-x.sqlite"
+    _kernel_db(database, [(987 << 24, 2, 1000, 1100)])
+    rows = [_kern_row(2, 987, 500)]
+    devices = [(2, "GPU-a")]
+    # Without the production declaration the device-level check still sees device 2.
+    assert _dispatch_offset(database, rows, devices) == 500
+    with pytest.raises(ValueError, match="missing verified target"):
+        _dispatch_offset(database, rows, devices, (), require_targets=True)
+    # Refused before the export is even opened: no path can reach the device branch.
+    with pytest.raises(ValueError, match="missing verified target"):
+        _dispatch_offset(tmp_path / "absent.sqlite", rows, devices, (), require_targets=True)
+    # The run's real pid 123 is absent from both views: still refused, not degraded.
+    with pytest.raises(ValueError, match="not all verified"):
+        _dispatch_offset(database, rows, devices, [(2, 123)], require_targets=True)
+    # A capture that really is pid 987's aligns under the same production declaration.
+    assert _dispatch_offset(database, rows, devices, [(2, 987)], require_targets=True) == 500
+
+
+def _pid_collection(tmp_path, monkeypatch, pid):
+    """A collection whose export and report both describe (device 2, `pid`)."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    _kernel_db(raw / "collect-x.sqlite", [(pid << 24, 2, 1000, 1100)])
+    (raw / "collect-x.asysrep").write_bytes(b"")
+    monkeypatch.setattr(
+        "weaveprof.platforms.ppu._stats_csv",
+        lambda _report, stem, _rule: [
+            {"Device ID": "2", "Start (ns)": "0",
+             "Name": curve.metrics[0], "Value": "42.0"}
+            for curve in load("zw_m890p").curves
+        ] if stem == "metrics" else [_kern_row(2, pid, 500)],
+    )
+    return raw
+
+
+def test_the_read_refuses_a_device_intersection_when_process_dirs_exist(tmp_path, monkeypatch):
+    """The run left process-0 (its real target was pid 123, written as a string) and no
+    target pair reached `Ppu.read`. The collection describes pid 987 on the same card:
+    a device intersection would accept another process's report as this run's."""
+    raw = _pid_collection(tmp_path, monkeypatch, 987)
+    (tmp_path / "process-0").mkdir()
+    (tmp_path / "process-0" / "result.json").write_text(json.dumps({"pid": "123"}))
+    devices = [(2, "GPU-a")]
+    with pytest.raises(ValueError, match=r"no verified \(device, pid\)"):
+        Ppu().read(raw, load("zw_m890p"), None, devices)
+    # Sampling no hardware metrics does not excuse the missing identity either.
+    with pytest.raises(ValueError, match=r"no verified \(device, pid\)"):
+        Ppu().read(raw, load("zw_m890p"), None)
+    # The run's real pid 123 is not in the collection: refused by the target check.
+    with pytest.raises(ValueError, match="not all verified"):
+        Ppu().read(raw, load("zw_m890p"), None, devices, targets=[("GPU-a", 123)])
+    # pid 987's own capture aligns, and its metrics land on the offset-corrected axis.
+    data = Ppu().read(raw, load("zw_m890p"), None, devices, targets=[("GPU-a", 987)])
+    assert data.hardware is not None
+    assert data.hardware.samples[2]["time"].tolist() == [500]
+    assert data.hardware.samples[2]["sm_active_pct"].tolist() == [42.0]
+
+
+def test_an_honest_collection_is_still_refused_without_target_identities(tmp_path, monkeypatch):
+    """Even when the collection really is the run's own (pid 123), a production capture
+    with no verified target pair is refused: a shared device is not the proof."""
+    raw = _pid_collection(tmp_path, monkeypatch, 123)
+    (tmp_path / "process-0").mkdir()
+    (tmp_path / "process-0" / "result.json").write_text(json.dumps({"pid": 123}))
+    with pytest.raises(ValueError, match=r"no verified \(device, pid\)"):
+        Ppu().read(raw, load("zw_m890p"), None, [(2, "GPU-a")])
+    data = Ppu().read(
+        raw, load("zw_m890p"), None, [(2, "GPU-a")], targets=[("GPU-a", 123)]
+    )
+    assert data.hardware is not None
+    assert data.hardware.samples[2]["time"].tolist() == [500]
+
+
+def test_a_collection_without_process_dirs_keeps_the_device_level_check(tmp_path, monkeypatch):
+    """The stricter rule is bound to the production path: a caller with no `process-*`
+    helper directories still aligns on the verified device intersection."""
+    raw = _pid_collection(tmp_path, monkeypatch, 987)
+    data = Ppu().read(raw, load("zw_m890p"), None, [(2, "GPU-a")])
+    assert data.hardware is not None
+    assert data.hardware.samples[2]["time"].tolist() == [500]
+
+
+# --- P1-4: the error window enters the scientific interpretation -----------------
+
+
+def test_cross_domain_orderings_inside_the_error_window_are_reported():
+    """Two warps 4 ns apart on different domains, with a +/-5 ns offset bound on the
+    non-reference one: their order is not proven, and the decode says so instead of
+    printing a strict order. Domain 0 is the reference, so the window is 5 ns, not 10."""
+    buf = make(
+        {
+            0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, 1, 0), (130, 2 | decode.END, 0)]},
+            1: {"t0": 1004, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(110, 1, 0), (130, 2 | decode.END, 0)]},
+        },
+        2,
+    )
+    kwargs = {"timer_domains": DOMAINS, "timer_domain_offsets_ticks": {0: 0, 1: 0}}
+    exact = decode.timeline_of(buf, 2, PLAN, **kwargs)
+    assert exact.cross_domain_ordering is None
+    unsure = decode.timeline_of(buf, 2, PLAN, timer_domain_uncertainty_ns=5, **kwargs)
+    block = unsure.cross_domain_ordering
+    assert block is not None
+    assert block["cross_domain_ordering_uncertainty_ns"] == 5
+    assert block["widest_ordering_window_ns"] == 5
+    assert block["domains_active"] == [0, 1]
+    assert block["cross_domain_warp_pairs"] == 1
+    assert block["ordering_ambiguous_warp_pairs"] == 1  # the 4 ns gap is inside 5 ns
+    assert block["examples"][0]["kind"] == "warp_start"
+    assert block["examples"][0]["gap_ns"] == 4.0
+    assert "not a proven ordering" in block["note"]
+    # A gap wider than the window is a proven ordering, and is not counted.
+    far = make(
+        {
+            0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, 1, 0), (130, 2 | decode.END, 0)]},
+            1: {"t0": 1100, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(110, 1, 0), (130, 2 | decode.END, 0)]},
+        },
+        2,
+    )
+    settled = decode.timeline_of(far, 2, PLAN, timer_domain_uncertainty_ns=5, **kwargs)
+    assert settled.cross_domain_ordering["ordering_ambiguous_warp_pairs"] == 0
+
+
+def test_a_cross_domain_async_edge_inside_the_window_is_not_a_proven_causality():
+    """An issue on domain 0 and a wait on domain 1 only 2 ns apart: with a +/-5 ns bound
+    on domain 1's offset the wait may have preceded the issue, so the edge is reported
+    as ordering-ambiguous rather than as a proven producer-consumer causality."""
+    from tests.unit.test_decode import ISSUE, WAIT, WAIT_
+
+    buf = make(
+        {
+            0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, ISSUE, 0)]},
+            1: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(112, WAIT, 0), (118, WAIT_, 0)]},
+        },
+        2,
+    )
+    tl = decode.timeline_of(
+        buf, 2, PLAN, timer_domains=DOMAINS, timer_domain_offsets_ticks={0: 0, 1: 0},
+        timer_domain_uncertainty_ns=5,
+    )
+    block = tl.cross_domain_ordering
+    assert block["cross_domain_async_pairs"] == 1
+    assert block["ordering_ambiguous_async_pairs"] == 1
+    edge = next(e for e in block["examples"] if e["kind"] == "async_issue_wait")
+    assert edge["op"] == "/async/0" and edge["gap_ns"] == 2.0 and edge["window_ns"] == 5
+
+
+def test_the_summary_records_the_ordering_uncertainty_of_each_gpu(call, monkeypatch):  # noqa: F811 - the imported profile fixture
+    """P1-4: summary.json carries the cross-domain ordering bandwidth, so a reader of
+    the artifact is not left to take an error-window ordering as strict causality. The
+    two warps start 4 ns apart, inside both cards' error windows (5 ns and 7 ns)."""
+    source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards(), gap=4)
+    assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["env"]["cross_domain_ordering_uncertainty_ns"] == 7
+    bounds = []
+    for row in summary["per_gpu"]:
+        block = row["cross_domain_ordering"]
+        bounds.append(block["cross_domain_ordering_uncertainty_ns"])
+        assert block["domains_active"] == [0, 1]
+        assert block["cross_domain_warp_pairs"] == 1
+        assert block["ordering_ambiguous_warp_pairs"] == 1
+        assert block["examples"][0]["gap_ns"] == 4.0
+        assert "not a proven ordering" in block["note"]
+    assert sorted(bounds) == [5, 7]  # each GPU its own card's bound, not one broadcast
+
+
+# --- P2: strict inputs, the signed immediate, and the vendor default -------------
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"timer_domains": ((0.9,), (20,))}, "not an integer compute-unit"),
+        ({"timer_domains": ((True,), (20,))}, "not an integer compute-unit"),
+        ({"timer_domains": ((0,), (20.0,))}, "not an integer compute-unit"),
+        ({"timer_domain_offsets_ticks": {0: 0, 1: 1 << 63}}, "int64"),
+        ({"timer_domain_offsets_ticks": {0: 0, 1: -(1 << 63) - 1}}, "int64"),
+        ({"timer_domain_offsets_ticks": {0: 0, 1: 0.9}}, "not an integer"),
+        ({"timer_domain_offsets_ticks": {0: 0, 1: True}}, "not an integer"),
+    ],
+)
+def test_fractional_units_and_out_of_range_offsets_are_refused(kwargs, match):
+    """`int(0.9)` is 0 and `int(True)` is 1: coercing them would place a warp in a domain
+    it was never declared in. An offset beyond int64 would wrap the anchor subtraction."""
+    buf = make(
+        {
+            0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200, "sm": 0,
+                "records": [(110, 1, 0), (130, 2 | decode.END, 0)]},
+            1: {"t0": 6000, "c0": 100, "rate": 1.0, "end": 200, "sm": 20,
+                "records": [(110, 1, 0), (130, 2 | decode.END, 0)]},
+        },
+        2,
+    )
+    base = {"timer_domains": DOMAINS, "timer_domain_offsets_ticks": {0: 0, 1: 5000}}
+    with pytest.raises(decode.Uncalibrated, match=match):
+        decode.timeline_of(buf, 2, PLAN, **{**base, **kwargs})
+
+
+def test_the_longest_back_edge_immediate_stays_negative():
+    """`-0x80000000` is the int32 minimum: sign-extending the magnitude and negating it
+    afterwards overflowed to +0x80000000, turning the longest back-edge forward."""
+    here = 0x1000
+    assert _branch_target("-0x80000000", "nomatch", here, {}) == here + 8 - 0x80000000 * 8
+    assert _branch_target("0x80000000", "nomatch", here, {}) == here + 8 - 0x80000000 * 8
+    assert _branch_target("-0x3", "nomatch", 0x18, {}) == 0x08
+    assert _branch_target("0xfffffffd", "nomatch", 0x10, {}) == 0x00
+    assert _branch_target("0x1", "nomatch", 0x28, {}) == 0x38
+
+
+def test_the_vendor_base_answers_uncalibrated_by_default():
+    """P2-1: a vendor whose devices have one wall timer inherits the default None; the
+    method is not an abstract burden every backend must implement."""
+    from weaveprof.platforms.base import Vendor
+    from weaveprof.platforms.nvidia import Nvidia
+
+    assert Nvidia().calibrate_timer_domains(load("h20"), {}) is None
+    assert Vendor.calibrate_timer_domains(Nvidia(), load("h20")) is None
+    assert Ppu().calibrate_timer_domains(load("h20"), {}) is None  # single-domain platform
