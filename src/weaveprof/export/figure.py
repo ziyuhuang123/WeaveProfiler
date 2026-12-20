@@ -571,32 +571,75 @@ def write(
     hardware: np.ndarray | None = None, hardware_why: str | None = None,
     flags: Sequence[Mapping[str, Any]] = (), curves: Sequence[Any] = (),
     device_name: str | None = None, arch: str | None = None, hw_freq_hz: int | None = None,
+    hw_observed_freq_hz: int | None = None,
     n_gpus: int = 1, zoom_window: tuple[float, float] | None = None, gpu_index: int = 0,
     requested: Selection | None = None, diagnostic_grade: str | None = None,
-    hardware_alignment_note: str | None = None,
+    hardware_alignment_note: str | None = None, power: np.ndarray | None = None,
+    power_block: Mapping[str, Any] | None = None, gpu_labels: Sequence[str] | None = None,
+    gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
+    unit_name: str = "SM", lane_group_name: str = "warp",
+    hardware_resolution: str | None = None,
 ) -> dict[str, Any]:
-    """Write overview.png at 200 DPI and return structured panel metadata."""
+    """Write overview.png at the configured DPI and return structured panel metadata."""
     if not timelines:
         raise ValueError("figure.write requires at least one Timeline")
     timeline = timelines[0]
     ctas = cta_spans(timeline)
     rep_sm = shown.sms[0] if shown.sms else None
-    real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm)
+    right_m = min(RIGHT_M, 0.855) if len(timelines) > 1 else RIGHT_M
+    real_plot_w = _measure_plot_width_px(timeline, probe, ctas, rep_sm, right_m=right_m)
     panels = layout(
-        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w
+        timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w,
+        unit_name=unit_name, lane_group_name=lane_group_name,
+    )
+    shown_lbl = str(gpu_labels[0]) if gpu_labels and len(gpu_labels) == len(timelines) else str(
+        gpu_index
+    )
+    multi_gpu = multi_gpu_layout(
+        timelines, probe, gpu_labels=gpu_labels, shown_gpu=shown_lbl, capture=capture,
+        sm_count=sm_count, gpu_windows_ns=gpu_windows_ns, same_execution=same_execution,
     )
     lines = notes(timeline) + flag_notes(flags)
+    hw_obj = getattr(capture, "hardware", None)
+    # The resolution actually measured this run is the sole authority; the platform default
+    # is only a description for when there is no HardwareData (P0-3). A per_dispatch capture
+    # must never be drawn as a kHz time series just because the platform defaults to one.
+    if hw_obj is not None:
+        eff_res = getattr(hw_obj, "resolution", None) or hardware_resolution or "time_series"
+    else:
+        eff_res = hardware_resolution or "time_series"
     eff_freq = hw_freq_hz
-    if eff_freq is None and capture is not None:
-        hw_obj = getattr(capture, "hardware", None)
-        eff_freq = getattr(hw_obj, "frequency_hz", None) if hw_obj is not None else None
-    _draw(
+    if eff_freq is None and hw_obj is not None:
+        eff_freq = getattr(hw_obj, "frequency_hz", None)
+    if eff_res == "per_dispatch":
+        eff_freq = None
+    # The requested rate and the rate observed inside the kernel window are two different
+    # quantities; a per-dispatch aggregate has no sampling rate at all.
+    eff_observed = None if eff_res == "per_dispatch" else hw_observed_freq_hz
+    info = _draw(
         panels, timeline, probe, capture, path, lines, hardware, hardware_why, _flagged(flags),
         curves=curves, device_name=device_name, arch=arch, hw_freq_hz=eff_freq,
+        hw_observed_freq_hz=eff_observed,
         n_gpus=max(int(n_gpus), len(timelines)), gpu_index=int(gpu_index),
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
+        power=power, power_block=power_block, multi_gpu=multi_gpu,
+        unit_name=unit_name, lane_group_name=lane_group_name,
+        hardware_resolution=eff_res,
     )
-    return _build_figure_metadata(panels, shown, requested=requested)
+    meta = _build_figure_metadata(panels, shown, requested=requested, multi_gpu=multi_gpu)
+    meta.update(
+        clock_drawn=bool(info.get("clock_drawn")),
+        power_drawn=bool(info.get("power_drawn")),
+        power_samples=int(info.get("power_samples", 0)),
+        unit_name=unit_name,
+        lane_group_name=lane_group_name,
+        hardware_resolution=eff_res,
+        panel_a_title=info.get("panel_a_title"),
+        main_title=info.get("main_title"),
+        subtitle=info.get("subtitle"),
+        hw_card_texts=list(info.get("hw_card_texts") or []),
+    )
+    return meta
 
 
 def _panel_c_cta(panel: Panel, shown: Selection) -> int | None:
