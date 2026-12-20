@@ -331,4 +331,263 @@ rocprofiler_status_t choose_agents(rocprofiler_agent_version_t, const void** age
     return ROCPROFILER_STATUS_SUCCESS;
 }
 
+void write_header(Device& dev) {
+    fprintf(dev.out, "# wp_dcs 3\n");
+    fprintf(dev.out, "# agent pci=%s cu=%u xcc=%u id=%llu\n", dev.pci, dev.cu, dev.xcc,
+            (unsigned long long)dev.agent.handle);
+    fprintf(dev.out, "# interval_us %d\n", g_interval_us);
+    fprintf(dev.out, "# counters");
+    for (const auto& counter : dev.counters) fprintf(dev.out, " %s", counter.name.c_str());
+    fprintf(dev.out, "\n");
+    fflush(dev.out);
+}
+
+// Open one isolated output file per device: dcs_<pid>_<pci>.csv under WP_DCS_OUT_DIR.
+bool open_output(Device& dev) {
+    char safe[32];
+    snprintf(safe, sizeof(safe), "%s", dev.pci);
+    for (char* p = safe; *p; ++p)
+        if (*p == ':' || *p == '/') *p = '-';
+    char path[8192];
+    snprintf(path, sizeof(path), "%s/dcs_%d_%s.csv", g_out_dir, (int)getpid(), safe);
+    dev.out = fopen(path, "w");
+    return dev.out != nullptr;
+}
+
+bool configure() {
+    g_devices.clear();
+    rocprofiler_query_available_agents(ROCPROFILER_AGENT_INFO_VERSION_0, choose_agents,
+                                       sizeof(rocprofiler_agent_v0_t), nullptr);
+    if (g_devices.empty()) return false;
+    // Every requested PCI must be among the configured devices: a request the agent list
+    // did not answer is not silently dropped, it refuses the whole configuration.
+    if (!g_want_all) {
+        for (const auto& want : g_want_pci) {
+            bool found = false;
+            for (const auto& dev : g_devices) found = found || want == dev.pci;
+            if (!found) { note("requested_pci_absent", ROCPROFILER_STATUS_ERROR); return false; }
+        }
+    }
+    const std::vector<std::string>& want = requested_counters();
+    for (auto& dev : g_devices) {
+        rocprofiler_iterate_agent_supported_counters(dev.agent, collect_counters, &dev);
+        if (dev.bad_registration) return false;
+        if (dev.ids.empty()) return false;  // a requested device with no counters: refuse
+        // Every requested counter must have registered on this device, not just some.
+        for (const auto& name : want) {
+            bool found = false;
+            for (const auto& counter : dev.counters) found = found || counter.name == name;
+            if (!found) { note("requested_counter_absent", ROCPROFILER_STATUS_ERROR); return false; }
+        }
+        int status = rocprofiler_create_counter_config(dev.agent, dev.ids.data(),
+                                                       dev.ids.size(), &dev.cfg);
+        note("create_counter_config", status);
+        if (status != ROCPROFILER_STATUS_SUCCESS) return false;
+        status = rocprofiler_create_context(&dev.ctx);
+        note("create_context", status);
+        if (status != ROCPROFILER_STATUS_SUCCESS) return false;
+        // A null buffer selects the synchronous path: records land in the caller's array.
+        status = rocprofiler_configure_device_counting_service(dev.ctx, rocprofiler_buffer_id_t{0},
+                                                               dev.agent, set_config_cb, &dev);
+        note("configure_device_counting_service", status);
+        if (status != ROCPROFILER_STATUS_SUCCESS) return false;
+        if (!open_output(dev)) return false;
+        open_sclk(dev);
+        dev.previous_instance.assign(dev.expected, 0.0);
+        dev.values.assign(dev.expected, 0.0);
+        dev.deltas.assign(dev.counters.size(), 0.0);
+        dev.seen.assign(dev.expected, 0);
+    }
+    return true;
+}
+
+// Read one device's counters for this window, with this device's own timestamps: the
+// caller took `t_before` immediately before the call, and `*t_after_out` is taken here
+// once the SDK read and the synchronous SCLK read are both done. Returns false when the
+// window must be invalidated: a missing/duplicate/non-finite instance, or ANY instance
+// below its own previous value (a per-counter sum cannot prove that).
+// `status_out` receives the SDK status so the caller can stop cleanly on FINALIZED.
+bool read_device(Device& dev, uint64_t t_before, uint64_t seq, int* status_out,
+                 uint64_t* t_after_out) {
+    std::vector<rocprofiler_counter_record_t> records(dev.expected + 64);
+    rocprofiler_user_data_t user{};
+    user.value = seq;
+    size_t count = records.size();
+    int status = rocprofiler_sample_device_counting_service(dev.ctx, user,
+                                                            ROCPROFILER_COUNTER_FLAG_NONE,
+                                                            records.data(), &count);
+    *status_out = status;
+    if (status != ROCPROFILER_STATUS_SUCCESS) {
+        note("sample_device_counting_service", status);
+        *t_after_out = now_ns();
+        return false;
+    }
+    // The CU working clock is sampled inside this window, never afterwards: a snapshot
+    // taken once at read time would paint every past window with a clock it never had.
+    const double sclk = read_sclk(dev);
+    const uint64_t t_after = now_ns();
+    *t_after_out = t_after;
+    std::fill(dev.seen.begin(), dev.seen.end(), 0);
+    std::fill(dev.values.begin(), dev.values.end(), std::nan(""));
+    for (size_t i = 0; i < count; ++i) {
+        auto found = dev.slot_of.find(records[i].id);
+        if (found == dev.slot_of.end()) continue;
+        size_t slot = found->second;
+        dev.seen[slot]++;
+        dev.values[slot] = records[i].counter_value;
+    }
+    // Every expected instance exactly once, finite, and monotonic against its OWN baseline.
+    for (size_t slot = 0; slot < dev.expected; ++slot) {
+        if (dev.seen[slot] != 1) return false;
+        if (!std::isfinite(dev.values[slot])) return false;
+        if (dev.have_previous && dev.values[slot] < dev.previous_instance[slot]) return false;
+    }
+    if (dev.have_previous) {
+        std::fill(dev.deltas.begin(), dev.deltas.end(), 0.0);
+        for (size_t slot = 0; slot < dev.expected; ++slot)
+            dev.deltas[dev.slot_counter[slot]] += dev.values[slot] - dev.previous_instance[slot];
+        fprintf(dev.out, "S %llu %llu %llu %zu %llu %llu ", (unsigned long long)seq,
+                (unsigned long long)dev.previous_t, (unsigned long long)t_after, count,
+                (unsigned long long)t_before, (unsigned long long)t_after);
+        if (std::isfinite(sclk)) fprintf(dev.out, "%.3f", sclk);
+        else fprintf(dev.out, "nan");
+        for (size_t k = 0; k < dev.counters.size(); ++k)
+            fprintf(dev.out, " %.0f", dev.deltas[k]);
+        fprintf(dev.out, "\n");
+        ++dev.rows;
+        if ((dev.rows & 0x3ffu) == 0) fflush(dev.out);
+    }
+    dev.previous_instance = dev.values;
+    dev.previous_t = t_after;
+    dev.have_previous = true;
+    return true;
+}
+
+// The SDK read consumes part of this period. Drop elapsed deadlines after a slow
+// read so the next sample can start immediately, without a burst of catch-up reads.
+uint64_t next_deadline(uint64_t scheduled, uint64_t finished, uint64_t period_ns) {
+    return std::max(scheduled + period_ns, finished);
+}
+
+void sample_loop() {
+    // The runtime is not up when the tool is loaded: retry until every context can start.
+    bool started = false;
+    bool finalized = false;
+    for (int attempt = 0; attempt < 300000 && !g_stop.load() && !finalized; ++attempt) {
+        bool all = true;
+        for (auto& dev : g_devices) {
+            int status = rocprofiler_start_context(dev.ctx);
+            if (status != ROCPROFILER_STATUS_SUCCESS) {
+                if (attempt == 0) note("start_context", status);
+                if (status == ROCPROFILER_STATUS_ERROR_FINALIZED) { finalized = true; all = false; break; }
+                rocprofiler_stop_context(dev.ctx);
+                all = false;
+            }
+        }
+        if (all) { started = true; break; }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    if (!started) { g_exited.store(true); return; }
+    for (auto& dev : g_devices) write_header(dev);
+    uint64_t rows = 0;
+    uint64_t next_t = now_ns();
+    int failures = 0;
+    while (!g_stop.load() && rows < static_cast<uint64_t>(g_max_rows) && failures < 5) {
+        uint64_t now = now_ns();
+        if (next_t > now)
+            std::this_thread::sleep_for(std::chrono::nanoseconds(next_t - now));
+        bool all_ok = true;
+        bool finalized = false;
+        for (auto& dev : g_devices) {
+            if (dev.rows >= static_cast<uint64_t>(g_max_rows)) continue;
+            // The cards are read one after another, so each one gets its own bracket:
+            // a timestamp shared across the loop would hide every later card's read
+            // delay and shift its windows against the kernel trace.
+            const uint64_t t_before = now_ns();
+            uint64_t t_after = t_before;
+            // An invalid window rebuilds every instance baseline rather than emitting a
+            // spike; a FINALIZED context means the runtime is gone, so stop cleanly.
+            int status = ROCPROFILER_STATUS_SUCCESS;
+            if (!read_device(dev, t_before, dev.rows + 1, &status, &t_after)) {
+                dev.have_previous = false;
+                all_ok = false;
+                if (status == ROCPROFILER_STATUS_ERROR_FINALIZED) finalized = true;
+            }
+        }
+        if (finalized) break;
+        if (!all_ok) {
+            ++failures;
+            std::this_thread::sleep_for(std::chrono::microseconds(g_retry_us));
+            next_t = now_ns();
+            continue;
+        }
+        failures = 0;
+        ++rows;
+        next_t = next_deadline(next_t, now_ns(), static_cast<uint64_t>(g_interval_us) * 1000u);
+    }
+    for (auto& dev : g_devices) {
+        if (dev.out) {
+            fprintf(dev.out, "# end rows=%llu\n", (unsigned long long)dev.rows);
+            fflush(dev.out);
+        }
+    }
+    g_exited.store(true);
+}
+
+void* sample_thread(void*) {
+    sample_loop();
+    g_exited.store(true);
+    return nullptr;
+}
+
+// Runs before the SDK's own atexit handler (registered earlier, so called later).
+void shutdown() {
+    if (g_closed.exchange(true)) return;
+    g_stop.store(true);
+    for (int i = 0; i < 20000 && !g_exited.load(); ++i) usleep(100);
+    for (auto& dev : g_devices) {
+        if (dev.ctx.handle) rocprofiler_stop_context(dev.ctx);
+        if (dev.out) {
+            fflush(dev.out);
+            if (g_exited.load()) { fclose(dev.out); dev.out = nullptr; }
+        }
+        if (dev.sclk_fd >= 0 && g_exited.load()) { close(dev.sclk_fd); dev.sclk_fd = -1; }
+    }
+}
+
+int tool_init(rocprofiler_client_finalize_t, void*) {
+    const char* dir = getenv("WP_DCS_OUT_DIR");
+    if (!dir || !*dir) return 0;
+    snprintf(g_out_dir, sizeof(g_out_dir), "%s", dir);
+    g_debug = getenv("WP_DCS_DEBUG") != nullptr;
+    if (const char* e = getenv("WP_DCS_INTERVAL_US")) g_interval_us = atoi(e);
+    if (const char* e = getenv("WP_DCS_RETRY_INTERVAL_US")) g_retry_us = atoi(e);
+    if (const char* e = getenv("WP_DCS_MAX_ROWS")) g_max_rows = atoi(e);
+    if (g_interval_us < 1) g_interval_us = 1;
+    if (g_retry_us < 1) g_retry_us = g_interval_us;
+    if (g_max_rows < 1) g_max_rows = 1;
+    if (const char* e = getenv("WP_DCS_SYSFS_ROOT"))
+        if (*e) snprintf(g_sysfs_root, sizeof(g_sysfs_root), "%s", e);
+    const char* pci = getenv("WP_DCS_PCI");
+    if (pci && *pci && strcmp(pci, "all") != 0) {
+        g_want_all = false;
+        g_want_pci = split(pci, ',');
+    }
+    if (!configure()) return 0;
+    pthread_t thread{};
+    if (pthread_create(&thread, nullptr, sample_thread, nullptr) == 0) pthread_detach(thread);
+    atexit(shutdown);
+    return 0;
+}
+
+void tool_fini(void*) { shutdown(); }
+
 }  // namespace
+
+extern "C" rocprofiler_tool_configure_result_t* rocprofiler_configure(
+    uint32_t, const char*, uint32_t, rocprofiler_client_id_t* client) {
+    static rocprofiler_tool_configure_result_t result{
+        sizeof(rocprofiler_tool_configure_result_t), tool_init, tool_fini, nullptr};
+    if (client) client->name = "weaveprof_dcs";
+    return &result;
+}
