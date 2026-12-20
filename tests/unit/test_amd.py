@@ -49,6 +49,20 @@ def _mi308x():
     return platforms.load("mi308x")
 
 
+@pytest.fixture(autouse=True)
+def _capable_host(tmp_path, monkeypatch):
+    """Offline tests must not depend on the host's real CAP_PERFMON set: a CI container
+    may drop bit 38, which would silently disarm every DCS plan below."""
+    return _host_status(tmp_path, monkeypatch, "000001ffffffffff")
+
+
+def _host_status(tmp_path, monkeypatch, cap_eff):
+    status = tmp_path / "proc-status"
+    status.write_text(f"Name:\tpython\nCapEff:\t{cap_eff}\n")
+    monkeypatch.setattr(amd, "PROC_STATUS", status)
+    return status
+
+
 def test_mi308x_description_is_vendor_neutral_hip_time_series():
     p = _mi308x()
     assert (p.name, p.vendor, p.archs, p.warp_size, p.compute_units) == (
@@ -224,6 +238,44 @@ def test_collector_environment_arms_the_periodic_device_counter_tool(tmp_path, m
     assert vendor.collector_environment(
         amd.HardwareMode.DIRECT, False, {}, raw, p, devices, output_dir=tmp_path
     ) == {}
+
+
+def test_has_cap_perfmon_reads_effective_capability_mask(tmp_path, monkeypatch):
+    # Real container mask: CAP_SYS_ADMIN (bit 21) is set, CAP_PERFMON (bit 38) is dropped.
+    _host_status(tmp_path, monkeypatch, "0000001cfdbdffff")
+    assert amd._has_cap_perfmon() is False
+    # Setting bit 38 grants CAP_PERFMON.
+    _host_status(tmp_path, monkeypatch, "0000005cfdbdffff")
+    assert amd._has_cap_perfmon() is True
+    # Unreadable, keyless, or non-hex status fails open so non-Linux hosts are not refused.
+    monkeypatch.setattr(amd, "PROC_STATUS", tmp_path / "absent")
+    assert amd._has_cap_perfmon() is True
+    (tmp_path / "proc-status").write_text("Name:\tpython\n")
+    monkeypatch.setattr(amd, "PROC_STATUS", tmp_path / "proc-status")
+    assert amd._has_cap_perfmon() is True
+    (tmp_path / "proc-status").write_text("CapEff:\tnot-hex\n")
+    assert amd._has_cap_perfmon() is True
+
+
+def test_missing_cap_perfmon_keeps_pmc_and_never_arms_the_tool(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_find_rocprof", lambda: "/opt/rocm/bin/rocprofv3")
+    monkeypatch.setattr(amd, "_dcs_library", lambda: Path("/tools/libwp_rocm_dcs-abc.so"))
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    vendor, p, raw = amd.Amd(), _mi308x(), Path("/tmp/raw")
+    devices = [(1, "56a24ecf03af2238")]
+    for mode in (amd.HardwareMode.DIRECT, amd.HardwareMode.SUDO):
+        _host_status(tmp_path, monkeypatch, "0000001cfdbdffff")
+        blind = vendor.capture_plan(mode, False, {}, raw, p, devices, output_dir=tmp_path)
+        assert blind.environment == {}
+        assert (
+            list(blind.command[blind.command.index("--pmc") + 1 : blind.command.index("--")])
+            == list(amd.PMC_COUNTERS)
+        )
+        _host_status(tmp_path, monkeypatch, "0000005cfdbdffff")
+        armed = vendor.capture_plan(mode, False, {}, raw, p, devices, output_dir=tmp_path)
+        assert "--pmc" not in armed.command
+        assert armed.environment["WP_DCS_PCI"] == "0000:80:00.0"
+        assert armed.environment[amd.TOOL_LIB_ENV].endswith("libwp_rocm_dcs-abc.so")
 
 
 def _write_collection(root: Path, counters: dict[str, float], *, marked_dispatch: int = 3):

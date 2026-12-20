@@ -122,7 +122,9 @@ _NVML_FI_DEV_POWER_INSTANT = 186
 NVML_TIMEOUT_S = 2.0
 _HZ_AS_MHZ_MEDIAN = 1e5  # a "MHz" metric whose median exceeds this is stored in Hz
 POWER_INTERVAL_S = 0.02
-POWER_MAX_ROWS = 30_000
+# 180k rows hold one hour at the 20 ms NVML cadence: a long Run-6 kernel plus its warmup
+# must not truncate the board-power series before the run ends.
+POWER_MAX_ROWS = 180_000
 POWER_DTYPE = np.dtype([
     ("mono_ns", "<i8"), ("unix_ns", "<i8"), ("query_ns", "<i8"), ("sensor_ts_us", "<i8"),
     ("power_w", "<f8"), ("power_limit_w", "<f8"), ("limit_code", "<i1"), ("sensor_code", "<i1"),
