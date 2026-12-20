@@ -21,9 +21,9 @@ import json
 
 import pytest
 
-from weaveprof.formats.seal import Status
-from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
-from weaveprof.frontends.base import SiteKind
+from weaveprof.engine.formats.seal import Status
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.engine.frontends.base import SiteKind
 
 # One member of each, with the value its own file declares.
 MEMBERS = [

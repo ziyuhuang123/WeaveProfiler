@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import DATA
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.vocab import Action
-from weaveprof.frontends.base import SiteKind
-from weaveprof.frontends.cuda_cpp import local
-from weaveprof.frontends.cuda_cpp.tree import parse, parse_files
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.vocab import Action
+from weaveprof.engine.frontends.base import SiteKind
+from weaveprof.engine.frontends.cuda_cpp import local
+from weaveprof.engine.frontends.cuda_cpp.tree import parse, parse_files
 
 CASES = DATA / "inject_local"
 HASH = "sha256:" + "0" * 64
@@ -400,7 +400,7 @@ def test_same_input_gives_the_same_sites():
 
 @pytest.mark.parametrize("example", ["01-gemm-v1", "02-gemm-v6"])
 def test_every_location_of_the_gemm_examples_is_legal(example):
-    from weaveprof.formats import probe
+    from weaveprof.engine.formats import probe
 
     declared = probe.load(DATA / "examples" / example, DATA / "kernels")
     sites = local.place(declared, parse_files(declared.sources, DATA / "kernels"))
@@ -413,7 +413,7 @@ def test_every_location_of_the_gemm_examples_is_legal(example):
 @pytest.mark.skipif("WEAVEPROF_DEEPGEMM_DIR" not in os.environ, reason="needs a DeepGEMM checkout")
 def test_every_location_of_the_megamoe_example_is_legal():
     """Run with WEAVEPROF_DEEPGEMM_DIR pointing at DeepGEMM commit 7292e7b."""
-    from weaveprof.formats import probe
+    from weaveprof.engine.formats import probe
 
     checkout = Path(os.environ["WEAVEPROF_DEEPGEMM_DIR"])
     declared = probe.load(DATA / "examples" / "03-megamoe", checkout)
