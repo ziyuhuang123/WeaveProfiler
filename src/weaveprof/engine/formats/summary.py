@@ -14,8 +14,8 @@ from typing import Literal
 
 from pydantic import Field
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.vocab import ExitCode
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.vocab import ExitCode
 
 
 class Summary(Strict):

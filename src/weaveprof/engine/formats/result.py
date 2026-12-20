@@ -5,8 +5,8 @@ the command line prints as the last line of standard output.
 Not responsible for: producing it (pipeline).
 """
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.vocab import Check, ExitCode, Who
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.vocab import Check, ExitCode, Who
 
 
 class ProfileResult(Strict):

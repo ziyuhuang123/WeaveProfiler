@@ -20,10 +20,10 @@ change: storing them again would be a second copy of the same fact (Spec 9).
 
 from pydantic import computed_field
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.probe import Sha256
-from weaveprof.formats.run import Tolerance
-from weaveprof.formats.vocab import ExitCode, HardwareMode, StrEnum
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.probe import Sha256
+from weaveprof.engine.formats.run import Tolerance
+from weaveprof.engine.formats.vocab import ExitCode, HardwareMode, StrEnum
 
 
 class Status(StrEnum):
