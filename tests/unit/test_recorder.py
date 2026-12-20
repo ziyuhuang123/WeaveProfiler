@@ -9,9 +9,9 @@ from dataclasses import asdict
 
 import numpy as np
 
+from weaveprof.backends.runtimes import cuda as cuda_cpp
 from weaveprof.formats import records
 from weaveprof.frontends.base import RecorderConstants
-from weaveprof.recorders import cuda_cpp
 
 FINAL = RecorderConstants(
     counting=False, n_segments=936, launch=0, segment_log2=15, warps_per_cta=12

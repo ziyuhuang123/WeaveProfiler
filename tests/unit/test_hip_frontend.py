@@ -5,10 +5,10 @@ from dataclasses import asdict
 from pathlib import Path
 
 from weaveprof import frontends, inject, seal
+from weaveprof.backends.runtimes import hip as hip_cpp
 from weaveprof.formats import records
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.frontends.base import RecorderConstants
-from weaveprof.recorders import hip_cpp
 
 HASH = "sha256:" + "0" * 64
 FINAL = RecorderConstants(
