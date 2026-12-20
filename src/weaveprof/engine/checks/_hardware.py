@@ -25,10 +25,10 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.formats.feedback import Problem
-from weaveprof.formats.vocab import Action, Check, HardwareMode
-from weaveprof.model import Timeline
-from weaveprof.platforms.base import HardwareCurve
+from weaveprof.backends.base import HardwareCurve
+from weaveprof.engine.formats.feedback import Problem
+from weaveprof.engine.formats.vocab import Action, Check, HardwareMode
+from weaveprof.engine.model import Timeline
 
 # One GPU's row as decode and the pipeline leave it: (aligned curve or None, block).
 Row = tuple[Any, Mapping[str, Any]]

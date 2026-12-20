@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from math import ceil
 from typing import Any
 
-from weaveprof.checks._common import Evidence, _blocking, _executions, _Found, _problem
+from weaveprof.engine.checks._common import Evidence, _blocking, _executions, _Found, _problem
 from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_END, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check

@@ -26,7 +26,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from weaveprof.checks._common import Evidence, _executions
+from weaveprof.engine.checks._common import Evidence, _executions
 from weaveprof.formats.records import TAG_END
 from weaveprof.frontends.base import SiteKind
 from weaveprof.model import Op, Timeline
