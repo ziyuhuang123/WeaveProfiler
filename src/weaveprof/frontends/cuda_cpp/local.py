@@ -12,6 +12,7 @@ A location that breaks a rule is never repaired. It is rejected, with the
 nearest range of whole statements as a suggestion when there is one.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -425,6 +426,40 @@ def _cross(one: tuple[int, int], other: tuple[int, int]) -> bool:
     """Rule 7: two ranges overlap without one containing the other."""
     (a, b), (c, d) = sorted([one, other])
     return a < c <= b < d
+
+
+_UNROLL_DIRECTIVE_RE = re.compile(r"^\s*#\s*pragma\s+unroll\b(.*)$")
+_UNROLL_ONE_RE = re.compile(r"^\s*\(?\s*1(?:[uUlL]*)\s*\)?(?:\s*(?://|/\*).*)?$")
+
+
+def _is_unrolled_pragma(line_text: str) -> bool:
+    m = _UNROLL_DIRECTIVE_RE.match(line_text)
+    if m is None:
+        return False
+    rest = m.group(1).strip()
+    return not bool(rest and _UNROLL_ONE_RE.match(rest))
+
+
+def enclosed_loops(probe: ProbeSpec, sources: dict[str, Source]) -> dict[str, tuple[int, int]]:
+    """Map loop-depth-0 regions (`ref`) whose sole statement is an un-unrolled loop."""
+    found: dict[str, tuple[int, int]] = {}
+    for index, region in enumerate(probe.regions):
+        source = sources.get(region.file)
+        if source is None:
+            continue
+        first, last = region.lines
+        try:
+            spot = _range(source, first, last)
+        except Illegal:
+            continue
+        if _loops(spot) or len(spot.statements) != 1 or spot.statements[0].type not in LOOPS:
+            continue
+        lf, ll = source.lines(spot.statements[0])
+        scan_top = max(1, source.lifted(lf) - 1)
+        unrolled = any(_is_unrolled_pragma(source.text(ln)) for ln in range(scan_top, lf + 1))
+        if not unrolled:
+            found[pointer("regions", index)] = (lf, ll)
+    return found
 
 
 def _loops(spot: Spot) -> tuple[tuple[int, int], ...]:

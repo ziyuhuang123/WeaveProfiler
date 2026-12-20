@@ -6,7 +6,8 @@ Not responsible for: any particular language (one module per frontend), or
 what a record looks like (recorders).
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -93,6 +94,8 @@ class InjectionPlan:
     # Every file something goes into, as it was planned against (`raw`): the
     # copy is always written from these, however often it is written.
     originals: dict[str, bytes]
+    # Top-level regions (`loops == ()`) that enclose an un-unrolled loop: `ref -> (first, last)`.
+    enclosed_loops: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -113,6 +116,7 @@ class RecorderConstants:
 class Frontend(Protocol):
     name: str
     suffixes: tuple[str, ...]  # source file suffixes this frontend reads
+    runtime_injection: bool  # true when probes inject at runtime rather than build time
 
     def plan(self, probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
         """Decide where every probe goes. Reads the source, changes nothing.
@@ -134,6 +138,12 @@ class Frontend(Protocol):
         Extension hook (Spec 9): a frontend whose probes are inserted while
         the program runs passes what it needs through here.
         """
+
+    def prepare_runtime(
+        self, plan: InjectionPlan | None, copy_dir: Path, constants: RecorderConstants,
+        env: Mapping[str, str],
+    ) -> dict[str, str]:
+        """Prepare runtime injection assets for `copy_dir` and return run env overrides."""
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
         """Files produced by the build or the run that contain the kernel."""

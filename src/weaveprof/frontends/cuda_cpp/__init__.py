@@ -11,6 +11,7 @@ Not responsible for: the recorder itself (recorders), building or running.
     instrument  the text of the instrumented files
 """
 
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
@@ -25,6 +26,8 @@ from weaveprof.recorders import cuda_cpp as recorder
 
 class CudaCpp:
     name = "cuda_cpp"
+    runtime_injection = False
+    recorder = recorder
     # Any C or C++ source or header: kernels pull in headers of every spelling.
     suffixes = (".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx")
     suffixes += (".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp")
@@ -33,9 +36,10 @@ class CudaCpp:
         sources = parse_files(probe.sources, source_dir)
         sites = local.place(probe, sources)
         scopes = scope.scopes(probe, sources, sites)
+        enclosed = local.enclosed_loops(probe, sources)
         touched = sorted({site.file for site in sites} | {site.file for site in scopes})
         originals = {name: sources[name].raw for name in touched}
-        return InjectionPlan(self.name, sites, scopes, originals)
+        return InjectionPlan(self.name, sites, scopes, originals, enclosed)
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
         """Each file the plan touches, with the recorder for these constants at its top.
@@ -46,7 +50,7 @@ class CudaCpp:
         copy was made (runner.make_copy): this is the call that actually writes, and
         it must not depend on being called after that check.
         """
-        text = recorder.text(**asdict(constants))
+        text = self.recorder.text(**asdict(constants))
         base = copy_dir.resolve()
         for name, data in instrument.files(plan, text).items():
             path = copy_dir / name
@@ -58,10 +62,16 @@ class CudaCpp:
 
     def pasted_header(self) -> str:
         """The recorder, after its constants."""
-        return recorder.header()
+        return self.recorder.header()
 
     def run_env(self, constants: RecorderConstants) -> dict[str, str]:
         """Nothing: the recorder is compiled into the copy."""
+        return {}
+
+    def prepare_runtime(
+        self, plan: InjectionPlan | None, copy_dir: Path, constants: RecorderConstants,
+        env: Mapping[str, str],
+    ) -> dict[str, str]:
         return {}
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
