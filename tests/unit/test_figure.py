@@ -57,8 +57,12 @@ def test_ctas_at_the_same_time_on_one_sm_get_rows_of_their_own():
     place = figure._places(np.array([0.0, 0.0, 300.0]), np.array([300.0, 100.0, 500.0]))
     assert list(place) == [0, 1, 0]
     panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[1]
+    # SM 1 ran CTA 1 & 2 at once, then CTA 3: 2 places x 1 warp fit the row budget, so
+    # every CTA is drawn on its concurrent group's real warp rows across the full window.
+    assert panel.panel_cta is None and panel.cta_count == 3
     assert panel.rows == ("CTA 1+ · W00 · unobserved", "CTA 2 · W00 · unobserved")
     assert panel.unobserved_rows == frozenset({0, 1})
+    assert "not drawn" not in panel.x_label
 
 
 def test_every_sm_has_a_row_with_its_ctas():
@@ -827,6 +831,10 @@ def test_panel_d_multi_cta_selects_peak_wait_or_p50_cta():
     assert len(panels_wait) == 3
     assert panels_wait[2].zoom_cta == 3
     assert "peak-wait CTA" in panels_wait[2].title
+    # Panel C keeps the whole core life: all 5 serial CTAs share the one warp row.
+    assert panels_wait[1].panel_cta is None and panels_wait[1].cta_count == 5
+    assert len(panels_wait[1].rows) == 1
+    assert "not drawn" not in panels_wait[1].x_label
 
     # Without waits -> Panel D picks median-duration CTA 2 ("steady-state p50 CTA").
     tl_clean = _multi_cta_tl(inject_wait_on_cta=None)
@@ -834,6 +842,9 @@ def test_panel_d_multi_cta_selects_peak_wait_or_p50_cta():
     assert len(panels_clean) == 3
     assert panels_clean[2].zoom_cta == 2
     assert "p50 CTA" in panels_clean[2].title
+    assert panels_clean[1].panel_cta is None and panels_clean[1].cta_count == 5
+    assert len(panels_clean[1].rows) == 1
+    assert "not drawn" not in panels_clean[1].x_label
 
 
 def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(tmp_path):
@@ -1354,7 +1365,7 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
     assert all(s.segments == () and s.max_depth == 0 for s in panel_c_ping.async_strips)
     assert (panel_c_ping.bars["kind"] == figure.WAIT).sum() == 4
 
-    # 3. Multi-CTA sharing rows on SM 0: CTA 0 valid ([0, 1000] ns), CTA 1 invalid ([5000, 6000] ns)
+    # 3. Multi-CTA sharing rows on SM 0: CTA 0 valid ([0, 1000] ns), CTA 1 invalid ([5000, 5500] ns)
     # -> depth segments exist ONLY within CTA 0's window and never leak from CTA 1!
     mixed_ctas_tl = decode.timeline_of(
         make(
@@ -1376,22 +1387,23 @@ def test_independent_and_pingpong_async_warps_suppress_depth_strips_matching_dec
                     "sm": 0,
                     "records": [(200, 8, 0), (250, 9 | END, 0), (400, 8, 0), (450, 9 | END, 0)],
                 },
-                # CTA 1 (sequential on SM 0 -> shares rows 0, 1): unbalanced waits (invalid)
+                # CTA 1 (sequential on SM 0 -> shares rows 0, 1): unbalanced waits (invalid).
+                # Shorter than CTA 0, so the median-duration rule unfolds the valid CTA 0.
                 2: {
                     "t0": 5000,
                     "c0": 0,
                     "rate": 1.0,
-                    "end": 6000,
+                    "end": 500,
                     "sm": 0,
-                    "records": [(5100, 7, 0), (5300, 7, 0)],
+                    "records": [(100, 7, 0), (300, 7, 0)],
                 },
                 3: {
                     "t0": 5000,
                     "c0": 0,
                     "rate": 1.0,
-                    "end": 6000,
+                    "end": 500,
                     "sm": 0,
-                    "records": [(5150, 8, 0), (5250, 9 | END, 0)],
+                    "records": [(150, 8, 0), (250, 9 | END, 0)],
                 },
             },
             4,
@@ -2574,22 +2586,31 @@ def test_async_depth_requires_strict_per_slot_bijection_matching_decode():
     assert all(s.segments == () and s.max_depth == 0 for s in pc_unk.async_strips)
     assert any(s.row == 0 and len(s.issues) == 2 for s in pc_unk.async_strips)
 
-    # Combined SM 0: invalid CTA 0 [0..1 us] + valid CTA 1 [2..3 us] -> depth ONLY in [2..3] us
+    # Combined SM 0: invalid CTA 0 [0..1 us] + valid CTA 1 [2..2.5 us] -> both serial CTAs
+    # are drawn, and depth segments exist ONLY in the valid CTA 1's [2..2.5] us window.
     mixed = {
         0: cta_dup[0],
         1: cta_dup[1],
         2: {
-            "t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(100, iss, 0), (200, iss, 1)],
         },
         3: {
-            "t0": 2000, "c0": 0, "rate": 1.0, "end": 1000, "sm": 0,
+            "t0": 2000, "c0": 0, "rate": 1.0, "end": 500, "sm": 0,
             "records": [(150, w_beg, 0), (250, w_end, 0), (300, w_beg, 1), (400, w_end, 1)],
         },
     }
     tl_mix = decode.timeline_of(make(mixed, 4), 2, PLAN)
     pc_mix = figure.layout(tl_mix, PROBE, Selection((0,), (0,)))[1]
-    all_segs = [seg for s in pc_mix.async_strips for seg in s.segments]
+    assert pc_mix.panel_cta is None and pc_mix.cta_count == 2
+    segs_mix_all = [seg for s in pc_mix.async_strips for seg in s.segments]
+    assert segs_mix_all and all(s0 >= 2.0 for s0, _s1, _d in segs_mix_all)
+    ctas_mix = figure.cta_spans(tl_mix)
+    win_mix = (
+        float(tl_mix.warps["start"].min()) / 1e3, float(tl_mix.warps["end"].max()) / 1e3
+    )
+    pc_mix_valid = figure._one_sm(tl_mix, PROBE, ctas_mix, 0, win_mix, zoom_cta=1)
+    all_segs = [seg for s in pc_mix_valid.async_strips for seg in s.segments]
     assert all_segs
     assert all(s0 >= 2.0 for s0, _s1, _d in all_segs)
 
@@ -3997,6 +4018,49 @@ def test_panel_c_many_waves_draw_serial_chain_without_cross_cta_fusion(tmp_path)
     assert info["min_ytick_gap_px"] >= 2.0 and info["min_x0"] >= 2.0
     assert c_labels and all("Lane " not in lbl for lbl in c_labels)
     assert sum(lbl.startswith("W") for lbl in c_labels) == wpc
+
+
+def test_panel_c_serial_waves_draw_every_cta_and_representative_prefers_zoom_then_median():
+    """Serial waves (places <= 1) draw EVERY CTA on the real warp rows across the whole
+    window. The representative anchor (used only by the extreme-concurrency chain) is
+    Panel D's CTA when it ran on this SM; otherwise the median-duration CTA of the steady
+    state, never the warm-up or the tail wave."""
+    pytest.importorskip("matplotlib")
+    wpc = 32
+    durations = [10_000, 30_000, 50_000, 70_000, 90_000, 20_000]
+    segs: dict[int, dict[str, Any]] = {}
+    t0 = 0
+    for cta, dur in enumerate(durations):
+        for w in range(wpc):
+            segs[cta * wpc + w] = {
+                "t0": t0, "c0": 0, "rate": 1.0, "end": dur, "sm": 0,
+                "records": [(0, A, 0), (dur, A_, 0)],
+            }
+        t0 += dur
+    tl = decode.timeline_of(make(segs, len(durations) * wpc, size_log2=5), wpc, PLAN)
+    ctas = figure.cta_spans(tl)
+    window = (0.0, float(tl.warps["end"].max()) / 1e3)
+
+    # 6 back-to-back waves of 32 warps: every CTA is drawn on the 32 real warp rows.
+    pnl = figure._one_sm(tl, PROBE, ctas, 0, window, zoom_cta=4)
+    assert pnl.folded is False and pnl.folded_mode == ""
+    assert pnl.panel_cta is None and pnl.cta_count == 6
+    assert len(pnl.rows) == wpc
+    assert pnl.rows[0].startswith("W00") and pnl.rows[-1].startswith(f"W{wpc - 1:02d}")
+    assert f"(C) SM 0 — 6 CTAs, {wpc} warps" in pnl.title
+    assert "Lane " not in pnl.title and "not drawn" not in pnl.x_label
+    bars = pnl.bars[pnl.bars["kind"] >= 0]
+    assert len(bars) == 6 * wpc
+    assert float(bars["start"].min()) == 0.0
+    assert float(bars["end"].max()) == pytest.approx(sum(durations) / 1e3, abs=1e-6)
+
+    # Anchor rule: Panel D's CTA wins; else drop the first and last wave and take the
+    # median duration of the rest (30/50/70/90 us -> the upper middle, 70 us, is CTA 3).
+    on_sm = ctas[ctas["sm"] == 0]
+    assert figure._representative_cta(on_sm, 4) == (4, "selected CTA")
+    assert figure._representative_cta(on_sm, None) == (3, "steady-state CTA")
+    # A zoom CTA that ran on another SM is not borrowed; the steady-state rule decides.
+    assert figure._representative_cta(on_sm, 99) == (3, "steady-state CTA")
 
 
 def test_panel_c_chain_bars_are_exact_and_350_ctas_never_explode_rows(tmp_path):

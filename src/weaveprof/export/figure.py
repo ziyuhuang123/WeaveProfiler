@@ -492,6 +492,79 @@ def _measure_plot_width_px(
     return _estimate_plot_width_px(_estimate_left_margin(max_lbl), right_m=right_m)
 
 
+def multi_gpu_layout(
+    timelines: Sequence[Timeline], probe: ProbeSpec, *,
+    gpu_labels: Sequence[str] | None = None, shown_gpu: str | None = None,
+    capture: CaptureData | None = None, sm_count: int | None = None,
+    gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
+) -> MultiGpuOverview | None:
+    if len(timelines) <= 1:
+        return None
+    if gpu_labels is not None:
+        labels = [str(lbl) for lbl in gpu_labels]
+        if len(labels) != len(timelines) or len(set(labels)) != len(labels):
+            raise ValueError("gpu_labels must hold one unique label per timeline")
+    else:
+        labels = [str(i) for i in range(len(timelines))]
+    shown_lbl = str(shown_gpu) if shown_gpu is not None and str(shown_gpu) in labels else labels[0]
+    offsets: dict[str, float] | None = None
+    if same_execution:
+        if gpu_windows_ns is not None and all(k in gpu_windows_ns for k in (*labels, shown_lbl)):
+            wins = {lbl: gpu_windows_ns[lbl] for lbl in labels}
+            if all(int(w[1]) > int(w[0]) for w in wins.values()):
+                t_ref = int(wins[shown_lbl][0])
+                offsets = {lbl: (int(w[0]) - t_ref) / 1e3 for lbl, w in wins.items()}
+        elif gpu_windows_ns is None:
+            offsets = _collector_gpu_offsets_us(capture, labels, probe, shown_lbl)
+    shared_clock = offsets is not None and len(offsets) == len(labels)
+    raw_rows = sorted(
+        (
+            (lbl, s_us, s_us + dur_us, dur_us, sms, shares, wpct,
+             _timeline_gpu_segments(tl, probe, s_us, dur_us))
+            for lbl, tl in zip(labels, timelines, strict=True)
+            for dur_us, sms, shares, wpct in (_timeline_gpu_overview_stats(tl, probe),)
+            for s_us in (offsets[lbl] if shared_clock and offsets is not None else 0.0,)
+        ),
+        key=lambda item: _gpu_sort_key(item[0]),
+    )
+    pos = [r for r in raw_rows if r[3] > 0.0]
+    durs = [r[3] for r in pos]
+    min_us, max_us = (min(durs) if durs else 0.0), (max(durs) if durs else 0.0)
+    p50_us = float(np.median(durs)) if durs else 0.0
+    skew_ratio = (max_us / min_us) if min_us > 0.0 else 1.0
+    spread = len(durs) >= 2 and max_us > min_us * 1.0001
+    fast_lbl = min(pos, key=lambda r: (r[3], _gpu_sort_key(r[0])))[0] if pos else raw_rows[0][0]
+    slow_lbl = min(pos, key=lambda r: (-r[3], _gpu_sort_key(r[0])))[0] if pos else raw_rows[-1][0]
+    stagger = max(r[1] for r in raw_rows) - min(r[1] for r in raw_rows) if shared_clock else None
+    rows = tuple(
+        GpuOverviewRow(
+            lbl, s_us, e_us, d_us, sms, shares, wpct, lbl == shown_lbl,
+            spread and lbl == fast_lbl, spread and lbl == slow_lbl, segs,
+        )
+        for lbl, s_us, e_us, d_us, sms, shares, wpct, segs in raw_rows
+    )
+    x_min = min(0.0, min((r.start_us for r in rows), default=0.0))
+    x_max = max((r.end_us for r in rows if r.duration_us > 0.0), default=x_min + 1.0)
+    waits = [r.wait_pct for r in rows if r.duration_us > 0.0] or [r.wait_pct for r in rows]
+    return MultiGpuOverview(
+        rows, (x_min, x_max if x_max > x_min else x_min + 1.0), min_us, p50_us, max_us,
+        skew_ratio, stagger, shared_clock, shown_lbl, fast_lbl, slow_lbl, sm_count,
+        min(waits) if waits else 0.0, max(waits) if waits else 0.0,
+    )
+
+
+def has_panel_a_curves(hardware: np.ndarray | None, platform: Any = None) -> bool:
+    """Whether Panel A would draw at least one curve, by the renderer's own selection.
+
+    An aligned array is not yet a picture: clock-only columns, all-non-finite columns and
+    link curves whose peak is below the display floor are dropped when Panel A is prepared,
+    and a figure whose Panel A is empty reads like a measurement that saw no hardware
+    activity. A caller that refuses such a figure asks this, not `hardware is None`.
+    """
+    curves = getattr(platform, "curves", ()) or ()
+    return bool(_prepare_hardware_curves(hardware, curves))
+
+
 def write(
     timelines: Sequence[Timeline], probe: ProbeSpec, capture: CaptureData | None,
     shown: Selection, path: Path, sm_count: int | None = None,
@@ -548,7 +621,7 @@ def _build_figure_metadata(
         if panel_c.cta_count == 0:
             c_scope, c_cta = "idle_sm", None
         elif panel_c.folded:
-            scope_by_mode = {"per_cta": "per_cta_summary", "per_lane": "per_lane_summary"}
+            scope_by_mode = {"per_cta": "per_cta_summary"}
             if panel_c.folded_mode not in scope_by_mode:
                 raise ValueError(f"Unknown folded_mode on Panel C: {panel_c.folded_mode!r}")
             c_scope = scope_by_mode[panel_c.folded_mode]
@@ -1068,13 +1141,16 @@ def _select_legend_regions(
     timeline: Timeline,
     probe: ProbeSpec,
     flagged: frozenset[int],
+    multi_gpu: MultiGpuOverview | None = None,
 ) -> tuple[tuple[int, ...], int]:
     """Return `(kept_region_indices, omitted_minor_count)` for a clean top stage legend.
 
     Keeps all regions when `<= LEGEND_FILTER_MIN_REGIONS` are declared. Above that, keeps
     any flagged region and any region occupying `>= LEGEND_MIN_VISIBLE_SHARE` of Panel B
     painted pixels or any displayed Panel C/D row, collapsing >=2 minor executed stages into
-    a single muted summary count (and hiding unexecuted 0-event regions).
+    a single muted summary count (and hiding unexecuted 0-event regions). Panel C/D shares are
+    innermost self-time — the same basis the dense-row ribbon paints — so a parent stage is
+    never credited with the time its children own.
     """
     n_reg = len(probe.regions)
     if n_reg <= LEGEND_FILTER_MIN_REGIONS:
@@ -1094,26 +1170,39 @@ def _select_legend_regions(
         span_us = t1 - t0
         if span_us <= 0.0 or not len(p.bars):
             continue
-        by_rk: dict[tuple[int, int], list[tuple[float, float]]] = {}
-        for row_i, kind_i, s_us, e_us in zip(
-            p.bars["row"].tolist(),
-            p.bars["kind"].tolist(),
-            p.bars["start"].tolist(),
-            p.bars["end"].tolist(),
-            strict=True,
-        ):
-            if 0 <= kind_i < n_reg:
-                cs, ce = max(t0, float(s_us)), min(t1, float(e_us))
-                if ce > cs:
-                    by_rk.setdefault((int(row_i), int(kind_i)), []).append((cs, ce))
-        for (_row_i, kind_i), ivs in by_rk.items():
-            merged_dur = sum(e - s for s, e in _merged_intervals_us(ivs))
-            if merged_dur > 0.0:
-                row_sh = merged_dur / span_us
+        # Innermost self-time per row, exactly the basis the dense-row ribbon paints: a parent
+        # covering its child for 99% of the window owns 1%, not the merged 100%.
+        order = np.argsort(p.bars["row"], kind="mergesort")
+        sb = p.bars[order]
+        _, row_starts = np.unique(sb["row"], return_index=True)
+        bounds = [*row_starts.tolist(), len(sb)]
+        for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+            segments, _bin_w = _flatten_and_segment_row_bars(sb[a:b])
+            self_us: dict[int, float] = {}
+            for seg in segments:
+                for s_us, e_us, kind_i in seg:
+                    if not 0 <= kind_i < n_reg:
+                        continue
+                    cs, ce = max(t0, float(s_us)), min(t1, float(e_us))
+                    if ce > cs:
+                        self_us[kind_i] = self_us.get(kind_i, 0.0) + (ce - cs)
+            for kind_i, self_dur in self_us.items():
+                row_sh = self_dur / span_us
                 visible_share[kind_i] = max(visible_share.get(kind_i, 0.0), row_sh)
                 share_sum[kind_i] = share_sum.get(kind_i, 0.0) + row_sh
 
     executed_on_gpu: set[int] = set()
+    painted_mgpu = {
+        k for r in (multi_gpu.rows if multi_gpu is not None else ())
+        for s0, e0, k in r.timeline_segments if 0 <= k < n_reg and e0 > s0
+    }
+    executed_on_gpu |= painted_mgpu
+    for r in (multi_gpu.rows if multi_gpu is not None else ()):
+        for k, sh in r.stage_shares:
+            if 0 <= k < n_reg and sh > 0.0:
+                visible_share[k] = max(visible_share.get(k, 0.0), float(sh))
+                share_sum[k] = share_sum.get(k, 0.0) + float(sh)
+                executed_on_gpu.add(k)
     if len(timeline.nested):
         pos_mask = timeline.nested["end"] > timeline.nested["start"]
         for ref_i in np.unique(timeline.nested["ref"][pos_mask]).tolist():
@@ -1128,6 +1217,7 @@ def _select_legend_regions(
         i
         for i in range(n_reg)
         if i in flagged
+        or i in painted_mgpu
         or (visible_share.get(i, 0.0) + _LEGEND_SHARE_EPS) >= LEGEND_MIN_VISIBLE_SHARE
     ]
     if not kept:
@@ -1467,3 +1557,17 @@ def _draw(
 
     figure.savefig(path, dpi=DPI)
     return rescue
+
+
+def _shift_panel_for_multi_gpu(panel: Panel, shown_gpu: str) -> Panel:
+    title = panel.title
+    if title.startswith("(B) "):
+        head, sep, tail = title[4:].partition(" — ")
+        tag = f"(GPU {shown_gpu})"
+        title = f"(C) {head} {tag}{sep}{tail}" if sep else f"(C) {head} {tag}"
+    elif title.startswith(("(C) ", "(D) ")):
+        title = ("(D) " if title[1] == "C" else "(E) ") + title[4:]
+    xl = panel.x_label.replace("Panel (D)", "Panel (E)").replace(
+        "raw events in D", "raw events in E"
+    )
+    return replace(panel, title=title, x_label=xl)
