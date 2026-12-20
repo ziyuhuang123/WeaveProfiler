@@ -13,6 +13,7 @@ import re
 from collections import Counter, namedtuple
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -21,7 +22,17 @@ from weaveprof.export._async import (
     _merged_intervals_us,
 )
 from weaveprof.export._colors import (
+    PANEL_B_UNOBSERVED_RGB,
+    PANEL_B_WAIT_RGB,
+    ZOOM_ACCENT,
+    ZOOM_FILL,
+    _hex_to_rgb_u8,
     _region_family,
+)
+from weaveprof.export._typography import (
+    LEGEND_FILTER_MIN_REGIONS,
+    _format_duration_us,
+    _nice_sm_tick_step,
 )
 from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
 from weaveprof.model import (
@@ -609,6 +620,79 @@ def _aggregate_dominant_stages(
     return best_work_kind, best_wait_kind, total_work, total_wait
 
 
+# --- Panel B: all physical SMs concurrency strip + exact heatmap -------------
+
+
+def _every_sm(
+    timeline: Timeline,
+    probe: ProbeSpec,
+    ctas: np.ndarray,
+    sm_count: int | None,
+    window: tuple[float, float],
+    region_hex: Sequence[str],
+    zoom_span: tuple[float, float] | None = None,
+    unit_name: str = "SM",
+) -> Panel:
+    ran = np.unique(ctas["sm"])
+    top = int(ran.max()) + 1 if len(ran) else 0
+    bars = np.zeros(len(ctas), BAR)
+    bars["start"], bars["end"] = ctas["start"] / 1e3, ctas["end"] / 1e3
+    bars["kind"] = WAIT - 1
+    units = f"{unit_name}s"
+    # CU IDs may encode topology. Gaps in this ID space are not idle CUs.
+    compact = unit_name == "CU" and top > len(ran)
+    if compact:
+        rows = tuple(f"Row {i + 1}" for i in range(len(ran)))
+        sm_to_row = {int(s): i for i, s in enumerate(ran.tolist())}
+        bars["row"] = np.searchsorted(ran, ctas["sm"])
+        count = f"{len(ran)} of {sm_count}" if sm_count else str(len(ran))
+        of = f"{count} CUs ran a CTA · rows ordered by CU ID"
+    elif sm_count and top > sm_count:
+        rows = tuple(f"{unit_name} {sm}" for sm in ran)
+        sm_to_row = {int(s): i for i, s in enumerate(ran.tolist())}
+        bars["row"] = np.searchsorted(ran, ctas["sm"])
+        of = f"{len(ran)} {units} active (IDs extend past {sm_count - 1})"
+        if len(ran) < sm_count:
+            of += f", {sm_count - len(ran)} idle IDs unknown"
+    else:
+        n_rows = max(sm_count or 0, top)
+        rows = tuple(f"{unit_name} {sm}" for sm in range(n_rows))
+        sm_to_row = {s: s for s in range(n_rows)}
+        bars["row"] = ctas["sm"]
+        of = (
+            f"{len(ran)} of {sm_count} {units} ran a CTA"
+            if sm_count
+            else f"{len(ran)} {units} ran a CTA (the {unit_name} count of the GPU not given)"
+        )
+    panel_b_shares: dict[int, float] | None = (
+        {} if len(probe.regions) > LEGEND_FILTER_MIN_REGIONS else None
+    )
+    raster, mean_conc, max_conc = _build_panel_b_raster(
+        timeline, probe, ctas, sm_to_row, len(rows), window, region_hex,
+        out_stage_shares=panel_b_shares,
+    )
+    return Panel(
+        title=f"(B) {of} — per-{unit_name} role-balanced dominant stage & CTA concurrency",
+        rows=rows,
+        bars=bars,
+        ticks=_no_ticks(),
+        span=window,
+        kind="sm_waterfall",
+        unit_ids=tuple(map(int, ran)) if compact else (),
+        raster=raster,
+        raster_extent=(window[0], window[1], max(len(rows), 1) - 0.5, -0.5),
+        concurrency=mean_conc,
+        max_concurrency=max_conc,
+        y_label=(
+            f"Active CU row (1–{len(rows)})" if compact else
+            f"Physical {unit_name} ({len(rows)})" if rows else f"Physical {unit_name}"
+        ),
+        x_label="",
+        zoom_span=zoom_span,
+        stage_shares=tuple(sorted(panel_b_shares.items())) if panel_b_shares else (),
+    )
+
+
 def _sweep_sm_cta_peaks(
     ctas: np.ndarray,
     sm_to_row: Mapping[int, int],
@@ -766,6 +850,224 @@ def _smooth_panel_b_noisy_sms(
     return out_work, out_wait, out_wk, out_wt
 
 
+def _build_panel_b_raster(
+    timeline: Timeline,
+    probe: ProbeSpec,
+    ctas: np.ndarray,
+    sm_to_row: Mapping[int, int],
+    n_sms: int,
+    window: tuple[float, float],
+    region_hex: Sequence[str],
+    *,
+    out_stage_shares: dict[int, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Build solid `(max(1, n_sms * n_lanes), PANEL_B_IMG_W, 3)` RGB bitmap + `(W,)` mean CTAs/SM.
+
+    When multiple CTAs run concurrently on an SM (`max_cta_per_sm > 1`), each SM row is subdivided
+    vertically into `min(max_cta_per_sm, PANEL_B_MAX_SUBLANES)` stacked CTA sub-lanes painted in
+    100% solid stage RGB (vacant sub-lanes remain pure white — never alpha-faded).
+    """
+    mean_conc = np.zeros(PANEL_B_IMG_W, dtype=np.float64)
+    x_span = window[1] - window[0]
+    warps = timeline.warps
+    if not n_sms or x_span <= 0.0 or not len(ctas) or not len(warps):
+        return np.full((max(1, n_sms), PANEL_B_IMG_W, 3), 255, dtype=np.uint8), mean_conc, 1.0
+
+    cta_rows = np.array([sm_to_row.get(int(s), -1) for s in ctas["sm"].tolist()], dtype=np.int64)
+    cta_active = np.zeros((n_sms, PANEL_B_IMG_W), dtype=np.float64)
+    _accumulate_intervals(
+        cta_active, cta_rows, ctas["start"] / 1e3, ctas["end"] / 1e3, window[0], x_span
+    )
+    bin_w = x_span / PANEL_B_IMG_W
+    mean_conc = (cta_active / max(bin_w, 1e-12)).mean(axis=0)
+
+    _, max_cta_per_sm = _sweep_sm_cta_peaks(ctas, sm_to_row, n_sms, window, PANEL_B_IMG_W)
+    n_lanes = min(max(1, max_cta_per_sm), PANEL_B_MAX_SUBLANES)
+    n_sub = n_sms * n_lanes
+    img = np.full((n_sub, PANEL_B_IMG_W, 3), 255, dtype=np.uint8)
+
+    cta_to_sub: dict[int, int] = {}
+    if n_lanes == 1:
+        for cta_id, row_i in zip(ctas["cta"].tolist(), cta_rows.tolist(), strict=True):
+            if row_i >= 0:
+                cta_to_sub[int(cta_id)] = row_i
+    else:
+        by_sm: dict[int, list[tuple[int, int, int]]] = {}
+        for cta_id, row_i, s_ns, e_ns in zip(
+            ctas["cta"].tolist(), cta_rows.tolist(),
+            ctas["start"].tolist(), ctas["end"].tolist(), strict=True,
+        ):
+            if row_i >= 0:
+                by_sm.setdefault(row_i, []).append((int(s_ns), int(e_ns), int(cta_id)))
+        for row_i, items in by_sm.items():
+            # Place longer CTAs in top sub-lanes on start-time ties so tails drop cleanly
+            items.sort(key=lambda it: (it[0], -it[1], it[2]))
+            lanes = _places(
+                np.array([it[0] for it in items], dtype=np.float64),
+                np.array([it[1] for it in items], dtype=np.float64),
+            )
+            for (_, _, cta_id), lane in zip(items, lanes.tolist(), strict=True):
+                cta_to_sub[cta_id] = row_i * n_lanes + min(int(lane), n_lanes - 1)
+
+    max_seg = int(warps["segment"].max())
+    seg_to_sub = np.full(max_seg + 1, -1, dtype=np.int64)
+    warp_sub = np.array(
+        [
+            cta_to_sub.get(int(c), sm_to_row[int(s)] * n_lanes)
+            if int(s) in sm_to_row
+            else -1
+            for c, s in zip(warps["cta"].tolist(), warps["sm"].tolist(), strict=True)
+        ],
+        dtype=np.int64,
+    )
+    seg_to_sub[warps["segment"]] = warp_sub
+
+    active_warp_dur = np.zeros((n_sub, PANEL_B_IMG_W), dtype=np.float64)
+    _accumulate_intervals(
+        active_warp_dur, warp_sub, warps["start"] / 1e3, warps["end"] / 1e3, window[0], x_span
+    )
+    cta_sub_rows = np.array(
+        [cta_to_sub.get(int(c), -1) for c in ctas["cta"].tolist()], dtype=np.int64
+    )
+    cta_sub_active = np.zeros((n_sub, PANEL_B_IMG_W), dtype=np.float64)
+    _accumulate_intervals(
+        cta_sub_active, cta_sub_rows, ctas["start"] / 1e3, ctas["end"] / 1e3, window[0], x_span
+    )
+    sub_is_active = (active_warp_dur > 1e-12) | (cta_sub_active > 1e-12)
+
+    best_work_kind, best_wait_kind, total_work, total_wait = _aggregate_dominant_stages(
+        timeline, probe, seg_to_sub, n_sub, window, PANEL_B_IMG_W, role_balanced=True
+    )
+
+    img[sub_is_active] = PANEL_B_UNOBSERVED_RGB
+    rgb_lut = np.array([_hex_to_rgb_u8(h) for h in region_hex], dtype=np.uint8)
+    wait_fallback = np.array(PANEL_B_WAIT_RGB, dtype=np.uint8)
+
+    work_dom, wait_dom, best_work_kind, best_wait_kind = _smooth_panel_b_noisy_sms(
+        best_work_kind, best_wait_kind, total_work, total_wait, sub_is_active
+    )
+
+    if work_dom.any() and len(rgb_lut):
+        ys, xs = np.nonzero(work_dom)
+        wk = best_work_kind[ys, xs]
+        ok = wk >= 0
+        if ok.any():
+            img[ys[ok], xs[ok]] = rgb_lut[wk[ok]]
+    if wait_dom.any():
+        ys, xs = np.nonzero(wait_dom)
+        wk = best_wait_kind[ys, xs]
+        base = np.where(
+            (wk >= 0)[:, None],
+            rgb_lut[np.maximum(wk, 0)] if len(rgb_lut) else wait_fallback,
+            wait_fallback,
+        )
+        img[ys, xs] = base
+    if out_stage_shares is not None:
+        out_stage_shares.clear()
+        painted = work_dom | wait_dom
+        colored_px = int(painted.sum())
+        if colored_px > 0:
+            counts: Counter[int] = Counter()
+            work_only = work_dom & (~wait_dom) & (best_work_kind >= 0)
+            if work_only.any():
+                vals, cnts = np.unique(best_work_kind[work_only], return_counts=True)
+                for kv, cv in zip(vals.tolist(), cnts.tolist(), strict=True):
+                    counts[int(kv)] += int(cv)
+            wait_only = wait_dom & (best_wait_kind >= 0)
+            if wait_only.any():
+                vals, cnts = np.unique(best_wait_kind[wait_only], return_counts=True)
+                for kv, cv in zip(vals.tolist(), cnts.tolist(), strict=True):
+                    counts[int(kv)] += int(cv)
+            for kv, cv in counts.items():
+                out_stage_shares[kv] = float(cv) / float(colored_px)
+    return img, mean_conc, float(max_cta_per_sm)
+
+
+def _build_folded_cta_bars(
+    timeline: Timeline,
+    probe: ProbeSpec,
+    on_sm: np.ndarray,
+    row_of_cta: np.ndarray,
+    n_rows: int,
+    window: tuple[float, float],
+) -> tuple[np.ndarray, dict[int, int]]:
+    """Aggregate dominant-stage BARs strictly per CTA (never contaminating across CTAs)."""
+    wpc = max(1, timeline.warps_per_cta)
+    row_of_seg = {
+        int(cta) * wpc + w: int(r)
+        for cta, r in zip(on_sm["cta"].tolist(), row_of_cta.tolist(), strict=True)
+        for w in range(wpc)
+    }
+    if not n_rows or window[1] <= window[0] or not row_of_seg:
+        return np.zeros(0, BAR), row_of_seg
+
+    w0, w1 = window[0], window[1]
+    span = w1 - w0
+    bin_w = span / PANEL_B_IMG_W
+    eps = 1e-9 * max(1.0, span)
+    n_ctas = len(on_sm)
+
+    runs: list[tuple[int, float, float, int]] = []
+    for b0 in range(0, n_ctas, _FOLDED_CTA_BATCH):
+        batch = on_sm[b0 : b0 + _FOLDED_CTA_BATCH]
+        batch_rows = row_of_cta[b0 : b0 + _FOLDED_CTA_BATCH]
+        n_batch = len(batch)
+        batch_ctas = batch["cta"].tolist()
+        max_seg = max(int(c) * wpc + (wpc - 1) for c in batch_ctas)
+        seg_to_local = np.full(max_seg + 1, -1, dtype=np.int64)
+        for local_i, cta in enumerate(batch_ctas):
+            base = int(cta) * wpc
+            if base >= 0:
+                seg_to_local[base : base + wpc] = local_i
+
+        best_wk, best_wt, tot_wk, tot_wt = _aggregate_dominant_stages(
+            timeline, probe, seg_to_local, n_batch, window, PANEL_B_IMG_W, role_balanced=True
+        )
+        wait_dom = (tot_wt > 1e-12) & (tot_wt > PANEL_B_WAIT_DOM_RATIO * tot_wk)
+        work_dom = (tot_wk > 1e-12) & (~wait_dom)
+        dom_kind = np.full((n_batch, PANEL_B_IMG_W), -2, dtype=np.int32)
+        dom_kind[work_dom] = best_wk[work_dom]
+        dom_kind[wait_dom] = np.where(best_wt[wait_dom] >= 0, best_wt[wait_dom], WAIT)
+
+        for local_i, (r_i, s_ns, e_ns) in enumerate(
+            zip(
+                batch_rows.tolist(),
+                batch["start"].tolist(),
+                batch["end"].tolist(),
+                strict=True,
+            )
+        ):
+            a_cta, b_cta = max(w0, float(s_ns) / 1e3), min(w1, float(e_ns) / 1e3)
+            if b_cta - a_cta <= eps:
+                continue
+            rk = dom_kind[local_i]
+            bx0 = max(0, min(PANEL_B_IMG_W - 1, int(math.floor((a_cta - w0 + eps) / bin_w))))
+            bx1 = max(bx0 + 1, min(PANEL_B_IMG_W, int(math.ceil((b_cta - w0 - eps) / bin_w))))
+            x = bx0
+            while x < bx1:
+                k = int(rk[x])
+                if k < -1:
+                    x += 1
+                    continue
+                xe = x + 1
+                while xe < bx1 and int(rk[xe]) == k:
+                    xe += 1
+                bs = max(a_cta, w0 + x * bin_w)
+                be = min(b_cta, w0 + xe * bin_w)
+                if be - bs > eps:
+                    runs.append((int(r_i), bs, be, k))
+                x = xe
+
+    bars = np.zeros(len(runs), BAR)
+    if runs:
+        bars["row"] = [r[0] for r in runs]
+        bars["start"] = [r[1] for r in runs]
+        bars["end"] = [r[2] for r in runs]
+        bars["kind"] = [r[3] for r in runs]
+        bars["level"] = 0
+    return bars, row_of_seg
+
+
 # --- Bar extraction & tick helpers -------------------------------------------
 
 
@@ -827,3 +1129,137 @@ def _places(start: np.ndarray, end: np.ndarray) -> np.ndarray:
 
 def _no_ticks() -> np.ndarray:
     return np.zeros(0, TICK)
+
+
+def _draw_zoom_box(
+    ax: Any, z0: float, z1: float, y0: float, y_h: float, *, lw: float = 1.55, fill: bool = False
+) -> None:
+    """Draw a high-contrast zoom highlight box with white halo so it pops over dark heatmaps."""
+    from matplotlib.patches import Rectangle
+
+    zw = max(z1 - z0, 1e-6)
+    if fill:
+        ax.add_patch(Rectangle(
+            (z0, y0), zw, y_h, facecolor=ZOOM_FILL, edgecolor="none", alpha=0.32, zorder=4.7
+        ))
+    ax.add_patch(Rectangle(
+        (z0, y0), zw, y_h, facecolor="none", edgecolor="#FFFFFF",
+        linewidth=lw + 1.15, alpha=0.84, zorder=5.0,
+    ))
+    ax.add_patch(Rectangle(
+        (z0, y0), zw, y_h, facecolor="none", edgecolor=ZOOM_ACCENT,
+        linestyle="--", linewidth=lw, zorder=5.3,
+    ))
+
+
+def _draw_multi_gpu_panel(
+    ax: Any, multi_gpu: MultiGpuOverview, probe: ProbeSpec, colours: Sequence[Any],
+    xlim_span: tuple[float, float], *, zoom_span: tuple[float, float] | None = None,
+) -> None:
+    n_rows = len(multi_gpu.rows)
+    if n_rows == 0:
+        ax.axis("off")
+        return
+    compact, bar_h = n_rows > 16, (0.78 if n_rows > 16 else 0.70)
+    x_min = min(float(xlim_span[0]), float(multi_gpu.span_us[0]))
+    x_max = max(float(xlim_span[1]), float(multi_gpu.span_us[1]), x_min + 1e-6)
+    x_span_disp = max(x_max - x_min, 1e-6)
+    unprobed_hex = "#{:02X}{:02X}{:02X}".format(*PANEL_B_UNOBSERVED_RGB)
+    for sep in range(8, n_rows, 8) if n_rows >= 16 else ():
+        ax.axhline(sep - 0.5, color="#CBD5E1", lw=0.75, zorder=1.2)
+    for r in (r for r in range(n_rows) if not compact and (n_rows < 16 or (r + 1) % 8 != 0)):
+        ax.axhline(r + 0.5, color="#F1F5F9", lw=0.45, zorder=0.5)
+    for idx, row in enumerate(multi_gpu.rows):
+        if row.is_shown:
+            ax.axhspan(idx - 0.5, idx + 0.5, color="#EFF6FF", zorder=0.6)
+        by_col: dict[Any, list[tuple[float, float]]] = {}
+        for s0, e0, k in row.timeline_segments:
+            if e0 > s0:
+                c = colours[k] if 0 <= k < len(colours) else unprobed_hex
+                by_col.setdefault(c, []).append((s0, e0 - s0))
+        for col, bars in (by_col or ({unprobed_hex: [(row.start_us, row.duration_us)]}
+                                     if row.duration_us > 0.0 else {})).items():
+            ax.broken_barh(bars, (idx - bar_h / 2.0, bar_h), facecolors=col, lw=0.0, zorder=2.0)
+        if row.is_shown or (not compact and (row.is_slowest or row.is_fastest)):
+            edge = "#0F172A" if row.is_shown else ("#B81D56" if row.is_slowest else "#0F766E")
+            ax.broken_barh([(row.start_us, max(row.duration_us, x_span_disp * 0.002))],
+                           (idx - bar_h / 2.0, bar_h), facecolors="none", edgecolors=edge,
+                           lw=1.15 if row.is_shown else 0.85, zorder=2.5)
+    if valid_ends := [r.end_us for r in multi_gpu.rows if r.duration_us > 0.0]:
+        min_end, max_end, p50_end = min(valid_ends), max(valid_ends), float(np.median(valid_ends))
+        if max_end - min_end > x_span_disp * 0.008:
+            ax.axvspan(min_end, max_end, color="#FEF2F2", alpha=0.55, zorder=0.4)
+        ax.axvline(p50_end, color="#475569", ls="--", lw=0.85, alpha=0.8, zorder=3)
+        if abs(max_end - p50_end) > x_span_disp * 0.01:
+            ax.axvline(max_end, color=ZOOM_ACCENT, ls=":", lw=0.95, alpha=0.85, zorder=3)
+    if zoom_span is not None:
+        _draw_zoom_box(ax, zoom_span[0], zoom_span[1], -0.5, n_rows, lw=1.55, fill=False)
+    y_trans = ax.get_yaxis_transform()
+    if not compact:
+        for idx, row in enumerate(multi_gpu.rows):
+            tags = ("★" if row.is_shown else "") + ("▲" if row.is_slowest else "") + (
+                "▼" if row.is_fastest else ""
+            )
+            wait_s = f" · wait {row.wait_pct:.0f}%" if row.wait_pct >= 1.0 else ""
+            txt = f"{tags + ' ' if tags else ''}{_format_duration_us(row.duration_us)}{wait_s}"
+            col = "#0F172A" if row.is_shown else (ZOOM_ACCENT if row.is_slowest else "#475569")
+            ax.text(1.012, idx, txt, transform=y_trans, va="center", ha="left", fontsize=7.3,
+                    fontweight="bold" if (row.is_shown or row.is_slowest) else "normal",
+                    color=col, clip_on=False, zorder=4)
+    else:
+        marks = [
+            (idx, row, " / ".join(ts),
+             ZOOM_ACCENT if row.is_slowest else ("#0F172A" if row.is_shown else "#0F766E"))
+            for idx, row in enumerate(multi_gpu.rows)
+            if (ts := [t for c, t in ((row.is_shown, "★ shown"), (row.is_slowest, "▲ slowest"),
+                                      (row.is_fastest, "▼ fastest")) if c])
+        ]
+        min_gap, ys = max(2.8, n_rows * 0.075), [float(i) for i, *_ in marks]
+        for k in range(1, len(ys)):
+            ys[k] = max(ys[k], ys[k - 1] + min_gap)
+        if ys and ys[-1] > n_rows - 0.6:
+            ys = [y - (ys[-1] - (n_rows - 0.6)) for y in ys]
+            for k in range(len(ys) - 2, -1, -1):
+                ys[k] = min(ys[k], ys[k + 1] - min_gap)
+        for (idx, row, tag_s, col), y_pos in zip(marks, ys, strict=True):
+            ax.annotate(
+                f"{tag_s} G{row.gpu_label} ({_format_duration_us(row.duration_us)})",
+                xy=(row.end_us, idx), xycoords="data",
+                xytext=(1.014, max(0.3, min(n_rows - 0.6, y_pos))), textcoords=y_trans,
+                arrowprops={"arrowstyle": "-", "color": col, "lw": 0.65, "alpha": 0.75,
+                            "shrinkA": 0, "shrinkB": 0},
+                va="center", ha="left", fontsize=7.2, fontweight="bold", color=col,
+                clip_on=False, annotation_clip=False, zorder=4,
+            )
+    if compact:
+        step = 8 if n_rows % 8 == 0 else _nice_sm_tick_step(n_rows)
+        locs = list(range(0, n_rows, step))
+        if (n_rows - 1) not in locs and (n_rows - 1 - locs[-1]) >= max(2, step // 2):
+            locs.append(n_rows - 1)
+        ax.set_yticks(locs, [f"GPU {multi_gpu.rows[i].gpu_label}" for i in locs], fontsize=7.4)
+    else:
+        lbls_s = [f"{'★ ' if r.is_shown else ''}GPU {r.gpu_label}" for r in multi_gpu.rows]
+        ax.set_yticks(range(n_rows), lbls_s, fontsize=7.6)
+    ax.set_ylim(n_rows - 0.5, -0.5)
+    ax.set_xlim(x_min, x_max)
+    ax.tick_params(axis="x", labelsize=7.9, colors="#334155")
+    ax.tick_params(axis="y", colors="#334155")
+    ax.set_ylabel(f"GPUs ({n_rows})", fontsize=8.6, fontweight="bold", color="#1E293B")
+    for s in ("top", "right", "left", "bottom"):
+        ax.spines[s].set_color("#E2E8F0" if s in ("top", "right") else "#94A3B8")
+    f_dur, mg = _format_duration_us, multi_gpu
+    ax.set_title(
+        f"(B) All {n_rows} GPUs — Multi-GPU Timeline (skew {mg.skew_ratio:.2f}×"
+        f" · min {f_dur(mg.min_us)} · p50 {f_dur(mg.p50_us)}"
+        f" · max {f_dur(mg.max_us)} · Δ{f_dur(max(0.0, mg.max_us - mg.min_us))})",
+        loc="left", fontsize=9.8, fontweight="bold", color="#0F172A", pad=6,
+    )
+    cues = [
+        f"shared clock · stagger {f_dur(mg.launch_stagger_us)}"
+        if mg.shared_clock and mg.launch_stagger_us is not None else "per-GPU local t=0"
+    ]
+    if mg.max_wait_pct >= 1.0:
+        cues.append(f"wait {mg.min_wait_pct:.1f}–{mg.max_wait_pct:.1f}%")
+    cues.append(f"★ G{mg.shown_gpu} unfolded in (C)")
+    ax.text(1.0, 1.03, " · ".join(cues), transform=ax.transAxes, ha="right", va="bottom",
+            fontsize=7.5, color="#475569")
