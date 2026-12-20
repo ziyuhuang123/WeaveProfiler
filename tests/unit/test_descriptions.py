@@ -13,11 +13,14 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof import frontends, hosts, platforms, runonce
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.hosts.base import SKILL
-from weaveprof.platforms import nvidia
+from weaveprof import backends as platforms
+from weaveprof import runonce
+from weaveprof.backends.nvidia import backend as nvidia
+from weaveprof.engine import frontends
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.integrations import hosts
+from weaveprof.integrations.hosts.base import SKILL
 
 
 def test_builtin_device_descriptions_load_and_name_their_vendor():
@@ -602,7 +605,7 @@ def test_where_a_call_may_leave_a_file_is_two_places_and_names_no_temporary_dire
     So this pins that the answer is exactly two paths, and that neither of them is the
     system's temporary directory.
     """
-    from weaveprof.formats import paths
+    from weaveprof.engine.formats import paths
 
     out = Path("/somewhere/a/caller/asked/for")
     assert paths.left_by_a_call(out) == (paths.engine_dir(), out)
@@ -620,7 +623,7 @@ def test_where_a_call_may_leave_a_file_is_two_places_and_names_no_temporary_dire
 
 def test_the_engines_own_paths_follow_the_home_they_are_asked_under(monkeypatch, tmp_path):
     """Engine paths follow WEAVEPROF_HOME when set (non-empty), else HOME at call time."""
-    from weaveprof.formats import paths
+    from weaveprof.engine.formats import paths
 
     monkeypatch.delenv(paths.ENGINE_HOME_ENV, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
@@ -732,8 +735,8 @@ def test_export_select_excludes_two_cta_cluster_empty_path_follower_and_picks_le
     strips the ~150 ns Follower shells from effective coverage so `select()` always chooses
     a Leader CTA with active W06/W07 work."""
     from tests.unit.test_decode import A_, B_, PLAN, A, B, make
-    from weaveprof import decode, export
-    from weaveprof.export import Selection
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection
 
     wpc = 8
     n_ctas = 8  # even CTAs = Leaders (SM 0,2,4,6), odd CTAs = Followers (SM 1,3,5,7)
@@ -789,8 +792,8 @@ def test_export_select_preserves_real_fast_vs_slow_paths_and_resolves_explicit_c
     """Substantive fast-path (15 us) vs slow-path (60 us) is NOT treated as bimodal empty-path,
     and passing Selection(sms=None, ctas=(k,)) resolves the physical SM of CTA k."""
     from tests.unit.test_decode import A_, PLAN, A, make
-    from weaveprof import decode, export
-    from weaveprof.export import Selection
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection
 
     segs = {}
     for cta, (sm, dur_ns) in enumerate(
@@ -822,7 +825,7 @@ def test_export_warp_roles_report_unobserved_missing_and_avoid_uniform_slash_cha
     unprobed anchored warps -> 'unobserved', missing anchors -> 'missing', explicit 'idle' ->
     'idle', and uniform multi-role kernels -> '' (no 'a/b/c' chain)."""
     from tests.unit.test_decode import A_, B_, PLAN, PROBE, A, B, make
-    from weaveprof import decode, export
+    from weaveprof.engine import decode, export
 
     # 4-warp CTA: warp 0 runs A (producer), warp 1 explicit 'idle', warp 2 anchored unprobed,
     # warp 3 never opened an anchor at all.
@@ -852,8 +855,8 @@ def test_export_select_ignores_unimodal_short_phases_continuous_ramps_and_trims_
     """Unimodal nanosecond phases and continuous causal ramps are NOT misclassified as bimodal
     empty-path; extreme duration outliers are trimmed before choosing the representative CTA."""
     from tests.unit.test_decode import A_, PLAN, A, make
-    from weaveprof import decode, export
-    from weaveprof.export import Selection
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection
 
     # 1. Unimodal nanosecond barrier phase (150..350 ns) stays effective on every CTA.
     nano_segs = {
@@ -939,7 +942,7 @@ def test_nvidia_ask_timeout_allows_multi_gpu_nsys_enumeration():
 def test_every_vendor_answers_collector_environment_with_an_empty_default():
     """A vendor whose collector needs no extra variables inherits the protocol's empty
     mapping, so the launch path never meets a vendor that lacks the call (P2)."""
-    from weaveprof.platforms.base import Vendor
+    from weaveprof.backends.base import Vendor
 
     args = (HardwareMode.DIRECT, False, {}, Path("/tmp/raw"), None)
     assert Vendor.collector_environment(None, *args) == {}

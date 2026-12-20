@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof.formats.feedback import Rejected
-from weaveprof.frontends.base import InjectionPlan, RecorderConstants
-from weaveprof.frontends.cuda_cpp import CudaCpp
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.frontends.base import InjectionPlan, RecorderConstants
+from weaveprof.engine.frontends.cuda_cpp import CudaCpp
 
 FINAL = RecorderConstants(counting=False, n_segments=8, launch=0, segment_log2=4, warps_per_cta=1)
 

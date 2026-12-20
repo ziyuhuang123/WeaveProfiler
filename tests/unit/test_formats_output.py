@@ -6,10 +6,10 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import DATA
-from weaveprof.formats.feedback import Feedback, Problem, Rejected, pointer
-from weaveprof.formats.result import ProfileResult
-from weaveprof.formats.summary import Summary
-from weaveprof.formats.vocab import Action, Check, ExitCode
+from weaveprof.engine.formats.feedback import Feedback, Problem, Rejected, pointer
+from weaveprof.engine.formats.result import ProfileResult
+from weaveprof.engine.formats.summary import Summary
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode
 
 
 def _round_trip(model, name):

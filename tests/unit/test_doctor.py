@@ -10,11 +10,13 @@ import sys
 
 import pytest
 
-from weaveprof import capture, doctor, hosts, platforms, seal
-from weaveprof.formats import declared
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.hosts.base import SKILL
-from weaveprof.platforms.base import Gpu, Tool
+from weaveprof import backends as platforms
+from weaveprof.backends.base import Gpu, Tool
+from weaveprof.engine import capture, doctor, seal
+from weaveprof.engine.formats import declared
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.integrations import hosts
+from weaveprof.integrations.hosts.base import SKILL
 
 NO_COUNTERS = (
     False,

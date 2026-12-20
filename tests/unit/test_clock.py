@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 
 from tests.unit.test_decode import PLAN, PROBE, two_warps
-from weaveprof import decode
-from weaveprof.export import Selection, figure
-from weaveprof.platforms import load as load_platform
-from weaveprof.platforms import nvidia
+from weaveprof.backends import load as load_platform
+from weaveprof.backends.nvidia import backend as nvidia
+from weaveprof.engine import decode
+from weaveprof.engine.export import Selection, figure
 
 
 def _hw(clock_mhz: float | None, with_ref: bool, n: int = 12) -> np.ndarray:
