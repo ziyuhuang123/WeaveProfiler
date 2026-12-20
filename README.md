@@ -45,7 +45,7 @@
 
 先运行 `weaveprof doctor` 检查设备和工具。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐与绘图。`.sass` 支持离线规划。无法核验插桩后二进制的运行不会生成已签封报告。
 
-同一后端的新型号可参照 [MI308X](src/weaveprof/platforms/mi308x.json) 和 [ZW-M890P](src/weaveprof/platforms/zw_m890p.json) 添加配置，先用 `WEAVEPROF_PLATFORM_FILE` 指定本地 JSON 验证。新厂商需实现 [Vendor 接口](src/weaveprof/platforms/base.py) 并在 [VENDORS](src/weaveprof/platforms/__init__.py) 注册。如果源语言或设备记录方式变化，再扩展 `frontends/`、`recorders/` 或 `runonce/`。
+同一后端的新型号可参照 [MI308X](src/weaveprof/backends/amd/mi308x.json) 和 [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) 添加配置，先用 `WEAVEPROF_PLATFORM_FILE` 指定本地 JSON 验证。新厂商需实现 [Vendor 接口](src/weaveprof/platforms/base.py) 并在 [VENDORS](src/weaveprof/platforms/__init__.py) 注册。如果源语言或设备记录方式变化，再扩展 `frontends/`、`recorders/` 或 `runonce/`。
 
 ## 🔍 真实开源算子效果图（30 秒看懂这 4 个面板）
 

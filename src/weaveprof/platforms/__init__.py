@@ -21,10 +21,27 @@ VENDORS: tuple[Vendor, ...] = (Ppu(), Amd(), Nvidia())
 PLATFORM_FILE_ENV = "WEAVEPROF_PLATFORM_FILE"
 
 
+def _descriptions():
+    """Index packaged profiles by their stable, unqualified model names."""
+    root = resources.files("weaveprof").joinpath("backends")
+    profiles = {}
+    for directory in root.iterdir():
+        if not directory.is_dir() or directory.name.startswith("_"):
+            continue
+        for file in directory.iterdir():
+            if not file.is_file() or not file.name.endswith(".json"):
+                continue
+            name = file.name.removesuffix(".json")
+            if name in profiles:
+                raise ValueError(f"duplicate device description {name!r}")
+            profiles[name] = file
+    return profiles
+
+
 def load(name: str) -> Platform:
-    """Load the built-in device description `<name>.json`."""
-    file = resources.files(__package__).joinpath(f"{name}.json")
-    if not file.is_file():
+    """Load a built-in model without requiring the caller to know its vendor."""
+    file = _descriptions().get(name)
+    if file is None:
         raise ValueError(f"no device description named {name!r}")
     return Platform.model_validate_json(file.read_text(encoding="utf-8"), by_name=False)
 
@@ -38,8 +55,7 @@ def load_file(path: Path) -> Platform:
 
 def known() -> tuple[str, ...]:
     """Sorted stems of all built-in device description JSON files."""
-    files = resources.files(__package__).iterdir()
-    return tuple(sorted(f.name[: -len(".json")] for f in files if f.name.endswith(".json")))
+    return tuple(sorted(_descriptions()))
 
 
 def vendor_of(platform: Platform) -> Vendor:
