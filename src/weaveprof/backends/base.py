@@ -269,29 +269,35 @@ class RuntimeEvidence:
         return tuple(rows)
 
 
-# A record-mode run's installed code and resources; a counting pass differs by design.
-_RECORDED_CODE = ("inst_instrs", "inst_regs", "inst_shared", "inst_local")
-
-
 def evidence_diff(
     runs: Mapping[str, RuntimeEvidence], recorded: Sequence[str]
 ) -> dict[str, list[str]]:
-    """Per run, what differs from the first: device set, installed sites, recorded code.
+    """Compare common identity to run 2, but full post-code only among recording runs."""
+    def code(f: Mapping[str, Any]) -> tuple:
+        return (
+            f["inst_instrs"], f["inst_regs"], f["inst_shared"], f["inst_local"],
+            f["inst_func_digest"], tuple(f["inst_mnemonics"]),
+            tuple(tuple(s) for s in f["inst_loop_spans"]),
+            tuple(sorted(f["inst_counts"].items())),
+        )
 
-    Every run covers the same devices and installs the same sites; record-mode runs also
-    agree on the instrumented count and resources (`_RECORDED_CODE`). Empty: one kernel."""
     def view(ev: RuntimeEvidence) -> dict:
-        return {m.gpu_uuid: (m.fields["installed_sites"],
-                             tuple(m.fields[k] for k in _RECORDED_CODE)) for m in ev.manifests}
+        return {m.gpu_uuid: (m.fields["installed_sites"], code(m.fields))
+                for m in ev.manifests}
+
     want = view(next(iter(runs.values())))
+    rec_runs = [n for n in recorded if n in runs]
+    rec_want = view(runs[rec_runs[0]]) if rec_runs else want
     out: dict[str, list[str]] = {}
     for name, ev in runs.items():
         got = view(ev)
         both = got.keys() & want.keys()
         diff = ["devices"] if set(got) != set(want) else []
         diff += ["installed_sites"] if any(got[u][0] != want[u][0] for u in both) else []
-        diff += ["instrumented_code"] if name in recorded and any(
-            got[u][1] != want[u][1] for u in both) else []
+        if name in rec_runs:
+            rec_both = got.keys() & rec_want.keys()
+            diff += ["instrumented_code"] if any(
+                got[u][1] != rec_want[u][1] for u in rec_both) else []
         if diff:
             out[name] = diff
     return out

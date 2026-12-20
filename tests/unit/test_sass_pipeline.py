@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.unit import test_pipeline as pipeline_fixtures
 from tests.unit.test_decode import A_, HW, PLAN, A, make
 from tests.unit.test_sass_nvidia_evidence import (
     PD,
@@ -37,12 +38,14 @@ from weaveprof import runonce
 from weaveprof.backends.base import RuntimeEvidence, VerifiedManifest, evidence_diff
 from weaveprof.backends.nvidia import backend as nv
 from weaveprof.engine import decode, pipeline, seal
-from weaveprof.engine.formats import artifacts
+from weaveprof.engine.formats import artifacts, records
 from weaveprof.engine.formats.feedback import Rejected
 from weaveprof.engine.formats.vocab import Check, ExitCode, HardwareMode
 
 RUNS = ("run2-count", "run3-inst", "run4-inst", "run6-record")
 MANGLED = "_Z4gemmPf"
+call = pipeline_fixtures.call
+given_board_power = pipeline_fixtures.given_board_power
 
 
 def _stop(call) -> Rejected:
@@ -136,8 +139,10 @@ def _manifest_bundle() -> tuple[dict[str, str], list[dict]]:
     return files, refs
 
 
-def _sealed_with_manifests(tmp_path: Path):
+def _sealed_with_manifests(tmp_path: Path, mutate=None, write_seal: bool = True):
     files, refs = _manifest_bundle()
+    if mutate is not None:
+        mutate(files, refs)
     out = tmp_path / "out"
     (out / artifacts.INPUT).mkdir(parents=True)
     (out / "runtime_manifests").mkdir(parents=True)
@@ -154,13 +159,19 @@ def _sealed_with_manifests(tmp_path: Path):
         "env": {"hardware": {"mode": "off"}},
         "per_gpu": [],
         "files": {n: len(t.encode()) for n, t in besides.items()},
+        "runtime_injection": True,
         "runtime_manifests": refs,
+        "runtime_evidence": {"identity": dict(zip(
+            ("plan_digest", "func_digest", "tool_so_sha256", "sm"),
+            (PD, "d" * 64, TOOL, 90), strict=True,
+        ))},
     }
     (out / artifacts.SUMMARY).write_text(json.dumps(summary), encoding="utf-8")
     src = tmp_path / "src"
     src.mkdir()
     (src / SOURCE).write_text(KERNEL, encoding="utf-8")
-    assert seal.seal(out, src) is None
+    if write_seal:
+        assert seal.seal(out, src) is None
     return out, src, refs
 
 
@@ -205,6 +216,36 @@ def test_p0_4_a_manifest_dropped_with_its_own_line_is_still_named(tmp_path) -> N
     assert answer.code == ExitCode.STOP
 
 
+@pytest.mark.parametrize("kind", ["empty", "missing-run", "pid", "gpu_uuid", "sha256"])
+def test_seal_runtime_evidence_must_be_complete_and_identical(tmp_path: Path, kind: str) -> None:
+    def mutate(files: dict, refs: list[dict]) -> None:
+        if kind == "empty":
+            refs.clear()
+        elif kind == "missing-run":
+            refs.pop()
+        elif kind == "pid":
+            refs[0]["pid"] += 1
+        elif kind == "gpu_uuid":
+            refs[0]["gpu_uuid"] = UUID_B
+        else:
+            refs[0]["sha256"] = "sha256:" + "0" * 64
+
+    out, src, _ = _sealed_with_manifests(tmp_path, mutate=mutate, write_seal=False)
+    reason = seal.seal(out, src)
+    assert reason and not (out / artifacts.SEAL).exists()
+
+
+def test_seal_verify_rejects_a_tampered_runtime_ref_even_when_summary_is_unchanged(
+    tmp_path: Path,
+) -> None:
+    out, src, _ = _sealed_with_manifests(tmp_path)
+    recorded = json.loads((out / artifacts.SEAL).read_text())
+    recorded["runtime_manifests"][0]["gpu_uuid"] = UUID_B
+    (out / artifacts.SEAL).write_text(json.dumps(recorded))
+    answer = seal.verify(out, src)
+    assert answer.required is seal.Status.DIFFERS and answer.code == ExitCode.STOP
+
+
 # --- P0-5: no structure/occupancy verdict without verified post-instrumentation evidence ----
 
 
@@ -216,6 +257,35 @@ def test_p0_5_a_run_with_no_verified_evidence_stops_before_the_gates(tmp_path: P
     refused = _stop(lambda: call._keep_evidence("run3-inst", vendor, tmp_path / "inst", procs))
     assert refused.problems[0].check == Check.ENVIRONMENT
     assert "structure and occupancy" in refused.problems[0].what
+
+
+@pytest.mark.parametrize("name", ["run2-count", "run6-record"])
+def test_p0_n4_records_must_have_the_committed_launch_owner(tmp_path: Path, name: str) -> None:
+    call = _call(tmp_path)
+    call.runtime_env = {"run": "identity"}
+    plan_dir = tmp_path / "inst"
+    plan_dir.mkdir()
+    evidence = _evidence(plan_dir, RUN)
+    token = int(evidence.manifests[0].fields["launch_token"])
+    vendor = SimpleNamespace(runtime_evidence=lambda expect: evidence)
+    directory = tmp_path / "proc"
+    directory.mkdir()
+    proc = SimpleNamespace(result={"pid": PID, "device": {"uuid": UUID}}, directory=directory)
+    consts = SimpleNamespace(segment_log2=0, n_segments=1)
+
+    def write_owner(owner: int) -> None:
+        raw = np.zeros(records.buffer_bytes(0, 1), dtype=np.uint8)
+        info = raw[-40:].view("<u4")
+        info[8], info[9] = owner & 0xFFFFFFFF, owner >> 32
+        (directory / pipeline.RECORDS).write_bytes(raw.tobytes())
+
+    write_owner(token)
+    call._keep_evidence(name, vendor, plan_dir, {"0": proc}, consts)
+    assert call.runtime_evidence[name] is evidence
+    for owner in (0, token + 1):
+        write_owner(owner)
+        refused = _stop(lambda: call._keep_evidence(name, vendor, plan_dir, {"0": proc}, consts))
+        assert refused.problems[0].check == Check.STRUCTURE
 
 
 def test_p0_5_an_injected_copy_without_evidence_cannot_be_read(tmp_path: Path) -> None:
@@ -288,6 +358,10 @@ def test_p0_6_the_collector_mapping_is_also_strictly_one_to_one() -> None:
     _stop(lambda: pipeline._decoupled_indices(procs, timelines, dup))
     missing = SimpleNamespace(uuids={3: "u0"})
     _stop(lambda: pipeline._decoupled_indices(procs, timelines, missing))
+    stray = SimpleNamespace(uuids={3: "u0", 7: "u1", 9: "u9"}, samples={9: [1]})
+    _stop(lambda: pipeline._decoupled_indices(procs, timelines, stray))
+    sampled = SimpleNamespace(uuids={3: "u0", 7: "u1"}, samples={3: [1], 7: [1]})
+    assert pipeline._decoupled_indices(procs, timelines, sampled) == {"0": 3, "1": 7}
 
 
 def _out_proc(base: Path, uuid: str, outputs: dict[int, bytes]) -> SimpleNamespace:
@@ -347,15 +421,14 @@ def test_p0_6_launch_geometry_is_read_for_the_exact_launch() -> None:
 
 
 def _identity(monkeypatch, geo, n_hw=1, n_rec=1):
-    # The hardware pass carries a launch-geometry table; the recorded stand-in does not, so
-    # the window count can differ per pass exactly as the ordinal check reads it.
+    # Both passes must expose the selected launch's geometry and ordinal.
     monkeypatch.setattr(
         pipeline.capture, "profiled_windows",
         lambda data, m, pid: [(0, 100)] * (n_hw if data.launch_geometry is not None else n_rec),
     )
     tl = SimpleNamespace(grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=0)
     hw_run = ({"0": _proc("u0")}, SimpleNamespace(launch_geometry=geo))
-    rec_run = ({"0": _proc("u0")}, SimpleNamespace(launch_geometry=None))
+    rec_run = ({"0": _proc("u0")}, SimpleNamespace(launch_geometry=geo))
     return pipeline._decoupled_identity(rec_run, hw_run, {"0": tl}, {"0": (0, 100)}, MANGLED)
 
 
@@ -368,6 +441,43 @@ def test_p0_6_a_different_launch_shape_or_ordinal_is_refused(monkeypatch) -> Non
     assert bad_shape and bad_shape[0].who == "user"
     bad_ordinal = _identity(monkeypatch, _geometry((1, 1, 1), (64, 1, 1), 0), n_hw=2, n_rec=1)
     assert bad_ordinal and bad_ordinal[0].who == "user"
+    zero = _identity(monkeypatch, _geometry((1, 1, 1), (64, 1, 1), 0), n_hw=0, n_rec=0)
+    assert zero and zero[0].who == "user"
+
+
+def test_p0_6_equal_launch_counts_do_not_hide_a_different_ordinal(monkeypatch) -> None:
+    wins = [(0, 100), (100, 200)]
+    monkeypatch.setattr(
+        pipeline.capture, "profiled_windows", lambda data, m, pid: data.windows
+    )
+    rec_geo = np.zeros(2, nv.GEOMETRY)
+    hw_geo = np.zeros(2, nv.GEOMETRY)
+    for table in (rec_geo, hw_geo):
+        table["pid"] = PID
+        table["start"], table["end"] = [0, 100], [100, 200]
+        table["grid_x"], table["block_x"] = 1, 64
+        table["grid_y"], table["grid_z"] = 1, 1
+        table["block_y"], table["block_z"] = 1, 1
+    rec_geo[1]["grid_x"], hw_geo[0]["grid_x"] = 2, 2
+    rec = SimpleNamespace(launch_geometry=rec_geo, windows=wins)
+    hw = SimpleNamespace(launch_geometry=hw_geo, windows=wins)
+    tl = SimpleNamespace(grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=0)
+    problems = pipeline._decoupled_identity(
+        ({"0": _proc("u0")}, rec), ({"0": _proc("u0")}, hw),
+        {"0": tl}, {"0": (100, 200)}, MANGLED,
+    )
+    assert problems and problems[0].measured["same_ordinal"] is False
+
+    rec_geo[1]["grid_x"], hw_geo[0]["grid_x"] = 1, 1
+    runs = (({"0": _proc("u0")}, rec), ({"0": _proc("u0")}, hw))
+    same = pipeline._decoupled_identity(
+        *runs, {"0": tl}, {"0": wins[1]}, MANGLED, rec_windows={"0": wins[1]},
+    )
+    assert same == []
+    different = pipeline._decoupled_identity(
+        *runs, {"0": tl}, {"0": wins[1]}, MANGLED, rec_windows={"0": wins[0]},
+    )
+    assert different and different[0].measured["same_ordinal"] is False
 
 
 # --- P1-1: decoupled alignment keeps the joint tolerance, never "ok", never stretches -------
@@ -456,6 +566,7 @@ def test_p1_1_decoupled_power_never_buys_a_curve_on_the_relative_tolerance_alone
 
     tl = _timeline_ns(10_000_000_000)
     rows = _rows([
+        (-10_000_000, 500.0, 1100.0, 1, 1),
         (5_000_000, 600.0, 1100.0, 1, 1), (30_000_000, 900.0, 1100.0, 1, 1),
         (50_000_000, 900.0, 1100.0, 1, 1), (90_000_000, 900.0, 1100.0, 1, 1),
         (130_000_000, 1100.0, 1100.0, 1, 1),
@@ -466,11 +577,51 @@ def test_p1_1_decoupled_power_never_buys_a_curve_on_the_relative_tolerance_alone
     aligned, block = decode.align_power(tl, (0, 9_910_000_000), rows, decoupled=True, **kw)
     assert aligned is None and block["alignment_confidence"] == "rejected"
     assert "joint tolerance" in block["why"]
+    assert "trace" not in block["run_power_w"]
     coupled, coupled_block = decode.align_power(tl, (0, 9_910_000_000), rows, **kw)
     assert coupled is not None and coupled_block["alignment_confidence"] == "ok"
+    assert "trace" in coupled_block["run_power_w"]
 
 
 # --- P0-N3: the gates and the seal consume the FINAL run 6 evidence -------------------------
+
+
+def test_p0_n9_non_sass_low_frequency_retry_succeeds_without_keyerror(
+    call, given_board_power, monkeypatch,
+) -> None:
+    source, inputs, out, _ = call
+    monkeypatch.setattr(
+        pipeline.capture, "available",
+        lambda platform, mode: (mode == HardwareMode.DIRECT, "hardware ready"),
+    )
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    real_runner_run = pipeline.runner.run
+    seen_runs: list[str] = []
+
+    def fake_runner(copy_dir, spec, plan, command_prefix, extra_env, out_dir):
+        seen_runs.append(out_dir.name)
+        outcome = real_runner_run(copy_dir, spec, plan, command_prefix, extra_env, out_dir)
+        if out_dir.name in ("run6-record", "run6-record-lowfreq"):
+            raw = out_dir / pipeline.capture.RAW_DIR
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / pipeline.capture.LAUNCH_FILE).write_text("{}")
+        return outcome
+
+    def fake_read(platform, out_dir, sudo_cleanup=False):
+        (proc_dir,) = out_dir.glob("process-*")
+        pid = json.loads((proc_dir / "result.json").read_text())["pid"]
+        low = out_dir.name == "run6-record-lowfreq"
+        return pipeline_fixtures._make_hw_capture(
+            [(pid, "u0")], 20000 if low else 200000, in_window=low,
+        )
+
+    monkeypatch.setattr(pipeline.runner, "run", fake_runner)
+    monkeypatch.setattr(pipeline.capture, "read", fake_read)
+    result = pipeline.profile(source, inputs, HardwareMode.DIRECT, out)
+    assert result.code == ExitCode.PASS, result.error
+    assert [n for n in seen_runs if n.startswith("run6-")] == [
+        "run6-record", "run6-record-lowfreq",
+    ]
 
 
 def test_p0_n3_the_retry_rebuilds_instances_before_decoding_and_sealing() -> None:
@@ -515,13 +666,18 @@ def test_p0_4_evidence_diff_covers_devices_sites_and_recorded_code(tmp_path: Pat
     plan_dir = tmp_path / "inst"
     plan_dir.mkdir()
     recorded = ("run3-inst", "run4-inst", "run6-record")
-    runs = {r: _evidence(plan_dir, r) for r in (*recorded, "run2-count")}
+    runs = {r: _evidence(plan_dir, r) for r in ("run2-count", *recorded)}
     assert evidence_diff(runs, recorded) == {}
     # A counting pass installs different code by design: it is not held to the code check.
     runs["run2-count"] = _evidence(plan_dir, "run2-count", inst_regs=99, inst_instrs=99)
     assert evidence_diff(runs, recorded) == {}
     runs["run4-inst"] = _evidence(plan_dir, "run4-inst", inst_shared=1024)
     assert evidence_diff(runs, recorded) == {"run4-inst": ["instrumented_code"]}
+    changed_mnemonics = list(_manifest()["inst_mnemonics"])
+    changed_mnemonics[0], changed_mnemonics[1] = changed_mnemonics[1], changed_mnemonics[0]
+    for over in ({"inst_func_digest": "f" * 64}, {"inst_mnemonics": changed_mnemonics}):
+        runs["run4-inst"] = _evidence(plan_dir, "run4-inst", **over)
+        assert evidence_diff(runs, recorded) == {"run4-inst": ["instrumented_code"]}
     runs["run4-inst"] = _evidence(plan_dir, "run4-inst", installed_sites=[])
     assert evidence_diff(runs, recorded) == {"run4-inst": ["installed_sites"]}
     fields = _manifest(run_id="run4-inst", gpu_uuid=UUID_B)

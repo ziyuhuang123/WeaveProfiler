@@ -494,28 +494,57 @@ def _tolerance(out_dir: Path) -> Tolerance | None:
     return Tolerance(**given) if given else None
 
 
-def _runtime_manifests(out_dir: Path) -> tuple[RuntimeManifestRef, ...]:
-    """The verified runtime evidence this call kept, read from the summary it wrote.
+_REQUIRED_RUNTIME_RUNS = frozenset({"run2-count", "run3-inst", "run4-inst", "run6-record"})
 
-    A named manifest must be kept with its verified hash; an empty tuple names none."""
-    raw = read_json(out_dir / artifacts.SUMMARY).get("runtime_manifests") or ()
+
+def _runtime_manifests(out_dir: Path) -> tuple[RuntimeManifestRef, ...]:
+    """Read and fully validate the four-run runtime evidence named by the summary."""
+    summary = read_json(out_dir / artifacts.SUMMARY)
+    raw = summary.get("runtime_manifests") or ()
+    is_runtime = bool(summary.get("runtime_injection")) or "runtime_evidence" in summary
+    want_id = (summary.get("runtime_evidence") or {}).get("identity") or {}
     refs: list[RuntimeManifestRef] = []
     problems: list[Problem] = []
+
+    def bad(what: str) -> None:
+        problems.append(_problem(what, ("runtime_manifests",)))
+
+    if is_runtime and not raw:
+        bad("a runtime-injected call has no runtime manifests")
     for one in raw:
-        ref, bad = validate(RuntimeManifestRef, one, artifacts.SUMMARY)
+        ref, invalid = validate(RuntimeManifestRef, one, artifacts.SUMMARY)
         if ref is None:
-            problems.extend(bad)
+            problems.extend(invalid)
             continue
+        refs.append(ref)
         path = out_dir / ref.name
         if path.is_symlink() or not path.is_file() or _hash(path) != ref.sha256:
-            problems.append(
-                _problem(
-                    f"{artifacts.SUMMARY} names runtime evidence {ref.name} that is not kept "
-                    "here with the hash it was verified by",
-                    ("runtime_manifests",),
-                )
-            )
-        refs.append(ref)
+            bad(f"{artifacts.SUMMARY} names runtime evidence {ref.name} that is not kept "
+                "here with the hash it was verified by")
+            continue
+        if not is_runtime:
+            continue
+        fields = read_json(path)
+        token = fields.get("launch_token") if isinstance(fields, dict) else None
+        identity = ()
+        if isinstance(fields, dict):
+            identity = tuple(fields.get(k) for k in
+                             ("plan_digest", "func_digest", "tool_so_sha256", "sm"))
+        wanted = tuple(want_id.get(k) for k in
+                       ("plan_digest", "func_digest", "tool_so_sha256", "sm"))
+        if (not isinstance(fields, dict) or fields.get("pid") != ref.pid
+                or fields.get("gpu_uuid") != ref.gpu_uuid
+                or fields.get("launch_committed") is not True
+                or not isinstance(token, int) or isinstance(token, bool) or token <= 0
+                or identity != wanted):
+            bad(f"runtime evidence {ref.name} does not match its sealed identity")
+    if is_runtime:
+        if {r.run for r in refs} != _REQUIRED_RUNTIME_RUNS:
+            bad("a runtime-injected call must keep manifests for runs 2, 3, 4 and 6")
+        devices = [{r.gpu_uuid for r in refs if r.run == run}
+                   for run in _REQUIRED_RUNTIME_RUNS]
+        if not devices[0] or any(s != devices[0] for s in devices[1:]):
+            bad("the four runtime runs do not cover one identical non-empty device set")
     if problems:
         raise Rejected(problems, "Read the summary's runtime evidence, or run the call again.")
     return tuple(refs)
@@ -548,13 +577,29 @@ def _required(out_dir: Path, recorded: SealFile) -> Status:
     listed = set(recorded.files)
     if not set(artifacts.REQUIRED_ON_PASS) <= listed:
         return Status.DIFFERS
-    produced = read_json(out_dir / artifacts.SUMMARY).get("files", {})
+    summary = read_json(out_dir / artifacts.SUMMARY)
+    try:
+        refs = _runtime_manifests(out_dir)
+    except Rejected:
+        return Status.DIFFERS
+    is_runtime = bool(summary.get("runtime_injection")) or "runtime_evidence" in summary
+    if is_runtime:
+        if (not recorded.runtime_manifests
+                or {r.run for r in recorded.runtime_manifests} != _REQUIRED_RUNTIME_RUNS):
+            return Status.DIFFERS
+        def key(ref) -> tuple:
+            return ref.run, ref.name, ref.sha256, ref.pid, ref.gpu_uuid
+
+        if sorted(map(key, recorded.runtime_manifests)) != sorted(map(key, refs)):
+            return Status.DIFFERS
+        if any(recorded.files.get(r.name) != r.sha256 for r in recorded.runtime_manifests):
+            return Status.DIFFERS
+    produced = summary.get("files", {})
     named = {
         name
         for name, size in produced.items()
         if isinstance(size, int) and name != artifacts.SEAL
     }
-    # The seal's own named manifests are held to the same rule, even if dropped from `files`.
     named |= {one.name for one in recorded.runtime_manifests}
     return Status.OK if named <= listed else Status.DIFFERS
 
