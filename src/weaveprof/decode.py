@@ -128,6 +128,10 @@ _curve_stats = _alignment._curve_stats
 align_hardware = _alignment.align_hardware
 region_hardware = _alignment.region_hardware
 
+_statistics = import_module("weaveprof.decode._statistics")
+_async_op_name = _statistics._async_op_name
+_groups = _statistics._groups
+
 
 def summarize(
     timeline: Timeline,
@@ -156,116 +160,6 @@ def summarize(
         tuple(flags),
     )
     return {name: metric(facts) for name, metric in METRICS.items()}
-
-
-def _async_op_name(probe: ProbeSpec, op_ref: str) -> str:
-    parts = op_ref.strip("/").split("/")
-    if len(parts) >= 2 and parts[0] == "async" and parts[1].isdigit():
-        idx = int(parts[1])
-        if idx < len(probe.async_ops):
-            return probe.async_ops[idx].name
-    return op_ref
-
-
-def _groups(timeline: Timeline, probe: ProbeSpec) -> dict[int, str]:
-    """Warp number in the CTA -> group name.
-
-    Shares `resolve_warp_roles` (with active async issues, async waits, and observed
-    warp anchors) so `summary.json` stays aligned with the overview figure and Perfetto
-    tracks, keeping wait-only warps distinct from unobserved `(no phase)` warps and
-    disambiguating name collisions across distinct execution sets (UI 4.2 `groups`).
-    """
-    wpc = timeline.warps_per_cta
-    explicit = expand_warp_roles(probe.warp_roles, warps_per_cta=wpc)
-    if wpc <= 0:
-        return {}
-    observed_warps, unreliable_warps = warp_anchor_sets(timeline.warps)
-    executed: dict[int, list[int]] = {w: [] for w in range(wpc)}
-    durations: dict[tuple[int, int], float] = {}
-    for ref in timeline.refs:
-        parts = ref.strip("/").split("/")
-        if len(parts) < 2 or parts[0] != "regions" or not parts[1].isdigit():
-            continue
-        reg_idx = int(parts[1])
-        rows = timeline.spans.get(ref)
-        if rows is None or not len(rows):
-            continue
-        warps_arr = (rows["segment"] % wpc).astype(np.int64)
-        counts = np.bincount(warps_arr, minlength=wpc)
-        dur_sums = np.bincount(
-            warps_arr, weights=np.maximum(0.0, rows["end"] - rows["start"]), minlength=wpc
-        )
-        for w in range(wpc):
-            if counts[w] > 0:
-                executed[w].append(reg_idx)
-                durations[(w, reg_idx)] = float(dur_sums[w])
-
-    active_issues: dict[int, str] = {}
-    for op_ref, rows in sorted(timeline.issues.items()):
-        if len(rows):
-            op_name = _async_op_name(probe, op_ref)
-            for w in np.unique(rows["segment"] % wpc).tolist():
-                active_issues.setdefault(int(w), op_name)
-
-    active_waits: dict[int, str] = {}
-    for span_ref, rows in sorted(timeline.spans.items()):
-        if "/wait/" in span_ref and len(rows):
-            op_name = _async_op_name(probe, span_ref.split("/wait/")[0])
-            for w in np.unique(rows["segment"] % wpc).tolist():
-                active_waits.setdefault(int(w), op_name)
-
-    by_key: dict[tuple[str, Any], list[int]] = {}
-    for warp, reg_list in executed.items():
-        if warp in explicit:
-            key: tuple[str, Any] = ("explicit", explicit[warp])
-        elif reg_list:
-            key = ("executed", frozenset(reg_list))
-        elif warp in active_issues:
-            key = ("async_issue", active_issues[warp])
-        elif warp in active_waits:
-            key = ("async_wait", active_waits[warp])
-        else:
-            key = ("unobserved", warp in observed_warps and warp not in unreliable_warps)
-        by_key.setdefault(key, []).append(warp)
-
-    # Aggregate durations per non-explicit group so warps sharing an execution set resolve
-    # identically through the shared `resolve_warp_roles` function.
-    group_durations = dict(durations)
-    for (kind, _payload), warps in by_key.items():
-        if kind != "executed" or len(warps) <= 1:
-            continue
-        for reg_idx in executed[warps[0]]:
-            total_dur = sum(durations.get((w, reg_idx), 0.0) for w in warps)
-            for w in warps:
-                group_durations[(w, reg_idx)] = total_dur
-
-    resolved = resolve_warp_roles(
-        probe,
-        wpc,
-        executed,
-        region_durations=group_durations,
-        active_issue_warps=active_issues,
-        active_wait_warps=active_waits,
-        observed_warps=observed_warps,
-        unreliable_warps=unreliable_warps,
-    )
-
-    names: dict[int, str] = {}
-    for (kind, payload), warps in by_key.items():
-        if kind == "explicit":
-            name = str(payload)
-        elif kind == "unobserved":
-            name = "(no phase)" if payload else resolved.get(warps[0], WarpRoleState.MISSING.value)
-        else:
-            role_name = resolved.get(warps[0], "")
-            name = role_name if role_name else f"warps {_warp_list(warps)}"
-        names |= {warp: name for warp in warps}
-    # Two groups with the same name but different definitions keep apart: add their warps.
-    shared = [n for n in set(names.values()) if sum(names[w[0]] == n for w in by_key.values()) > 1]
-    for warps in by_key.values():
-        if names[warps[0]] in shared:
-            names |= {warp: f"{names[warp]} (warps {_warp_list(warps)})" for warp in warps}
-    return names
 
 
 def _warp_list(warps) -> str:
