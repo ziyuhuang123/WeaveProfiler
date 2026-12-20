@@ -229,6 +229,105 @@ def test_the_c_core_and_the_recorder_agree_on_the_address():
     assert int(base, 16) == records.BASE
 
 
+def test_marker_runtime_reuses_loaded_library_before_the_original_fallback(tmp_path):
+    """P1-6: NOLOAD binds an already-loaded runtime; otherwise keep 13, 12, unversioned."""
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    include = runonce._cuda_include()
+    if compiler is None or include is None:
+        pytest.skip("a C compiler and the CUDA headers are needed for the dlopen fixture")
+    harness = tmp_path / "marker.c"
+    harness.write_text(
+        r'''
+#define _GNU_SOURCE /* before any include: wp_runonce.c asks the linker for loaded objects */
+#include <dlfcn.h>
+#include <link.h>
+
+#define MAX_CALLS 16
+static const char* already_loaded;
+static const char* loadable;
+static int calls;
+static const char* seen_names[MAX_CALLS];
+static int seen_flags[MAX_CALLS];
+static void* fake_dlopen(const char* filename, int flags);
+static void* fake_dlsym(void* handle, const char* name);
+
+#define dlopen fake_dlopen
+#define dlsym fake_dlsym
+#include "wp_runonce.c"
+#undef dlsym
+#undef dlopen
+
+static int fake_start(void) { return 0; }
+static int fake_stop(void) { return 0; }
+
+static void* fake_dlopen(const char* filename, int flags) {
+    const char* wanted = flags & RTLD_NOLOAD ? already_loaded : loadable;
+    if (calls >= MAX_CALLS) return NULL;
+    seen_names[calls] = filename;
+    seen_flags[calls++] = flags;
+    if (!wanted || strcmp(filename, wanted)) return NULL;
+    return (void*)filename;
+}
+
+static void* fake_dlsym(void* handle, const char* name) {
+    (void)handle;
+    if (!strcmp(name, "cudaProfilerStart")) return (void*)fake_start;
+    if (!strcmp(name, "cudaProfilerStop")) return (void*)fake_stop;
+    return NULL;
+}
+
+static void reset_marks(void) {
+    calls = 0;
+    p_rt_start = NULL;
+    p_rt_stop = NULL;
+    g_rt_looked = 0;
+}
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "check failed at line %d\n", __LINE__); \
+    return 1; } } while (0)
+
+int main(void) {
+    /* 12 is already in the target: never load 13 ahead of it. */
+    already_loaded = "libcudart.so.12";
+    loadable = "libcudart.so.13";
+    reset_marks();
+    wp_runtime_marks();
+    CHECK(calls == 2);
+    CHECK(p_rt_start == fake_start && p_rt_stop == fake_stop);
+    CHECK(!strcmp(seen_names[0], "libcudart.so.13"));
+    CHECK(!strcmp(seen_names[1], "libcudart.so.12"));
+    CHECK((seen_flags[0] & RTLD_NOLOAD) && (seen_flags[1] & RTLD_NOLOAD));
+
+    /* Nothing is loaded: three NOLOAD probes, then the original 13, 12 fallback. */
+    already_loaded = NULL;
+    loadable = "libcudart.so.12";
+    reset_marks();
+    wp_runtime_marks();
+    CHECK(calls == 5);
+    CHECK(p_rt_start == fake_start && p_rt_stop == fake_stop);
+    for (int i = 0; i < 3; ++i) CHECK(seen_flags[i] & RTLD_NOLOAD);
+    for (int i = 3; i < 5; ++i) CHECK(!(seen_flags[i] & RTLD_NOLOAD));
+    CHECK(!strcmp(seen_names[3], "libcudart.so.13"));
+    CHECK(!strcmp(seen_names[4], "libcudart.so.12"));
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+    binary = tmp_path / "marker"
+    built = subprocess.run(
+        [
+            compiler, "-std=gnu11", f"-I{include}", f"-I{runonce._SOURCE.parent}",
+            str(harness), "-ldl", "-o", str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert built.returncode == 0, built.stderr
+    done = subprocess.run([binary], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
 def test_compiling_without_a_compiler_says_what_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(runonce.shutil, "which", lambda name: None)
     with pytest.raises(RunOnceError, match="no C compiler"):

@@ -12,6 +12,8 @@ in for by recorded answers, hand-made records and the offline pipeline fixture.
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -911,3 +913,145 @@ def test_the_vendor_base_answers_uncalibrated_by_default():
     assert Nvidia().calibrate_timer_domains(load("h20"), {}) is None
     assert Vendor.calibrate_timer_domains(Nvidia(), load("h20")) is None
     assert Ppu().calibrate_timer_domains(load("h20"), {}) is None  # single-domain platform
+
+
+# --- P1-5: the runtime the target really loaded ---------------------------------
+
+
+def test_the_marker_binds_the_loaded_runtime_and_degrades_when_ambiguous(tmp_path):
+    """dl_iterate_phdr finds the runtime the target loaded: a unique match is bound with
+    RTLD_NOLOAD (nothing new loaded), several versions degrade to the driver pair rather
+    than guessing .13/.12, and only a target with no runtime uses the soname order."""
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    from weaveprof import runonce
+
+    include = runonce._cuda_include()
+    if compiler is None or include is None:
+        pytest.skip("a C compiler and the CUDA headers are needed for the dlopen fixture")
+    harness = tmp_path / "loaded.c"
+    harness.write_text(
+        r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_CALLS 16
+static const char* loaded_paths[4];
+static unsigned long loaded_addrs[4];
+static unsigned loaded_count;
+static const char* loadable;
+static int calls;
+static const char* seen_names[MAX_CALLS];
+static int seen_flags[MAX_CALLS];
+static void* fake_dlopen(const char* filename, int flags);
+static void* fake_dlsym(void* handle, const char* name);
+static int fake_phdr(int (*cb)(struct dl_phdr_info*, size_t, void*), void* data);
+
+#define dlopen fake_dlopen
+#define dlsym fake_dlsym
+#define dl_iterate_phdr fake_phdr
+#include "wp_runonce.c"
+#undef dl_iterate_phdr
+#undef dlsym
+#undef dlopen
+
+static int fake_start(void) { return 0; }
+static int fake_stop(void) { return 0; }
+
+static int fake_phdr(int (*cb)(struct dl_phdr_info*, size_t, void*), void* data) {
+    for (unsigned i = 0; i < loaded_count; ++i) {
+        struct dl_phdr_info info;
+        memset(&info, 0, sizeof info);
+        info.dlpi_name = loaded_paths[i];
+        info.dlpi_addr = (ElfW(Addr))loaded_addrs[i];
+        if (cb(&info, sizeof info, data)) return 1;
+    }
+    return 0;
+}
+
+static void* fake_dlopen(const char* filename, int flags) {
+    if (calls >= MAX_CALLS) return NULL;
+    seen_names[calls] = filename;
+    seen_flags[calls++] = flags;
+    if (flags & RTLD_NOLOAD) {
+        for (unsigned i = 0; i < loaded_count; ++i)
+            if (!strcmp(filename, loaded_paths[i])) return (void*)filename;
+        return NULL;
+    }
+    if (loadable && !strcmp(filename, loadable)) return (void*)filename;
+    return NULL;
+}
+
+static void* fake_dlsym(void* handle, const char* name) {
+    (void)handle;
+    if (!strcmp(name, "cudaProfilerStart")) return (void*)fake_start;
+    if (!strcmp(name, "cudaProfilerStop")) return (void*)fake_stop;
+    return NULL;
+}
+
+static void reset_marks(void) {
+    calls = 0;
+    p_rt_start = NULL;
+    p_rt_stop = NULL;
+    g_rt_looked = 0;
+}
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "check failed at line %d\n", __LINE__); \
+    return 1; } } while (0)
+
+int main(void) {
+    /* One runtime loaded, under its full path: bind exactly it, load nothing new. */
+    loaded_paths[0] = "/opt/cuda/lib64/libcudart.so.12.4";
+    loaded_addrs[0] = 0x7000;
+    loaded_count = 1;
+    loadable = "libcudart.so.13";
+    reset_marks();
+    wp_runtime_marks();
+    CHECK(calls == 1);
+    CHECK(p_rt_start == fake_start && p_rt_stop == fake_stop);
+    CHECK(!strcmp(seen_names[0], "/opt/cuda/lib64/libcudart.so.12.4"));
+    CHECK(seen_flags[0] & RTLD_NOLOAD);
+
+    /* Two versions loaded at once: no guessing, degrade to the driver markers. */
+    loaded_paths[1] = "/usr/lib/libcudart.so.13";
+    loaded_addrs[1] = 0x8000;
+    loaded_count = 2;
+    reset_marks();
+    wp_runtime_marks();
+    CHECK(calls == 0);
+    CHECK(p_rt_start == NULL && p_rt_stop == NULL);
+
+    /* Two names for ONE object (one load base) is still a unique runtime. */
+    loaded_paths[1] = "/usr/lib/libcudart.so.12";
+    loaded_addrs[1] = 0x7000;
+    reset_marks();
+    wp_runtime_marks();
+    CHECK(calls == 1 && p_rt_start == fake_start);
+
+    /* Nothing loaded: the original soname order, NOLOAD first then a real load. */
+    loaded_count = 0;
+    loadable = "libcudart.so.12";
+    reset_marks();
+    wp_runtime_marks();
+    CHECK(calls == 5);
+    CHECK(p_rt_start == fake_start);
+    for (int i = 0; i < 3; ++i) CHECK(seen_flags[i] & RTLD_NOLOAD);
+    for (int i = 3; i < 5; ++i) CHECK(!(seen_flags[i] & RTLD_NOLOAD));
+    CHECK(!strcmp(seen_names[3], "libcudart.so.13"));
+    CHECK(!strcmp(seen_names[4], "libcudart.so.12"));
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+    binary = tmp_path / "loaded"
+    built = subprocess.run(
+        [compiler, "-std=gnu11", f"-I{include}", f"-I{runonce._SOURCE.parent}",
+         str(harness), "-ldl", "-o", str(binary)],
+        capture_output=True, text=True,
+    )
+    assert built.returncode == 0, built.stderr
+    done = subprocess.run([binary], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
