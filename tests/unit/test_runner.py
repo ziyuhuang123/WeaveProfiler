@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof import runner
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.run import RunSpec
-from weaveprof.model import RunPlan
+from weaveprof.engine import runner
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.run import RunSpec
+from weaveprof.engine.model import RunPlan
 
 # What a tested process does with the helper's plan, in the smallest form:
 # write a result where the plan says, and print what it was given.
@@ -30,7 +30,7 @@ for name in sys.argv[1:]:
 import weaveprof.runonce, weaveprof
 print("helper at", os.path.dirname(weaveprof.runonce.__file__))
 try:
-    import weaveprof.formats
+    import weaveprof.engine.formats
     print("engine importable")
 except ImportError:
     print("engine not importable")

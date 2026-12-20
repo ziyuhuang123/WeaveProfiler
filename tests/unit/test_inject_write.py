@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import DATA
-from weaveprof import inject
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.frontends.base import Mark, ProbeSite, RecorderConstants, SiteKind
-from weaveprof.frontends.cuda_cpp import instrument
+from weaveprof.engine import inject
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.frontends.base import Mark, ProbeSite, RecorderConstants, SiteKind
+from weaveprof.engine.frontends.cuda_cpp import instrument
 
 CASES = DATA / "inject_write"
 SCOPE_CASES = DATA / "inject_scope"

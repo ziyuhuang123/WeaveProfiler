@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from weaveprof import decode
-from weaveprof.platforms import load as load_platform
-from weaveprof.platforms import nvidia
+from weaveprof.backends import load as load_platform
+from weaveprof.backends.nvidia import backend as nvidia
+from weaveprof.engine import decode
 
 SESSION_MONO = 10_000_000_000
 SESSION_UNIX = 1_797_574_000_000_000_000
@@ -317,8 +317,8 @@ def test_sudo_power_scope_samples_the_gpu_that_really_ran(monkeypatch):
     """Under sudo the collector execs the program with a restored environment, so the GPU
     that ran need not be the one run.json names: the scope widens to every physical GPU and
     the UUID the helper reports is among the samples. Other modes keep the caller's scope."""
-    from weaveprof import pipeline
-    from weaveprof.formats.vocab import HardwareMode
+    from weaveprof.engine import pipeline
+    from weaveprof.engine.formats.vocab import HardwareMode
 
     nv = nvidia.Nvidia()
     _mock_smi(monkeypatch, [(0, "GPU-AAAA-0000"), (3, "GPU-DDDD-3333")])
@@ -340,9 +340,9 @@ def test_sub_ms_kernel_preserves_run_power_and_ref_clock_masks_nan_rows(
     """Sub-ms kernels with 1% < alignment_error_pct <= 3% still retain `run_power_w`;
     `_with_effective_tensor` leaves `sm_clock_max_mhz` NaN where `sm_clock_mhz` is NaN;
     and `_resolve_recorded_windows` maps multi-GPU multi-launch windows consistently."""
-    from weaveprof import pipeline
-    from weaveprof.formats.probe import ProbeSpec
-    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.engine import pipeline
+    from weaveprof.engine.formats.probe import ProbeSpec
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     # 1. Sub-ms kernel (400 us collector window vs 410 us timeline -> 2.5% > 1% limit):
     #    in-window curve is rejected, while verified whole-run `run_power_w` is preserved.

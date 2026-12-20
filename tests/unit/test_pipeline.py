@@ -23,15 +23,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from weaveprof import checks, cli, decode, inject, pipeline, platforms, seal
-from weaveprof.export import Selection
-from weaveprof.formats import paths, records
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.seal import Status
-from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
-from weaveprof.model import Instance, Op, RunOutcome
-from weaveprof.platforms.base import Detection
+from weaveprof import backends as platforms
+from weaveprof.backends.base import Detection
+from weaveprof.backends.nvidia.backend import Nvidia
+from weaveprof.engine import checks, decode, inject, pipeline, seal
+from weaveprof.engine.export import Selection
+from weaveprof.engine.formats import paths, records
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.seal import Status
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.engine.model import Instance, Op, RunOutcome
+from weaveprof.integrations import cli
 
 SOURCE = """\
 __global__ void k(float* x) {
@@ -552,7 +555,7 @@ def _multi_domain_call(call, monkeypatch):
     """The fixture's call, but the two warps land on SMs of two declared timer domains
     (3 and 23) and the platform declares those domains. Warp 1's wall timer reads a
     constant +10 ticks; its entry anchor is 10 ticks later in real time too."""
-    from weaveprof.platforms.base import TimerDomain
+    from weaveprof.backends.base import TimerDomain
 
     source, inputs, out, _ = call
     program = PROGRAM.replace("(t0, 0x40000000, 3)", "(t0, 0x40000000, 3 + 20 * w)")
@@ -588,7 +591,7 @@ def test_multi_domain_records_without_calibration_stop_with_code_2(call, monkeyp
 
 
 def test_a_calibration_that_raises_is_uncalibrated_and_says_so(call, monkeypatch):
-    from weaveprof.platforms import nvidia
+    from weaveprof.backends.nvidia import backend as nvidia
 
     source, inputs, out = _multi_domain_call(call, monkeypatch)
 
@@ -604,8 +607,8 @@ def test_a_calibration_that_raises_is_uncalibrated_and_says_so(call, monkeypatch
 def test_calibrated_offsets_are_measured_once_recorded_and_reused_by_export(call, monkeypatch):
     """P0-1: the vendor's calibration is asked once, its offsets and uncertainty are
     recorded in summary.json's env, and the post-hoc trace export decodes with them."""
-    from weaveprof.platforms import nvidia
-    from weaveprof.platforms.base import TimerCalibration
+    from weaveprof.backends.base import TimerCalibration
+    from weaveprof.backends.nvidia import backend as nvidia
 
     source, inputs, out = _multi_domain_call(call, monkeypatch)
     asked = []
@@ -661,8 +664,8 @@ def test_export_refuses_invalid_or_uncalibrated_timer_metadata(call, monkeypatch
     """P1-3 / P0-1: an explicit invalid rate or incomplete calibration in the artifact's
     metadata refuses the post-hoc trace; only a truly missing timer_hz key defaults."""
     source, inputs, out = _multi_domain_call(call, monkeypatch)
-    from weaveprof.platforms import nvidia
-    from weaveprof.platforms.base import TimerCalibration
+    from weaveprof.backends.base import TimerCalibration
+    from weaveprof.backends.nvidia import backend as nvidia
 
     monkeypatch.setattr(
         nvidia.Nvidia, "calibrate_timer_domains",
@@ -690,8 +693,8 @@ def test_export_refuses_invalid_or_uncalibrated_timer_metadata(call, monkeypatch
 
 def test_export_defaults_the_rate_only_when_the_legacy_key_is_absent(call, monkeypatch):
     source, inputs, out = _multi_domain_call(call, monkeypatch)
-    from weaveprof.platforms import nvidia
-    from weaveprof.platforms.base import TimerCalibration
+    from weaveprof.backends.base import TimerCalibration
+    from weaveprof.backends.nvidia import backend as nvidia
 
     monkeypatch.setattr(
         nvidia.Nvidia, "calibrate_timer_domains",
@@ -933,7 +936,7 @@ def test_collected_hardware_is_placed_on_the_records_and_weighted_by_region(call
     and drawn; the call passes. The stand-in's warps run 0-2010 ns after the first."""
     import numpy as np
 
-    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     source, inputs, out, _ = call
     monkeypatch.setattr(pipeline.capture, "available", lambda platform, mode: (True, "here"))
@@ -1383,7 +1386,7 @@ def test_sudo_mode_passes_sudo_cleanup_true_to_capture_read(call, monkeypatch):
     while ordinary traced runs (runs 1, 3, 4, 5) forward sudo_cleanup=False."""
     import numpy as np
 
-    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     source, inputs, out, _ = call
     monkeypatch.setattr(
@@ -1528,7 +1531,7 @@ def test_hardware_export_failure_falls_back_once_to_software_timeline(call, monk
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner_run)
     monkeypatch.setattr(pipeline.capture, "_cleanup_raw", spy_cleanup)
-    monkeypatch.setattr(platforms.nvidia.Nvidia, "read", fail_export)
+    monkeypatch.setattr(Nvidia, "read", fail_export)
 
     result = pipeline.profile(source, inputs, mode, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user")
@@ -1579,7 +1582,7 @@ def test_hardware_export_fallback_retries_at_most_once(call, monkeypatch):
         raise subprocess.CalledProcessError(1, ["export"])
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner_run)
-    monkeypatch.setattr(platforms.nvidia.Nvidia, "read", fail_export)
+    monkeypatch.setattr(Nvidia, "read", fail_export)
 
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user")
@@ -1622,7 +1625,7 @@ def test_hardware_read_internal_error_does_not_fallback_and_returns_code_3(call,
 
     monkeypatch.setattr(pipeline.runner, "run", fake_runner_run)
     monkeypatch.setattr(pipeline.capture, "_cleanup_raw", spy_cleanup)
-    monkeypatch.setattr(platforms.nvidia.Nvidia, "read", internal_bug)
+    monkeypatch.setattr(Nvidia, "read", internal_bug)
 
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert result.code == ExitCode.INTERNAL and "internal decoder bug" in result.error
@@ -1791,7 +1794,7 @@ def _make_hw_capture(
     """Build a synthetic CaptureData with per-GPU kernel windows and hardware samples."""
     import numpy as np
 
-    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     k0 = 7_000_000
     k_dtype = [
@@ -2089,7 +2092,7 @@ def test_low_freq_retry_export_failure_falls_back_to_software_timeline_and_clean
     monkeypatch.setattr(pipeline.runner, "run", fake_runner)
     monkeypatch.setattr(pipeline.capture, "read", hybrid_read)
     monkeypatch.setattr(pipeline.capture, "_cleanup_raw", spy_cleanup)
-    monkeypatch.setattr(platforms.nvidia.Nvidia, "read", fail_export)
+    monkeypatch.setattr(Nvidia, "read", fail_export)
 
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user")
@@ -2637,9 +2640,9 @@ def test_p0_2_with_kernel_times_forwards_diagnostics_and_keeps_all_or_nothing_fa
     kernel_ns from ALL GPUs of the run whenever any process fails launch validation."""
     import numpy as np
 
-    from weaveprof.formats.probe import ProbeSpec
-    from weaveprof.model import CaptureData
-    from weaveprof.platforms.nvidia import KERNEL
+    from weaveprof.backends.nvidia.backend import KERNEL
+    from weaveprof.engine.formats.probe import ProbeSpec
+    from weaveprof.engine.model import CaptureData
 
     probe = ProbeSpec.model_validate({"kernel": "k", "sources": {"a.cu": "sha256:" + "0" * 64}})
     procs = {
@@ -2850,8 +2853,8 @@ def test_h20_p0_1_dual_mark_window_selection_and_shortest_display_gpu(call, tmp_
     import numpy as np
 
     from tests.unit.test_decode import A_, PLAN, A, make
-    from weaveprof.formats.probe import ProbeSpec
-    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.engine.formats.probe import ProbeSpec
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     # 1. _hardware() window selection under marked_calls=2, recorded_offset=1.
     def eval_hw(
@@ -3056,8 +3059,8 @@ def test_h20_p0_1_boundary_guards_launches_unaligned_shortest_and_inverted_timel
 
     import numpy as np
 
-    from weaveprof.formats.probe import ProbeSpec
-    from weaveprof.model import CaptureData, HardwareData
+    from weaveprof.engine.formats.probe import ProbeSpec
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     def synth_tl(
         rows: list[tuple[float, float]],
@@ -3506,7 +3509,7 @@ def test_default_hw_devices_is_first_with_public_skipped_first_and_explicit_all_
 ):
     """P0-2: WEAVEPROF_HW_DEVICES defaults to primary-only (`first`) with public
     `skipped_first: True` in summary.json; explicit `WEAVEPROF_HW_DEVICES=all` samples all GPUs."""
-    from weaveprof.formats.run import RunSpec
+    from weaveprof.engine.formats.run import RunSpec
 
     # 1. Unit precedence checks for _hw_devices_first().
     monkeypatch.delenv("WEAVEPROF_HW_DEVICES", raising=False)
@@ -3623,7 +3626,7 @@ def test_profile_forwards_observed_mangled_symbols_to_compiled_kernel_disambigua
     them to checks.compiled_kernel so multi-template / anonymous-namespace builds disambiguate."""
     import numpy as np
 
-    from weaveprof.model import CaptureData
+    from weaveprof.engine.model import CaptureData
 
     k_dtype = [
         ("pid", "<i8"),
@@ -3644,7 +3647,7 @@ def test_profile_forwards_observed_mangled_symbols_to_compiled_kernel_disambigua
     assert pipeline._observed_mangled(mixed_cap) == ("_Z1bv", "_Z1av")
 
     # 2. End-to-end disambiguation with real checks._binary.compiled_kernel (not fixture stub!).
-    from weaveprof.checks._binary import compiled_kernel as real_compiled
+    from weaveprof.engine.checks._binary import compiled_kernel as real_compiled
 
     source, inputs, out, _ = call
     orig_int = "_ZN38_GLOBAL__N__6a1b2c3d_9_foo_cu_123456781kIiEEvPT_"
@@ -4522,9 +4525,9 @@ def test_draw_forwards_hardware_alignment_note_on_low_confidence(call, monkeypat
     """_draw() forwards `hardware_alignment_note` only when chosen GPU has aligned hardware
     with `alignment_confidence == 'low'` (`low alignment (±1.1%)` for finite error,
     `low alignment` otherwise), and passes `None` for `'high'` or missing hardware."""
-    from weaveprof import platforms
-    from weaveprof.export import Selection
-    from weaveprof.formats import probe as probe_format
+    from weaveprof import backends as platforms
+    from weaveprof.engine.export import Selection
+    from weaveprof.engine.formats import probe as probe_format
 
     source, inputs, out, _ = call
     monkeypatch.setattr(
