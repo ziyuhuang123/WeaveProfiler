@@ -15,15 +15,16 @@ import pytest
 from tests.unit.test_checks import CALLS, H20, INST_KERNEL, ORIG_KERNEL
 from tests.unit.test_decode import A_, B_, ISSUE, PLAN, PROBE, WAIT, WAIT_, A, B, make, two_warps
 from tests.unit.test_pipeline import call  # noqa: F401 - the profile fixture
-from weaveprof import capture, checks, decode, model, pipeline, platforms
-from weaveprof.checks._output import output_with_recorded
-from weaveprof.checks._output_arrays import _load_once, _Saved
-from weaveprof.checks._output_compare import _size_mismatch
-from weaveprof.export import CTA, Selection, figure
-from weaveprof.formats import run as run_format
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
-from weaveprof.model import CaptureData, HardwareData, Instance
+from weaveprof import backends as platforms
+from weaveprof.engine import capture, checks, decode, model, pipeline
+from weaveprof.engine.checks._output import output_with_recorded
+from weaveprof.engine.checks._output_arrays import _load_once, _Saved
+from weaveprof.engine.checks._output_compare import _size_mismatch
+from weaveprof.engine.export import CTA, Selection, figure
+from weaveprof.engine.formats import run as run_format
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.vocab import Check, ExitCode, HardwareMode
+from weaveprof.engine.model import CaptureData, HardwareData, Instance
 
 # --- P0.1: identically truncated outputs must not pass the output gate ---------
 
@@ -98,7 +99,7 @@ def test_declared_bytes_metadata_is_kept_and_enforced_for_unreadable_dtypes(tmp_
 _SEED_PROBE = """
 import json
 from types import SimpleNamespace
-from weaveprof.export import figure
+from weaveprof.engine.export import figure
 cats = ["load_compute", "compute_store", "memory_compute", "store_load", "wait_compute"]
 regions = [SimpleNamespace(category=c, name="r", role=None, waiting=False) for c in cats]
 print(json.dumps({
@@ -127,7 +128,7 @@ def test_region_family_and_colours_are_identical_under_every_hash_seed():
 
 
 def test_tokenize_ident_keeps_declaration_order_and_deduplicates():
-    from weaveprof.export import figure
+    from weaveprof.engine.export import figure
 
     assert figure._tokenize_ident("load_compute_load") == ("load", "compute")
     assert figure._tokenize_ident("mma2") == ("mma2", "mma")
@@ -142,7 +143,7 @@ def test_left_margin_rescue_repairs_every_colliding_axis_in_one_pass(tmp_path):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
-    from weaveprof.export import figure
+    from weaveprof.engine.export import figure
 
     fig = Figure(figsize=(8.0, 6.0), dpi=100)
     FigureCanvasAgg(fig)
@@ -271,7 +272,7 @@ def test_cross_warp_async_causality_is_one_rule_for_summary_and_figure(wait_end,
 
 
 def figure_analysis(tl):
-    from weaveprof.export import figure
+    from weaveprof.engine.export import figure
 
     return figure._analyze_async_ops(tl, PROBE, {0})
 
@@ -291,7 +292,7 @@ def test_same_warp_async_causality_stays_strict():
 
 
 def test_the_skill_seal_reference_matches_the_engines_keyless_pass():
-    from weaveprof import install
+    from weaveprof.integrations import install
 
     text = (install.SKILL_SOURCE / "references" / "seal.md").read_text(encoding="utf-8")
     assert "Every passing" not in text
@@ -482,8 +483,8 @@ def test_panel_a_with_only_an_undrawable_curve_refuses_overview_png(
 ):
     """An aligned array is not a curve: clock-only or near-zero link samples leave Panel A
     empty, so the figure must be refused with the old picture removed."""
-    from weaveprof.export import Selection, figure
-    from weaveprof.formats import probe as probe_format
+    from weaveprof.engine.export import Selection, figure
+    from weaveprof.engine.formats import probe as probe_format
 
     platform = platforms.load("h20")
     hardware = np.zeros(3, dtype=[("time", "<i8"), (column, "<f8")])

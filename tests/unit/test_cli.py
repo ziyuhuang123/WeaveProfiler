@@ -13,11 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof import cli
-from weaveprof.formats import seal as seal_format
-from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.seal import Status
-from weaveprof.formats.vocab import Action, Check, ExitCode
+from weaveprof.engine.formats import seal as seal_format
+from weaveprof.engine.formats.feedback import Problem, Rejected
+from weaveprof.engine.formats.seal import Status
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode
+from weaveprof.integrations import cli
 
 ROOT = Path(__file__).parents[2]
 
@@ -126,7 +126,7 @@ def test_bad_arguments_exit_outside_the_result_codes(argv, capsys):
 
 def test_the_real_process_exits_with_these_statuses():
     def status(*argv):
-        code = "import sys; from weaveprof.cli import main; sys.exit(main())"
+        code = "import sys; from weaveprof.integrations.cli import main; sys.exit(main())"
         return subprocess.run([sys.executable, "-c", code, *argv], capture_output=True).returncode
 
     assert status("--help") == 0
@@ -144,7 +144,7 @@ def test_doctor_prints_the_facts_as_one_line(monkeypatch, capsys):
 
 
 def test_mcp_serves_until_the_host_closes_it():
-    from weaveprof import mcp_server
+    from weaveprof.integrations import mcp_server
 
     served = []
     with pytest.MonkeyPatch.context() as patch:
@@ -181,7 +181,7 @@ if "--no-metadata" in sys.argv:
     sys.argv.remove("--no-metadata")
     metadata.version = metadata.distribution = gone
 
-from weaveprof.cli import main  # noqa: E402 - after the two are hidden
+from weaveprof.integrations.cli import main  # noqa: E402 - after the two are hidden
 
 sys.exit(main())
 '''

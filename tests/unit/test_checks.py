@@ -25,14 +25,15 @@ from tests.unit.test_decode import (
     site,
     two_warps,
 )
-from weaveprof import checks, decode, platforms
-from weaveprof.formats import records
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.probe import FileLine
-from weaveprof.formats.run import Tolerance
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import ScopeSite, SiteKind
-from weaveprof.model import Instance, Op
+from weaveprof import backends as platforms
+from weaveprof.engine import checks, decode
+from weaveprof.engine.formats import records
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.probe import FileLine
+from weaveprof.engine.formats.run import Tolerance
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.frontends.base import ScopeSite, SiteKind
+from weaveprof.engine.model import Instance, Op
 
 X = np.arange(12, dtype="<f4").reshape(3, 4)
 NO_SLOT = PROBE.model_copy(
@@ -1219,8 +1220,8 @@ def test_records_rejects_outer_loop_monolith_shell_with_agent_move_and_allows_pe
     the loop pass cleanly."""
     import hashlib
 
-    from weaveprof.formats.probe import ProbeSpec
-    from weaveprof.frontends import get as frontend_of
+    from weaveprof.engine.formats.probe import ProbeSpec
+    from weaveprof.engine.frontends import get as frontend_of
 
     cu = (
         "__global__ void tile_kern(float* out, int n) {\n"
@@ -2747,7 +2748,7 @@ def test_compiled_kernel_normalizes_anonymous_namespace_symbols_without_collisio
     for both hash-prefixed and `tmpxft` anonymous namespaces (including multiple anonymous segments
     and hex-leading following names), while distinct filenames, templates, or functions never
     collide."""
-    from weaveprof.checks._binary import _normalize_symbol
+    from weaveprof.engine.checks._binary import _normalize_symbol
 
     # 1. Different path-hash lengths (Itanium length prefix 38 vs 46)
     s_short = "_ZN38_GLOBAL__N__6a1b2c3d_9_foo_cu_123456786kernelIfEEvPT_"
@@ -2930,7 +2931,7 @@ def test_compiled_kernel_preserves_hex_stems_and_parses_digit_ending_namespaces_
     """Single-pass stripping never eats hex-like suffixes inside filenames (`foo_deadbeef` vs
     `foo_cafebabe` or pure-hex filenames), forward Itanium parsing handles digit-ending
     enclosing namespaces like `3ns1`, and 4-char short path hashes match identically."""
-    from weaveprof.checks._binary import _normalize_symbol
+    from weaveprof.engine.checks._binary import _normalize_symbol
 
     # 1. `foo_deadbeef` vs `foo_cafebabe` (both standard and `tmpxft`) MUST NOT collide
     dead = "_ZN45_GLOBAL__N__6a1b2c3d_12_foo_deadbeef_123456786kernelIfEEvPT_"
@@ -3110,7 +3111,7 @@ def test_output_with_recorded_verifies_run6_and_blocks_mismatch_or_missing(tmp_p
     """Recording run 6 outputs are verified against original without entering timing runs:
     matching run 6 sets recorded_call_verified=True and populates verified_tensors; run 6
     mismatch, missing call, or missing key blocks with Check.OUTPUT."""
-    from weaveprof.checks._output import output_with_recorded
+    from weaveprof.engine.checks._output import output_with_recorded
 
     ev_ok = evidence(tmp_path / "ok")
     rec_ok = {"0": process(tmp_path / "ok" / "run6", {4: {"C": X}})}
@@ -3200,7 +3201,7 @@ def test_output_flags_degenerate_all_zero_and_all_nan_without_failing_bitwise(
     """All-zero (including -0.0) and all-NaN bitwise matches stay PASS while reporting
     explicit entries in `degenerate_outputs` (scanning each tensor at most once); normal
     or partially-NaN outputs stay clean."""
-    from weaveprof.checks import _output as output_mod
+    from weaveprof.engine.checks import _output as output_mod
 
     real_deg = output_mod._degenerate_kind
     deg_calls = 0
@@ -3450,7 +3451,7 @@ def test_structure_scalar_kernel_coverage_none_and_sync_change_warnings(tmp_path
 def test_stack_parse_build_log_spills_and_severity_classification(tmp_path):
     """Build-log spill parser isolates functions/architectures and spill_summary assigns
     none/low/high severity with heuristic attribution and actionable recommendation."""
-    from weaveprof.checks._stack import parse_build_log_spills, spill_summary
+    from weaveprof.engine.checks._stack import parse_build_log_spills, spill_summary
 
     orig_log = """\
 compiler info : Compiling entry function '_Z1kPf' for 'sm_80'
@@ -3478,7 +3479,7 @@ compiler info : Function properties for _Z1kPf
     }
     # Short-name fallback matches ONLY the function's own base name (excluding namespaces,
     # template args, and parameter types), and cross-arch logs never mismatch a target arch.
-    from weaveprof.checks._stack import _has_short_name
+    from weaveprof.engine.checks._stack import _has_short_name
 
     for bad_sym in (
         "_Z14my_matrix_1k_vEv",
@@ -3664,7 +3665,7 @@ def test_overhead_exact_ns_boundaries_and_over_limit_formatting(tmp_path):
     strictly fail sub-rounding over-limits, and format tiny over-limits cleanly."""
     from fractions import Fraction
 
-    from weaveprof.checks._overhead import _format_over_limit
+    from weaveprof.engine.checks._overhead import _format_over_limit
 
     base = evidence(tmp_path / "exact_ns")
     runs = (*base.original, *base.instrumented)

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.unit.test_hip_runonce import _FAKE_HIP_HEADER
-from weaveprof.formats import records
+from weaveprof.engine.formats import records
 
 ROOT = Path(__file__).resolve().parents[2]
 DCS_SOURCE = ROOT / "src/weaveprof/backends/amd/wp_rocm_dcs.cpp"
@@ -289,7 +289,7 @@ def test_two_overlapping_launches_never_splice_one_valid_buffer(recorder_overlap
     the buffer, and the engine must refuse that flagged buffer instead of reading a
     spliced timeline. Two waves of ONE launch still both record."""
     from tests.unit.test_checks import PLAN, evidence
-    from weaveprof import checks, decode
+    from weaveprof.engine import checks, decode
 
     mixed, same = tmp_path / "mixed.bin", tmp_path / "same.bin"
     output = _run([recorder_overlap_program, mixed, same])
@@ -1077,9 +1077,9 @@ def test_sealed_cu_map_survives_cross_machine_reexport(tmp_path, monkeypatch):
     import json
     import struct
 
-    from weaveprof import decode, pipeline
-    from weaveprof.export import Selection
-    from weaveprof.formats import records
+    from weaveprof.engine import decode, pipeline
+    from weaveprof.engine.export import Selection
+    from weaveprof.engine.formats import records
 
     out = tmp_path / "artifact"
     (out / "input").mkdir(parents=True)
@@ -1150,7 +1150,7 @@ def test_dcs_joint_pid_device_attribution_rejects_cross_mismatch(tmp_path, monke
     just because PID 100 is in the trace and GPU B was requested. Attribution is the JOINT
     (pid, physical_device) pair, and the merge records the device-level observation scope."""
     from tests.unit.test_amd import _dcs_window, _mi308x, _two_cards, _write_dcs
-    from weaveprof.platforms import amd
+    from weaveprof.backends.amd import backend as amd
 
     monkeypatch.setattr(amd, "_smi_cards", _two_cards)
     p = _mi308x()
@@ -1177,7 +1177,7 @@ def test_processes_seen_requires_every_declared_index(tmp_path, monkeypatch):
     or a banner closes the log before the second index, or a new PID header interrupts — never
     a partial count and never a false zero."""
     from tests.unit.test_amd import _two_cards
-    from weaveprof.platforms import amd
+    from weaveprof.backends.amd import backend as amd
 
     monkeypatch.setattr(amd, "_smi_cards", _two_cards)
     monkeypatch.setattr(amd.shutil, "which", lambda name: "/usr/bin/rocm-smi")
@@ -1213,7 +1213,7 @@ def test_half_overlap_counter_windows_flagged_and_excluded_from_pure_mean():
 
     import numpy as np
 
-    from weaveprof.decode import _alignment
+    from weaveprof.engine.decode import _alignment
 
     # Kernel window [1000, 2000] on the collector clock; the records' span matches it exactly.
     timeline = SimpleNamespace(warps=np.array([(1000,)], dtype=[("end", "<f8")]))
@@ -1252,7 +1252,7 @@ def test_all_boundary_crossing_windows_keep_pure_curves_empty():
 
     import numpy as np
 
-    from weaveprof.decode import _alignment
+    from weaveprof.engine.decode import _alignment
 
     # Kernel [100_000, 300_000] ns; the records' span matches it exactly (200_000 ns).
     timeline = SimpleNamespace(warps=np.array([(200_000,)], dtype=[("end", "<f8")]))

@@ -9,9 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from weaveprof import platforms
-from weaveprof.formats.feedback import Rejected
-from weaveprof.platforms import amd
+from weaveprof import backends as platforms
+from weaveprof.backends.amd import backend as amd
+from weaveprof.engine.formats.feedback import Rejected
 
 CARD1 = {
     "Unique ID": "0x56a24ecf03af2238",

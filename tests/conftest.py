@@ -29,7 +29,7 @@ def write_input(tmp_path):
 @pytest.fixture(autouse=True)
 def no_real_sudo(monkeypatch):
     """Ensure tests never invoke the system `/usr/bin/sudo` by default."""
-    from weaveprof.platforms import nvidia
+    from weaveprof.backends.nvidia import backend as nvidia
 
     monkeypatch.setattr(nvidia, "SUDO", "/nonexistent/sudo-in-tests")  # a test's own fake, or none
 
@@ -40,7 +40,7 @@ def private_home(tmp_path_factory, monkeypatch) -> Path:
     no test reads or writes the user's real `~/.claude.json`, `~/.qwen`, `~/.gemini`,
     `~/.codex`, or `~/.weaveprof` directories.
     """
-    from weaveprof.formats import paths
+    from weaveprof.engine.formats import paths
 
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
@@ -52,7 +52,7 @@ def private_home(tmp_path_factory, monkeypatch) -> Path:
 @pytest.fixture
 def private_runs() -> Path:
     """The default run directory of this test under `private_home`."""
-    from weaveprof.formats import paths
+    from weaveprof.engine.formats import paths
 
     return paths.runs()
 
@@ -60,13 +60,13 @@ def private_runs() -> Path:
 @pytest.fixture
 def private_key() -> Path:
     """The sealing key path of this test under `private_home`."""
-    from weaveprof.formats import paths
+    from weaveprof.engine.formats import paths
 
     return paths.seal_key()
 
 
 def _real_sudo():
-    from weaveprof.platforms import nvidia
+    from weaveprof.backends.nvidia import backend as nvidia
 
     return nvidia.SUDO
 
