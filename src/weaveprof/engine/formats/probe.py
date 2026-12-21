@@ -17,7 +17,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
-from pydantic import Field, StringConstraints, field_validator
+from pydantic import Field, StringConstraints, ValidationInfo, field_validator
 
 from weaveprof.engine.formats._base import Strict
 from weaveprof.engine.formats.feedback import Problem, Rejected, pointer, read_json, validate
@@ -70,20 +70,40 @@ class Region(Strict):
 
     The price: a stretch that begins in one branch, or one function, and
     ends in another cannot be written as a region. This is not supported.
+
+    Disassembled SASS relaxes the shape, not the guarantee: a loop the compiler
+    laid out with its exit block above its preheader, and whose first iteration
+    enters somewhere else, is written with `also_begin` and `execution_order` and
+    proved on the control-flow graph instead of on the line range. Every begin
+    still has exactly one end on the same warp.
     """
 
     name: Name
     file: Name
+    # SASS only: `lines` is (begin, end) in execution order, so the end may sit at a
+    # lower line than the begin. Declared before `lines` so its validator can read it.
+    execution_order: bool = False
     lines: tuple[int, int]  # first and last line, both included
+    # Extra lines that open this same region (a peeled prologue). They share the
+    # region's begin tag, so begin and end still alternate. SASS only.
+    also_begin: tuple[int, ...] = ()
     role: Name | None = None  # a label for the group of warps that run it
     waiting: bool = False  # true when the region does nothing but wait
     category: Category | None = None  # optional semantic category (compute, memory, sync, wait)
 
     @field_validator("lines")
     @classmethod
-    def _first_not_after_last(cls, lines: tuple[int, int]) -> tuple[int, int]:
-        if not 1 <= lines[0] <= lines[1]:
+    def _first_not_after_last(cls, lines: tuple[int, int], info: ValidationInfo) -> tuple[int, int]:
+        ordered = not info.data.get("execution_order", False)
+        if not (1 <= lines[0] and 1 <= lines[1]) or (ordered and lines[0] > lines[1]):
             raise ValueError("lines must be [first, last] with 1 <= first <= last")
+        return lines
+
+    @field_validator("also_begin")
+    @classmethod
+    def _positive_also_begin(cls, lines: tuple[int, ...]) -> tuple[int, ...]:
+        if any(ln < 1 for ln in lines):
+            raise ValueError("also_begin lines must be >= 1")
         return lines
 
 

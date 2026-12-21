@@ -21,7 +21,9 @@ from weaveprof.engine.frontends.cuda_cpp import CudaCpp
 from weaveprof.engine.frontends.sass_binary import (
     PLAN_FILE,
     SassBinary,
+    _cfg,
     _matches_symbol,
+    _nvbit,
     _parse_sass,
 )
 
@@ -267,7 +269,11 @@ def test_offline_plan_diff_has_zero_side_effects_and_blocks_symlinks(
     inject.write(plan, copy, consts)
     assert calls == [] and "/* wp_sass_probe" in inject.diff(src, copy, plan)
     tsv = (copy / PLAN_FILE).read_text("utf-8").strip().splitlines()
-    assert tsv[0] == "#meta\tsm_90a\t_Z4gemmPfPKfS1_i\t10\t0\t90"
+    meta = tsv[0].split("\t")
+    assert meta[:6] == ["#meta", "sm_90a", "_Z4gemmPfPKfS1_i", "10", "0", "90"]
+    assert meta[6] == _cfg.func_digest(_parse_sass("kernel.sass", SAMPLE_SASS)[0].insts)
+    rows = "".join(ln + "\n" for ln in tsv[1:])
+    assert meta[7] == hashlib.sha256(rows.encode("utf-8")).hexdigest() and meta[8] == "90"
     by_pc = {(r.split("\t")[1], r.split("\t")[2]): r.split("\t")[4] for r in tsv[1:]}
     assert by_pc[("20", "0")] == "1" and by_pc[("30", "0")] == "0" and by_pc[("30", "1")] == "0"
     assert any(m.kind == SiteKind.ISSUE for s in plan.sites for m in s.marks)
@@ -301,3 +307,241 @@ def test_sass_profile_stops_with_code_2_even_on_illegal_probe_lines_and_forges_n
         assert prob["action"] == "none" and prob["where"] == "/sources"
         assert "auditable post-instrumentation binary" in prob["what"]
         assert "weaveprof plan --diff" in prob["what"]
+
+
+def _cfg_insts(body: str) -> dict:
+    return _parse_sass("k.sass", "arch = sm_90a\nFunction : _Z1kPf\n" + body)[0].insts
+
+
+_PEELED = (
+    "arch = sm_90a\nFunction : _Z1kPf\n"
+    "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+    "        /*0010*/                   BRA 0x0040 ;\n"
+    "        /*0020*/                   STG.E [R8], R5 ;\n"
+    "        /*0030*/                   EXIT ;\n"
+    "        /*0040*/                   FFMA R5, R5, R6, R7 ;\n"
+    "        /*0050*/              @P1  BRA 0x0020 ;\n"
+)
+_TWO_ENTRIES = (
+    "arch = sm_90a\nFunction : _Z1kPf\n"
+    "        /*0000*/              @P0  BRA 0x0030 ;\n"
+    "        /*0010*/                   IMAD R1, R2, R3, R4 ;\n"
+    "        /*0020*/                   BRA 0x0040 ;\n"
+    "        /*0030*/                   FFMA R5, R5, R6, R7 ;\n"
+    "        /*0040*/                   STG.E [R8], R5 ;\n"
+    "        /*0050*/                   EXIT ;\n"
+)
+
+
+def test_p0_7_the_pairing_proof_walks_line_and_region_open_states() -> None:
+    """Audit P0-7: a line-range check cannot see a loop re-entering a begin, a branch that
+    skips it, or a region left open at the exit. The proof is over `(line, region_open)`."""
+    pred_exit = _cfg_insts(
+        "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0010*/              @P0  EXIT ;\n"
+        "        /*0020*/                   STG.E [R8], R5 ;\n"
+        "        /*0030*/                   EXIT ;\n"
+    )
+    # A predicated EXIT keeps BOTH edges. As a bare terminator it hid the open region and
+    # made the end after it look unreachable instead.
+    assert _cfg.successors(pred_exit)[4] == ((5,), True)
+    assert _cfg.successors(pred_exit)[6] == ((), True)
+    bad = _cfg.prove_region(pred_exit, (3,), 5, 3)
+    assert ("open_at_exit", 4) in bad and ("unreachable_end", 5) not in bad
+
+    loop = _cfg_insts(
+        "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0010*/                   FFMA R5, R5, R6, R7 ;\n"
+        "        /*0020*/              @P1  BRA 0x0000 ;\n"
+        "        /*0030*/                   STG.E [R8], R5 ;\n"
+        "        /*0040*/                   EXIT ;\n"
+    )
+    assert ("double_begin", 3) in _cfg.prove_region(loop, (3,), 6, 3)
+
+    skip = _cfg_insts(
+        "        /*0000*/              @P0  BRA 0x0020 ;\n"
+        "        /*0010*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0020*/                   STG.E [R8], R5 ;\n"
+        "        /*0030*/                   EXIT ;\n"
+    )
+    assert ("unmatched_end", 5) in _cfg.prove_region(skip, (4,), 5, 3)
+
+    unclosed = _cfg_insts(
+        "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0010*/                   FFMA R5, R5, R6, R7 ;\n"
+        "        /*0020*/                   EXIT ;\n"
+        "        /*0030*/                   STG.E [R8], R5 ;\n"
+    )
+    bad = _cfg.prove_region(unclosed, (3,), 6, 3)
+    assert ("open_at_exit", 5) in bad and ("unreachable_end", 6) in bad
+
+    dead = _cfg_insts(
+        "        /*0000*/                   EXIT ;\n"
+        "        /*0010*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0020*/                   STG.E [R8], R5 ;\n"
+    )
+    bad = _cfg.prove_region(dead, (4,), 5, 3)
+    assert ("unreachable_begin", 4) in bad and ("unreachable_end", 5) in bad
+
+    indirect = _cfg_insts(
+        "        /*0000*/                   BRX R0 -0x10 ;\n"
+        "        /*0010*/                   EXIT ;\n"
+    )
+    assert _cfg.successors(indirect)[3] == (None, False)
+    assert ("indirect", 3) in _cfg.prove_region(indirect, (3,), 4, 3)
+    # The compiler laid the exit block above the preheader: begin 7, end 5, and no violation.
+    assert _cfg.prove_region(_cfg_insts(_PEELED.split("\n", 2)[2]), (7,), 5, 3) == []
+
+
+def test_p0_7_execution_order_lets_the_end_sit_above_the_begin(tmp_path: Path) -> None:
+    src, inp = tmp_path / "src", tmp_path / "inp"
+    region = {"name": "r", "file": "kernel.sass", "lines": [7, 5], "execution_order": True}
+    _write_probe(src, inp, {"kernel": "k", "regions": [region]}, sass=_PEELED)
+    plan = SassBinary().plan(probe_format.load(inp, src), src)
+    assert {s.line for s in plan.sites} == {5, 7}
+    # Without the declaration the same range is still refused: the default is line order.
+    _write_probe(src, inp, {"kernel": "k", "regions": [
+        {"name": "r", "file": "kernel.sass", "lines": [7, 5]}]}, sass=_PEELED)
+    with pytest.raises(Rejected) as ex:
+        probe_format.load(inp, src)
+    assert any("1 <= first <= last" in p.what for p in ex.value.problems)
+
+
+def test_p1_3_every_begin_of_one_region_shares_a_stable_tag(tmp_path: Path) -> None:
+    """Audit P1-3: numbering sites by position gave two legal entries of one region two
+    different begin tags, so begin and end no longer alternated on the peeled path."""
+    src, inp = tmp_path / "src", tmp_path / "inp"
+    payload = {"kernel": "k", "regions": [
+        {"name": "r", "file": "kernel.sass", "lines": [4, 7], "also_begin": [6]}]}
+    _write_probe(src, inp, payload, sass=_TWO_ENTRIES)
+    plan = SassBinary().plan(probe_format.load(inp, src), src)
+    begins = [s for s in plan.sites if s.before]
+    ends = [s for s in plan.sites if not s.before]
+    assert {s.line for s in begins} == {4, 6} and len({s.id for s in begins}) == 1
+    assert [s.line for s in ends] == [7] and ends[0].id != begins[0].id
+    again = SassBinary().plan(probe_format.load(inp, src), src)
+    assert [(s.line, s.before, s.id) for s in again.sites] == [
+        (s.line, s.before, s.id) for s in plan.sites]
+    # An extra event on one begin only makes the region ambiguous: refuse, do not guess.
+    payload["async"] = [{"name": "cp", "issue": {"file": "kernel.sass", "line": 6},
+                         "wait": [{"file": "kernel.sass", "line": 7}]}]
+    _write_probe(src, inp, payload, sass=_TWO_ENTRIES)
+    with pytest.raises(Rejected) as ex:
+        SassBinary().plan(probe_format.load(inp, src), src)
+    assert ex.value.problems[0].action == Action.FIX_INPUT
+    assert "different probe events" in ex.value.problems[0].what
+
+
+def test_p1_5_the_tool_cache_key_covers_every_rebuild_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = tmp_path / "core"
+    core.mkdir()
+    (core / "libnvbit.a").write_bytes(b"nvbit-core-1")
+    for header in _nvbit._HEADERS:
+        (core / header).write_text("#pragma once\n", encoding="utf-8")
+    seen: list[object] = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "nvcc release 13.3\n", "")
+
+    monkeypatch.setattr(_nvbit.subprocess, "run", fake_run)
+    key = _nvbit._cache_key("SRC", "90", core, ("-O3",))
+    assert seen == [["nvcc", "--version"]]
+    assert _nvbit._cache_key("SRC2", "90", core, ("-O3",)) != key  # the recorder
+    assert _nvbit._cache_key("SRC", "100", core, ("-O3",)) != key  # the exact SM
+    assert _nvbit._cache_key("SRC", "90", core, ("-O2",)) != key  # the flags
+    (core / "libnvbit.a").write_bytes(b"nvbit-core-2")
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key  # the core library
+    (core / "libnvbit.a").write_bytes(b"nvbit-core-1")
+    (core / "nvbit.h").write_text("#pragma once // v2\n", encoding="utf-8")
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key  # a header
+    (core / "nvbit.h").write_text("#pragma once\n", encoding="utf-8")
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) == key
+    # A header the declared includes pull in transitively is a rebuild dependency too.
+    (core / "transitive_extra.h").write_text("#pragma once // v1\n", encoding="utf-8")
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key
+    (core / "transitive_extra.h").unlink()
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) == key
+    for name, extra in (("_HOST_FLAGS", "-cloning=yes"), ("_LINK_LIBS", "-lcudart")):
+        old = getattr(_nvbit, name)
+        monkeypatch.setattr(_nvbit, name, (*old, extra))
+        assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key  # host and link steps
+        monkeypatch.setattr(_nvbit, name, old)
+    monkeypatch.setattr(_nvbit.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, "nvcc release 14.0\n", ""))
+    assert _nvbit._cache_key("SRC", "90", core, ("-O3",)) != key  # the compiler itself
+
+
+def test_p1_5_the_placed_tool_is_addressed_by_its_own_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nvbit_dir, copy = tmp_path / "nvbit", tmp_path / "copy"
+    (nvbit_dir / "core").mkdir(parents=True)
+    (nvbit_dir / "core" / "libnvbit.a").write_bytes(b"core")
+    copy.mkdir()
+    payload = b"\x7fELF fake tool"
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        cmds.append(list(cmd))
+        if cmd[:2] == ["nvcc", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "v13.3", "")
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(payload)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(_nvbit.subprocess, "run", fake_run)
+    monkeypatch.setattr(_nvbit, "target_sm", lambda arch, env: "90")
+    dest, sha = _nvbit.build(nvbit_dir, copy, "sm_90a", {})
+    # The three real steps carry exactly the flags the cache key hashes.
+    assert any("-DWP_NVBIT_DEVICE" in c and "-astoolspatch" in c for c in cmds)
+    assert any("-cloning=no" in c for c in cmds)
+    assert any("-shared" in c and "-lnvbit" in c and "-lcuda" in c for c in cmds)
+    assert dest == copy / _nvbit.TOOL_SO and dest.read_bytes() == payload
+    assert sha == "sha256:" + hashlib.sha256(payload).hexdigest()
+    cached = sorted((tmp_path / "lib").glob("wp_nvbit_sm90_*.so"))
+    assert len(cached) == 1
+    # A new recorder is a different tool, not a cache hit on the old shared object.
+    monkeypatch.setattr(_nvbit.recorder, "source", lambda: "a different recorder")
+    _nvbit.build(nvbit_dir, copy, "sm_90a", {})
+    assert len(sorted((tmp_path / "lib").glob("wp_nvbit_sm90_*.so"))) == 2
+    assert not list((tmp_path / "lib").glob("*.tmp")) and not list((tmp_path / "lib").glob("*.o"))
+
+
+def test_p0_3_a_changed_register_operand_changes_the_function_digest() -> None:
+    """Audit P0-3: `MOV R1, c[0x0][0x28]` and `MOV R2, c[0x0][0x28]` share opcode, predicate,
+    instruction count and both end PCs. Only the operand differs, and the digest must too."""
+    body = (
+        "        /*0000*/                   MOV R1, c[0x0][0x28] ;\n"
+        "        /*0010*/                   FFMA R2, R2, R3, R4 ;\n"
+        "        /*0020*/                   EXIT ;\n"
+    )
+    a, b = _cfg_insts(body), _cfg_insts(body.replace("MOV R1,", "MOV R2,"))
+    assert (a[3].opcode, a[3].pc, a[3].predtxt) == (b[3].opcode, b[3].pc, b[3].predtxt)
+    assert len(a) == len(b) and _cfg.func_digest(a) != _cfg.func_digest(b)
+    # The operand text is normalized exactly the way the device-side canon_text() does it.
+    assert _cfg.canonical_text("@P1  BRA 0x0050 ;") == "BRA 0x50"
+    assert _cfg.canonical_text("{ MOV R1,  c[0x0][0x28] ; }") == "MOV R1,c[0x0][0x28]"
+    assert _cfg.canonical_text("IMAD.WIDE R8, R8, R9") == "IMAD.WIDE R8,R8,R9"
+    assert _cfg.canonical_text("EXIT ;") == "EXIT"
+    i = a[3]
+    assert _cfg.canonical(i.pc, i.opcode, i.predtxt, i.target, i.text) == (
+        "0\tMOV\t\t-\tMOV R1,c[0x0][0x28]\n"
+    )
+
+
+def test_p0_7_an_ordinary_last_instruction_leaves_the_function() -> None:
+    """Audit P0-7: the function's last instruction has no fall-through. With `exits=False`
+    it produced empty successors, so a region still open there was silently dropped."""
+    fall_off = _cfg_insts(
+        "        /*0000*/                   IMAD R1, R2, R3, R4 ;\n"
+        "        /*0010*/                   FFMA R5, R5, R6, R7 ;\n"
+        "        /*0020*/                   STG.E [R8], R5 ;\n"
+    )
+    assert _cfg.successors(fall_off)[5] == ((), True)
+    bad = _cfg.prove_region(fall_off, (3,), 6, 3)
+    assert ("open_at_exit", 5) in bad and ("unreachable_end", 6) in bad
+    # The same shape with the end on the last instruction stays legal: it closes before exit.
+    assert _cfg.prove_region(fall_off, (3,), 5, 3) == []

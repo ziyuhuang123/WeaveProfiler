@@ -1,5 +1,7 @@
-"""The SASS binary frontend: offline region/async probe planning and diffing on SASS."""
+"""The SASS binary frontend: region/async probe planning, diffing and runtime injection."""
 
+import hashlib
+import os
 import re
 from collections import namedtuple
 from collections.abc import Mapping
@@ -12,8 +14,9 @@ from weaveprof.engine.formats.probe import ProbeSpec
 from weaveprof.engine.formats.records import TAG_CLOSE, TAG_END, TAG_OPEN
 from weaveprof.engine.formats.vocab import Action, Check
 from weaveprof.engine.frontends import base as fb
+from weaveprof.engine.frontends.sass_binary import _cfg, _nvbit
 
-CONSTANTS_ENV, PLAN_ENV, PLAN_FILE = "WP_SASS_CONSTANTS", "WP_SASS_PLAN", ".wp_sass_plan.tsv"
+CONSTANTS_ENV, PLAN_ENV, PLAN_FILE = _nvbit.CONSTANTS_ENV, _nvbit.PLAN_ENV, _nvbit.PLAN_FILE
 _FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)\s*$")
 _PC_HEAD_RE = re.compile(r"^\s*\{?\s*/\*([0-9a-fA-F]{4,})\*/")
 _BLK_CMT = r"/\*(?:(?!\*/).)*\*/"
@@ -31,20 +34,29 @@ _ARCH_HDR_RE = re.compile(r"^\s*arch\s*=\s*(sm_\w+)\s*$")
 _CODE_RE = re.compile(r"^\s*(?:[.\s]+)?code\s+for\s+(sm_\w+)\b")
 _META_FLUSH_RE = re.compile(r"^\s*(?:Fatbin\b|={4,}|\.{4,}|-{4,}|Function\s+\S+\s*:|REG:\d+\b"
                             r"|(?:code\s+version|host|compile_size|compressed|identifier)\s*=)")
-_IND_BR = frozenset({"BRX", "BRXU", "JMX", "JMXU", "CALL", "UCALL", "BRK", "BREAK", "CONT",
-                     "LONGJMP", "PLONGJMP", "KILL", "RTT", "BPT", "BMOV", "RPCMOV", "PREEXIT",
-                     "PEXIT"})
-_DIR_BR = frozenset({"BRA", "JMP"})
-_TERMS = frozenset({"EXIT", "RET"}) | _DIR_BR | _IND_BR
+_IND_BR, _DIR_BR, _TERMS = _cfg.IND_BR, _cfg.DIR_BR, _cfg.TERMS
 _SYNCS = frozenset({"SYNCS", "BAR", "DEPBAR", "MEMBAR", "ERRBAR", "UTCBAR"})
 _STD_SUBS = frozenset({"St", "Sa", "Sb", "Ss", "Si", "So", "Sd"})
-_Inst = namedtuple("_Inst", "line pc pred dead mnem raw target")
+_Inst = namedtuple("_Inst", "line pc pred dead mnem raw target opcode predtxt text")
 _Func = namedtuple("_Func", "file arch name lo hi insts loops unparsed")
 _RUNTIME_STOP_WHAT = (
     "sass_binary runtime injection does not emit an auditable post-instrumentation binary for "
     "structure and occupancy verification; offline `weaveprof plan` and `weaveprof plan --diff` "
     "are supported"
 )
+# What each pairing violation means, how to act on it, the measured key, and who can fix it.
+_CFG_VIOLATION = {
+    "double_begin": ("region begins again while it is already open", Action.MOVE,
+                     "double_begin_line", "agent"),
+    "unmatched_end": ("region end is reached while the region is not open", Action.MOVE,
+                      "unmatched_end_line", "agent"),
+    "open_at_exit": ("region is still open where the function exits", Action.MOVE,
+                     "exit_line", "agent"),
+    "unreachable_begin": ("region begin is unreachable from the function entry", Action.MOVE,
+                          "unreachable_line", "agent"),
+    "unreachable_end": ("region end is unreachable from the function entry", Action.MOVE,
+                        "unreachable_end", "agent"),
+}
 
 
 class SassBinary:
@@ -100,27 +112,40 @@ class SassBinary:
 
         for idx, reg in enumerate(probe.regions):
             ref, (lo, hi) = pointer("regions", idx), reg.lines
+            extras = tuple(dict.fromkeys(ln for ln in reg.also_begin if ln != lo))
             place(reg.file, lo, True, fb.SiteKind.REGION_BEGIN, ref, f"{ref}/lines/0")
             place(reg.file, hi, False, fb.SiteKind.REGION_END, ref, f"{ref}/lines/1")
-            if reg.file == target.file and lo in target.insts and hi in target.insts and lo <= hi:
+            for b_i, extra in enumerate(extras):
+                place(reg.file, extra, True, fb.SiteKind.REGION_BEGIN, ref,
+                      f"{ref}/also_begin/{b_i}")
+            if reg.file == target.file and lo in target.insts and hi in target.insts:
                 if unk_br:
                     msg = f"unresolved branch at {reg.file}:{unk_br[0]} breaks region CFG safety"
                     probs.append(_prob(msg, f"{ref}/lines", Action.NONE, "user",
                                        indirect_branch_line=unk_br[0]))
-                exits = [ln for ln, i in live if lo <= ln < hi and not i.dead and (
-                    i.mnem in ("EXIT", "RET") or (
-                        i.mnem in _DIR_BR and not (i.target in pcs and lo < pcs[i.target] <= hi)))]
-                if exits:
-                    msg = f"exit or escaping branch at {reg.file}:{exits[0]} inside {reg.name!r}"
-                    probs.append(_prob(msg, f"{ref}/lines", Action.MOVE, exit_line=exits[0]))
-                entries = [ln for ln, i in live if not (lo <= ln <= hi) and not i.dead
-                           and i.target in pcs and (lo < pcs[i.target] <= hi)]
-                if entries:
-                    msg = f"branch at {reg.file}:{entries[0]} jumps into interior of {reg.name!r}"
-                    probs.append(_prob(msg, f"{ref}/lines", Action.MOVE, entry_line=entries[0]))
-                if not unk_br and hi not in _reachable(items, pcs, lo):
-                    msg = f"region end {reg.file}:{hi} is unreachable from {reg.file}:{lo}"
-                    probs.append(_prob(msg, f"{ref}/lines", Action.MOVE, unreachable_end=hi))
+                begins = (lo, *(ln for ln in extras if ln in target.insts))
+                begin_set = set(begins)
+                if lo <= hi:
+                    exits = [ln for ln, i in live if lo <= ln < hi and not i.dead and (
+                        i.mnem in ("EXIT", "RET") or (
+                            i.mnem in _DIR_BR and not (
+                                i.target in pcs and lo < pcs[i.target] <= hi)))]
+                    if exits:
+                        msg = (f"exit or escaping branch at {reg.file}:{exits[0]} "
+                               f"inside {reg.name!r}")
+                        probs.append(_prob(msg, f"{ref}/lines", Action.MOVE, exit_line=exits[0]))
+                    entries = [ln for ln, i in live if not (lo <= ln <= hi) and ln not in begin_set
+                               and not i.dead and i.target in pcs
+                               and lo < pcs[i.target] <= hi and pcs[i.target] not in begin_set]
+                    if entries:
+                        msg = (f"branch at {reg.file}:{entries[0]} jumps into interior "
+                               f"of {reg.name!r}")
+                        probs.append(_prob(msg, f"{ref}/lines", Action.MOVE, entry_line=entries[0]))
+                if not unk_br:
+                    for kind, ln in _cfg.prove_region(target.insts, begins, hi, items[0][0]):
+                        what, act, key, who = _CFG_VIOLATION[kind]
+                        probs.append(_prob(f"{what} at {reg.file}:{ln} in {reg.name!r}",
+                                           f"{ref}/lines", act, who, **{key: ln}))
                 if not _loops_of(live_loops, lo) and not _loops_of(live_loops, hi):
                     if inner := [lp for lp in live_loops if lo <= lp[0] and hi >= lp[1]]:
                         enclosed[ref] = max(inner, key=lambda s: (s[1] - s[0], -s[0]))
@@ -158,22 +183,42 @@ class SassBinary:
         if probs:
             raise Rejected(probs, "Move each rejected SASS probe to `nearest_line`.")
         keys = sorted(staged, key=lambda k: (k[0], k[1], 0 if k[2] else 1))
-        sites = tuple(fb.ProbeSite(i, f, ln, bef, tuple(staged[(f, ln, bef)]), None,
-                                   _loops_of(live_loops, ln), sync_at.get((f, ln, bef), False))
-                      for i, (f, ln, bef) in enumerate(keys, start=1))
+        # One stable tag per event set, so two legal entries of one region share its begin
+        # tag and begin/end still alternate. A region whose begins carry different event
+        # sets is ambiguous: it is refused rather than given two different begin tags.
+        marks_of = {k: frozenset((m.ref, m.kind) for m in staged[k]) for k in keys}
+        begins_of: dict[str, set] = {}
+        for k in keys:
+            for ref, kind in marks_of[k]:
+                if kind is fb.SiteKind.REGION_BEGIN:
+                    begins_of.setdefault(ref, set()).add(marks_of[k])
+        for ref, sets in sorted(begins_of.items()):
+            if len(sets) > 1:
+                probs.append(_prob(
+                    f"region {ref} begins at sites carrying different probe events: give every "
+                    "begin of it the same events, or split the regions", ref, Action.FIX_INPUT))
+        if probs:
+            raise Rejected(probs, "Give every begin of a region the same probe events.")
+        tag_of: dict[frozenset, int] = {}
+        sites = []
+        for f, ln, bef in keys:
+            tag = tag_of.setdefault(marks_of[(f, ln, bef)], len(tag_of) + 1)
+            sites.append(fb.ProbeSite(tag, f, ln, bef, tuple(staged[(f, ln, bef)]), None,
+                                      _loops_of(live_loops, ln),
+                                      sync_at.get((f, ln, bef), False)))
         lo_i, hi_i = min(target.insts), max(target.insts)
         sc = fb.ScopeSite(target.name, target.file, lo_i, True, (), (lo_i, hi_i), 0)
-        return fb.InjectionPlan(self.name, sites, (sc,), {target.file: raws[target.file]}, enclosed)
+        return fb.InjectionPlan(self.name, tuple(sites), (sc,),
+                                {target.file: raws[target.file]}, enclosed)
 
     def write(self, plan: fb.InjectionPlan, copy_dir: Path, consts: fb.RecorderConstants) -> None:
-        base, head, tsv = copy_dir.resolve(), recorder.banner(**asdict(consts)), []
+        base, head, tsv, meta = copy_dir.resolve(), recorder.banner(**asdict(consts)), [], None
         for name, raw in sorted(plan.originals.items()):
             path, text = _safe_dest(base, copy_dir, name), raw.decode("utf-8", errors="replace")
             funcs, bef_m, aft_m, fn = _parse_sass(name, text), {}, {}, None
             for sc in (s for s in plan.scopes if s.file == name and s.is_kernel_entry):
                 fn = next(f for f in funcs if f.name == sc.function and f.lo <= sc.line <= f.hi)
-                pcs, ar = [i.pc for i in fn.insts.values()], fn.arch or "-"
-                tsv.append(f"#meta\t{ar}\t{fn.name}\t{len(pcs)}\t{min(pcs):x}\t{max(pcs):x}")
+                meta = fn
                 bef_m.setdefault(sc.line, []).append(
                     f"        /* wp_sass_anchor tag=0x{TAG_OPEN:08x} */\n"
                     f"        /* wp_sass_anchor tag=0x{TAG_CLOSE:08x} */\n"
@@ -191,6 +236,13 @@ class SassBinary:
                 out.extend(aft_m.get(idx, ()))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes("".join(out).encode("utf-8"))
+        if meta is not None:
+            pcs = [i.pc for i in meta.insts.values()]
+            rows = "".join(ln + "\n" for ln in tsv)
+            pd = hashlib.sha256(rows.encode("utf-8")).hexdigest()
+            tsv.insert(0, f"#meta\t{meta.arch or '-'}\t{meta.name}\t{len(pcs)}\t{min(pcs):x}"
+                          f"\t{max(pcs):x}\t{_cfg.func_digest(meta.insts)}\t{pd}"
+                          f"\t{_nvbit.sm_of(meta.arch)}")
         tsv_text = "\n".join(tsv) + ("\n" if tsv else "")
         _safe_dest(base, copy_dir, PLAN_FILE).write_text(tsv_text, encoding="utf-8")
 
@@ -206,8 +258,25 @@ class SassBinary:
         self, plan: fb.InjectionPlan | None, copy_dir: Path, constants: fb.RecorderConstants,
         env: Mapping[str, str],
     ) -> dict[str, str]:
-        prob = _prob(_RUNTIME_STOP_WHAT, "/sources", Action.NONE, "user", Check.STRUCTURE)
-        raise Rejected([prob], "Profile from auditable source or use `weaveprof plan --diff`.")
+        """Bind a run to its plan, or stop the call before any run when it cannot be audited.
+
+        `plan=None` is the preflight. The recorder builds and reports what NVBit really
+        installed, but `structure` and `occupancy` still read a build-time binary: admitting
+        a runtime-injected run before they consume that manifest would drop two of the five
+        blocking gates, so the preflight refuses it and points at the offline diff.
+        """
+        if plan is None:
+            raise Rejected([_prob(_RUNTIME_STOP_WHAT, "/sources", Action.NONE, "user",
+                                  chk=Check.STRUCTURE)],
+                           "Profile from auditable source or use `weaveprof plan --diff`.")
+        if not (env.get(_nvbit.NVBIT_ENV) or os.environ.get(_nvbit.NVBIT_ENV) or "").strip():
+            raise Rejected([_prob(f"{_nvbit.NVBIT_ENV} is required to profile .sass inputs",
+                                  "/sources", Action.NONE, "user", chk=Check.ENVIRONMENT)],
+                           "Declare the NVBit core directory in `run.json` env.")
+        arch = next((fn.arch for name, raw in sorted(plan.originals.items())
+                     for fn in _parse_sass(name, raw.decode("utf-8", "replace"))
+                     if any(s.function == fn.name for s in plan.scopes)), None)
+        return _nvbit.runtime_env(plan, copy_dir, constants, env, arch)
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
         return [p for p in (sorted(copy_dir.rglob("*.sass")) if copy_dir.is_dir() else ())
@@ -267,7 +336,12 @@ def _parse_sass(file: str, text: str) -> list[_Func]:
                                            or (p2 and p2 not in ("PT", "UPT")))
             mnem = op_tok.split(".")[0]
             tgt = None if (dead or not bm) else int(bm.group(2), 16)
-            insts[ln] = _Inst(ln, pc_val, pred, dead, mnem, st, tgt)
+            # `@PT`/`@UPT` are the absence of a guard, spelled the way the device-side
+            # recorder spells it, so both digests are the same computation.
+            pt = pm.group(1) if pm else ""
+            predtxt = "" if pt in ("", "PT", "UPT") else "@" + pt
+            insts[ln] = _Inst(ln, pc_val, pred, dead, mnem, st, tgt, op_tok, predtxt,
+                              _cfg.canonical_text(body))
         elif name and not (st.startswith(".") or _CONT_CMT_RE.match(st)):
             unparsed.append(ln)
     flush(len(rows))
