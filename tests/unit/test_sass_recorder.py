@@ -20,7 +20,9 @@ SOURCE = Path(runtime_pkg.__file__).parent / "wp_nvbit_tool.cu"
 TEXT = SOURCE.read_text(encoding="utf-8")
 DEVICE = TEXT.split("#else  // host half")[0]
 HOST = TEXT.split("#else  // host half")[1]
-REFUSE_INSTALL = "if (!install(ctx, f, dev, name, stream)) { revoke(ctx, f); return; }"
+REFUSE_INSTALL = (
+    "if (!install(ctx, f, dev, name, stream)) { revoke(ctx, f, pending.token); return; }"
+)
 REVOKE = "nvbit_enable_instrumented(ctx, f, false)"
 
 
@@ -90,7 +92,7 @@ def test_p0_2_the_launch_ordinal_is_central_on_the_host_and_mutex_protected():
     """Audit P0-2: with target_launch=1 and two segments, L1 opened segment 0 and L2
     opened segment 1, splicing one timeline out of two dispatches."""
     assert "std::map<FuncKey, uint64_t> g_ord;" in HOST
-    assert "pending.next_ord = g_ord[{ctx, f}] + 1ull;" in HOST
+    assert "pending.next_ord = g_ord[key] + 1ull;" in HOST
     assert "g_ord[key] = pending.next_ord;" in HOST
     assert "++g_ord" not in HOST
     assert "std::lock_guard<std::mutex> lk(g_mu);" in HOST
@@ -346,7 +348,7 @@ def test_p0_1_every_launch_rechecks_the_allocation_even_when_already_installed()
     event = HOST.split("void nvbit_at_cuda_event(")[1]
     assert "} else if (!alloc_ok(dev)) {" in event
     branch = event.split("} else if (!alloc_ok(dev)) {")[1].split("\n")[0]
-    assert "revoke(ctx, f); return;" in branch
+    assert "revoke(ctx, f, pending.token); return;" in branch
     assert "nvbit_enable_instrumented(ctx, f, false)" in HOST.split("void revoke(")[1]
     assert "g_done[ctx].erase(f);" in HOST.split("void revoke(")[1]
     alloc = event.index("} else if (!alloc_ok(dev))")
@@ -388,7 +390,8 @@ def test_p1_5_context_destroy_invalidates_all_state_but_module_unload_is_scoped(
     assert "g_done.erase(ctx); g_clear_seq.erase(ctx);" in cleanup
     assert "cuMemFree(lit->second);" in cleanup and "g_live.erase(ctx);" in cleanup
     unload = event.split("const bool by_module")[1].split("return;")[0]
-    assert "kv.second == unloaded : kv.second == nullptr" in unload
+    assert "for (const auto& kv : g_mod) if (kv.second == unloaded)" in unload
+    assert "for (const auto& kv : g_lib) if (kv.second == unloaded)" in unload
     assert "g_clear_seq.erase" not in unload and "g_done.erase(ctx)" not in unload
 
 
@@ -453,16 +456,66 @@ def test_p0_1_alloc_descriptor_clear_sequence_precedes_zero_and_unlink_precedes_
     assert ("unmap", False) in events and not path.exists()
 
 
-def test_p0_r3_1_concurrent_entries_taint_the_function_before_any_ordinal_decision():
+def test_p0_r3_1_context_launches_are_serialized_and_default_streams_include_thread():
     event = HOST.split("void nvbit_at_cuda_event(")[1]
     entry = event.split("if (!is_exit) {")[1].split("g_launch_pending = pending;")[0]
-    assert "std::set<FuncKey> g_inflight, g_tainted;" in HOST
-    assert "if (g_inflight.count(key) || g_tainted.count(key)) {" in entry
-    assert "g_tainted.insert(key); revoke(ctx, f); return;" in entry
-    assert entry.index("g_inflight.insert(key);") < entry.index("if (!install(")
-    assert "g_inflight.erase(key);" in event
-    assert "if (g_tainted.count(key)) { revoke(ctx, f); return; }" in event
-    assert event.index("g_inflight.erase(key);") < event.index("g_ord[key] = pending.next_ord;")
+    assert "std::set<CUcontext> g_ctx_inflight;" in HOST
+    assert "if (g_ctx_tainted.count(ctx) || g_ctx_inflight.count(ctx)) {" in entry
+    assert "taint_context(ctx); return;" in entry
+    assert entry.index("g_ctx_inflight.insert(ctx);") < entry.index("pending.next_ord")
+    assert event.index("g_ctx_inflight.erase(ctx);") < event.index("g_ord[key] = pending.next_ord;")
+    assert "#include <thread>" in HOST
+    assert "std::pair<CUstream, std::thread::id>> g_last_stream;" in HOST
+    assert "current{stream, std::this_thread::get_id()}" in entry
+    assert "g_last_stream[ctx] != current && cuCtxSynchronize()" in entry
+    assert entry.index("cuCtxSynchronize()") < entry.index("cuMemsetD32Async")
+
+
+def test_p0_r4_2_context_taint_is_irreversible_and_commit_binds_clear_sequence():
+    taint = HOST.split("void taint_context(")[1].split("void erase_func(")[0]
+    assert "g_ctx_tainted.insert(ctx);" in taint
+    assert "for (CUfunction f : g_done[ctx]) nvbit_enable_instrumented(ctx, f, false);" in taint
+    assert "for (const auto& dst : g_ctx_dsts[ctx]) unlink(dst.c_str());" in taint
+    assert "unlink(it->second.dst.c_str()); it = g_pending.erase(it);" in taint
+    assert "g_commit_seqs[ctx].clear();" in taint
+    cleanup = HOST.split("void erase_context(")[1].split("void revoke(")[0]
+    assert "g_ctx_tainted.erase(ctx);" in cleanup
+    assert HOST.count("g_ctx_tainted.erase(ctx);") == 1
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    zero = event.split("API_CUDA_cuMemsetD8_v2 ||")[1].split("API_CUDA_cuLibraryGetKernel")[0]
+    assert "if (g_ctx_tainted.count(ctx)) { taint_context(ctx); return; }" in zero
+    assert "pending.clear_seq = g_clear_seq[ctx];" in event
+    assert "pending.clear_seq != g_clear_seq[ctx]" in event
+    revoke = HOST.split("void revoke(")[1].split("bool commit(")[0]
+    assert "token != 0 || (it != g_pending.end() && it->second.committed)" in revoke
+    assert "taint_context(ctx); return;" in revoke
+    commit = HOST.split("bool commit(")[1].split("\n}")[0]
+    assert "seq != clear_seq" in commit
+    assert (
+        "if (!seqs.empty() && seq <= seqs.back()) { taint_context(ctx); return false; }"
+        in commit
+    )
+    assert "if (!wrote || std::rename" in commit and "out.close(); wrote = !out.fail();" in commit
+
+
+def test_r3_2_module_and_library_unload_use_only_real_ownership():
+    install = HOST.split("bool install(")[1].split("void reset_ordinals")[0]
+    assert "std::map<CUfunction, CUlibrary> g_kernel_lib;" in HOST
+    assert "std::map<FuncKey, CUlibrary> g_lib;" in HOST
+    assert "std::set<FuncKey> g_owner_unknown;" in HOST
+    first = install.index("cuFuncGetModule(&mod, f)")
+    second = install.index("cuKernelGetLibrary(&lib, reinterpret_cast<CUkernel>(f))")
+    assert first < second < install.index("g_kernel_lib.count(f)")
+    assert install.index("g_kernel_lib.count(f)") < install.index("g_owner_unknown.insert(key)")
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    assert "API_CUDA_cuLibraryGetKernel" in event
+    assert "g_kernel_lib[reinterpret_cast<CUfunction>(*p->pKernel)] = p->library;" in event
+    unload = event.split("const bool by_module")[1].split("return;")[0]
+    assert "kv.first.first == ctx" not in unload
+    assert "reinterpret_cast<cuLibraryUnload_params*>(params)->library" in unload
+    assert "it->second == unloaded) it = g_kernel_lib.erase(it);" in unload
+    assert "taint_context(key.first); erase_func(key);" in unload
+    assert "g_clear_seq.erase" not in unload and "g_commit_seqs.erase" not in unload
 
 
 def test_p0_r3_2_zero_revokes_every_manifest_but_keeps_commit_history():
@@ -476,7 +529,10 @@ def test_p0_r3_2_zero_revokes_every_manifest_but_keeps_commit_history():
 
 def test_p0_r3_3_commit_history_is_ordered_unique_and_serialized():
     commit = HOST.split("bool commit(")[1].split("\n}")[0]
-    assert "if (!seqs.empty() && seq <= seqs.back()) return false;" in commit
+    assert (
+        "if (!seqs.empty() && seq <= seqs.back()) { taint_context(ctx); return false; }"
+        in commit
+    )
     assert '\\"clear_seq\\":" << seq' in commit
     assert '\\"committed_clear_seqs\\":" << history.str()' in commit
     assert commit.index("std::rename") < commit.index("seqs.push_back(seq);")
@@ -505,9 +561,9 @@ def test_p0_r4_launch_tokens_use_one_coherent_per_context_device_state_buffer():
     assert "cuMemsetD8Async(live, 0, bytes, stream)" in install
     assert install.count("nvbit_add_call_arg_const_val64") == 3
     event = HOST.split("void nvbit_at_cuda_event(")[1]
-    assert "std::map<CUcontext, CUstream> g_last_stream;" in HOST
+    assert "std::pair<CUstream, std::thread::id>> g_last_stream;" in HOST
     assert "std::map<CUcontext, bool> g_has_stream;" in HOST
-    assert "g_last_stream[ctx] != stream && cuCtxSynchronize()" in event
+    assert "g_last_stream[ctx] != current && cuCtxSynchronize()" in event
     assert "cuMemsetD32Async(g_live[ctx], (uint32_t)pending.token, 1, stream)" in event
     assert "cuMemsetD32Async(g_live[ctx] + 4, (uint32_t)(pending.token >> 32), 1, stream)" in event
     assert "cuMemcpyHtoDAsync" not in event

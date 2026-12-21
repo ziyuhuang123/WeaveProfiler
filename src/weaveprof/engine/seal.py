@@ -65,6 +65,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from importlib import metadata
 from pathlib import Path
@@ -529,8 +530,14 @@ def _validate_runtime(
         if len({r.name for r in refs}) != len(refs):
             bad("runtime runs reuse one manifest file")
     run_ids: dict[str, str] = {}
+    prefixes: set[str] = set()
     wanted = tuple(want_id.get(k) for k in _ID_KEYS)
     for ref in refs:
+        fname = Path(ref.name).name
+        if (Path(ref.name).parent != Path("runtime_manifests")
+                or ref.name != f"runtime_manifests/{fname}"):
+            bad(f"runtime evidence {ref.name} is not at its canonical path")
+            continue
         path = out_dir / ref.name
         if path.is_symlink() or not path.is_file() or _hash(path) != ref.sha256:
             bad(f"runtime evidence {ref.name} is not kept with its verified hash")
@@ -549,11 +556,22 @@ def _validate_runtime(
                 or not isinstance(token, int) or isinstance(token, bool) or token <= 0
                 or identity != wanted):
             bad(f"runtime evidence {ref.name} does not match its sealed identity")
-        if not isinstance(run_id, str) or not run_id or f".{run_id}." not in Path(ref.name).name:
-            bad(f"runtime evidence {ref.name} has no run id bound to its filename")
-        elif run_ids.setdefault(ref.run, run_id) != run_id:
-            bad(f"runtime run {ref.run} mixes distinct run ids")
+        start, suffix = f"{ref.run}.", f".{run_id}.{ref.pid}.{ref.gpu_uuid}.json"
+        if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{16}", run_id) is None:
+            bad(f"runtime evidence {ref.name} has no strict run id")
+        elif not fname.startswith(start) or not fname.endswith(suffix):
+            bad(f"runtime evidence {ref.name} does not match its canonical filename")
+        else:
+            prefix = fname[len(start):len(fname) - len(suffix)]
+            if not prefix or "/" in prefix or "\\" in prefix:
+                bad(f"runtime evidence {ref.name} has no single filename prefix")
+            else:
+                prefixes.add(prefix)
+            if run_ids.setdefault(ref.run, run_id) != run_id:
+                bad(f"runtime run {ref.run} mixes distinct run ids")
     if is_runtime:
+        if len(prefixes) > 1:
+            bad("runtime manifests do not share one filename prefix")
         if {r.run for r in refs} != _REQUIRED_RUNTIME_RUNS:
             bad("a runtime-injected call must keep manifests for runs 2, 3, 4 and 6")
         devices = [{r.gpu_uuid for r in refs if r.run == run}

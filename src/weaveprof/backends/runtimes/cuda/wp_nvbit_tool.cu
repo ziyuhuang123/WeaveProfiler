@@ -172,6 +172,7 @@ extern "C" __device__ __noinline__ void wp_sass_close(uint64_t state_ptr, int pr
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include "nvbit.h"
@@ -192,19 +193,23 @@ struct PendingLaunch {
     CUcontext ctx = nullptr;
     CUfunction f = nullptr;
     CUdevice dev = 0;
-    uint64_t next_ord = 0, token = 0;
+    uint64_t next_ord = 0, token = 0, clear_seq = 0;
 };
 std::map<FuncKey, uint64_t> g_ord;
 std::map<CUcontext, std::set<CUfunction>> g_done;
 std::map<FuncKey, Pending> g_pending;
+std::map<CUfunction, CUlibrary> g_kernel_lib;
 std::map<FuncKey, CUmodule> g_mod;
+std::map<FuncKey, CUlibrary> g_lib;
+std::set<FuncKey> g_owner_unknown;
 std::map<CUcontext, CUdeviceptr> g_live;
-std::map<CUcontext, CUstream> g_last_stream;
+std::map<CUcontext, std::pair<CUstream, std::thread::id>> g_last_stream;
 std::map<CUcontext, bool> g_has_stream;
 std::map<CUcontext, uint64_t> g_clear_seq;
 std::map<CUcontext, std::vector<uint64_t>> g_commit_seqs;
 std::map<CUcontext, std::set<std::string>> g_ctx_dsts;
-std::set<FuncKey> g_inflight, g_tainted;
+std::set<CUcontext> g_ctx_inflight;
+std::set<CUcontext> g_ctx_tainted;
 thread_local PendingLaunch g_launch_pending;
 uint64_t g_seq = 0;
 uint32_t shift_of(uint32_t cfg) { return (cfg & 1u) ? 4u : (((cfg >> 1) & 31u) + 4u); }
@@ -449,15 +454,34 @@ bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name,
     os << "]";
     const std::string dst = g_runtime + "." + g_run_id + "." + std::to_string(pid) + "." + uuid + ".json";
     Pending pending; pending.dst = dst; pending.body = os.str();
-    g_pending[{ctx, f}] = pending; g_ctx_dsts[ctx].insert(dst);
-    CUmodule mod = nullptr; if (cuFuncGetModule(&mod, f) != CUDA_SUCCESS) mod = nullptr;
-    g_mod[{ctx, f}] = mod;
+    const FuncKey key{ctx, f};
+    g_pending[key] = pending; g_ctx_dsts[ctx].insert(dst);
+    g_mod.erase(key); g_lib.erase(key); g_owner_unknown.erase(key);
+    CUmodule mod = nullptr;
+    if (cuFuncGetModule(&mod, f) == CUDA_SUCCESS && mod != nullptr) g_mod[key] = mod;
+    else {
+        CUlibrary lib = nullptr;
+        if (cuKernelGetLibrary(&lib, reinterpret_cast<CUkernel>(f)) == CUDA_SUCCESS && lib != nullptr)
+            g_lib[key] = lib;
+        else if (g_kernel_lib.count(f)) g_lib[key] = g_kernel_lib[f];
+        else g_owner_unknown.insert(key);
+    }
     return true;
 }
 void reset_ordinals(CUcontext ctx) { for (auto it = g_ord.begin(); it != g_ord.end();) { if (it->first.first == ctx) it = g_ord.erase(it); else ++it; } }
+void taint_context(CUcontext ctx) {
+    g_ctx_tainted.insert(ctx);
+    for (CUfunction f : g_done[ctx]) nvbit_enable_instrumented(ctx, f, false);
+    for (const auto& dst : g_ctx_dsts[ctx]) unlink(dst.c_str());
+    for (auto it = g_pending.begin(); it != g_pending.end();) {
+        if (it->first.first != ctx) { ++it; continue; }
+        unlink(it->second.dst.c_str()); it = g_pending.erase(it);
+    }
+    g_commit_seqs[ctx].clear();
+}
 void erase_func(const FuncKey& key) {
-    g_ord.erase(key); g_inflight.erase(key); g_tainted.erase(key); g_mod.erase(key);
-    g_done[key.first].erase(key.second);
+    g_ord.erase(key); g_mod.erase(key); g_lib.erase(key); g_owner_unknown.erase(key);
+    g_kernel_lib.erase(key.second); g_done[key.first].erase(key.second);
     auto it = g_pending.find(key);
     if (it != g_pending.end()) {
         if (!it->second.committed) unlink(it->second.dst.c_str());
@@ -471,35 +495,54 @@ void erase_context(CUcontext ctx) {
         it = g_pending.erase(it);
     }
     reset_ordinals(ctx);
-    for (auto it = g_mod.begin(); it != g_mod.end();) { if (it->first.first == ctx) it = g_mod.erase(it); else ++it; }
-    for (auto it = g_inflight.begin(); it != g_inflight.end();) { if (it->first == ctx) it = g_inflight.erase(it); else ++it; }
-    for (auto it = g_tainted.begin(); it != g_tainted.end();) { if (it->first == ctx) it = g_tainted.erase(it); else ++it; }
+    for (auto it = g_mod.begin(); it != g_mod.end();) {
+        if (it->first.first != ctx) { ++it; continue; }
+        g_kernel_lib.erase(it->first.second); it = g_mod.erase(it);
+    }
+    for (auto it = g_lib.begin(); it != g_lib.end();) {
+        if (it->first.first != ctx) { ++it; continue; }
+        g_kernel_lib.erase(it->first.second); it = g_lib.erase(it);
+    }
+    for (auto it = g_owner_unknown.begin(); it != g_owner_unknown.end();) {
+        if (it->first != ctx) { ++it; continue; }
+        g_kernel_lib.erase(it->second); it = g_owner_unknown.erase(it);
+    }
     auto lit = g_live.find(ctx);
     if (lit != g_live.end() && lit->second) cuMemFree(lit->second);
     g_live.erase(ctx); g_last_stream.erase(ctx); g_has_stream.erase(ctx);
+    g_ctx_inflight.erase(ctx); g_ctx_tainted.erase(ctx);
     g_done.erase(ctx); g_clear_seq.erase(ctx); g_commit_seqs.erase(ctx); g_ctx_dsts.erase(ctx);
 }
-void revoke(CUcontext ctx, CUfunction f) {
-    nvbit_enable_instrumented(ctx, f, false);
+void revoke(CUcontext ctx, CUfunction f, uint64_t token = 0) {
+    g_ctx_inflight.erase(ctx);
     auto it = g_pending.find({ctx, f});
+    if (token != 0 || (it != g_pending.end() && it->second.committed)) {
+        taint_context(ctx); return;
+    }
+    nvbit_enable_instrumented(ctx, f, false);
     if (it != g_pending.end()) { unlink(it->second.dst.c_str()); g_pending.erase(it); }
     g_done[ctx].erase(f);
 }
-bool commit(CUcontext ctx, CUfunction f, uint64_t ordinal, uint64_t token) {
+bool commit(CUcontext ctx, CUfunction f, uint64_t ordinal, uint64_t token, uint64_t clear_seq) {
     auto it = g_pending.find({ctx, f});
     const uint64_t seq = g_clear_seq[ctx];
-    if (it == g_pending.end() || !seq || !ordinal || !token) return false;
+    if (g_ctx_tainted.count(ctx) || it == g_pending.end() || !seq || seq != clear_seq ||
+        !ordinal || !token) { taint_context(ctx); return false; }
     auto& seqs = g_commit_seqs[ctx];
-    if (!seqs.empty() && seq <= seqs.back()) return false;
+    if (!seqs.empty() && seq <= seqs.back()) { taint_context(ctx); return false; }
     std::ostringstream history; history << "[";
     for (uint64_t old : seqs) history << old << ",";
     history << seq << "]";
     const std::string tmp = it->second.dst + "." + std::to_string((long)getpid()) + ".tmp";
+    bool wrote = false;
     { std::ofstream out(tmp, std::ios::trunc);
       out << it->second.body << ",\"launch_committed\":true,\"launch_ordinal\":" << ordinal
           << ",\"launch_token\":" << token << ",\"clear_seq\":" << seq
-          << ",\"committed_clear_seqs\":" << history.str() << "}\n"; }
-    if (std::rename(tmp.c_str(), it->second.dst.c_str()) != 0) return false;
+          << ",\"committed_clear_seqs\":" << history.str() << "}\n";
+      out.close(); wrote = !out.fail(); }
+    if (!wrote || std::rename(tmp.c_str(), it->second.dst.c_str()) != 0) {
+        unlink(tmp.c_str()); taint_context(ctx); return false;
+    }
     it->second.committed = true; seqs.push_back(seq);
     return true;
 }
@@ -547,11 +590,21 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid, cons
             std::lock_guard<std::mutex> lk(g_mu);
             if (cbid == API_CUDA_cuCtxDestroy_v2) { erase_context(ctx); return; }
             const bool by_module = cbid == API_CUDA_cuModuleUnload;
-            CUmodule unloaded = by_module ? reinterpret_cast<cuModuleUnload_params*>(params)->hmod : nullptr;
-            std::vector<FuncKey> dead;
-            for (const auto& kv : g_mod) if (kv.first.first == ctx &&
-                (by_module ? kv.second == unloaded : kv.second == nullptr)) dead.push_back(kv.first);
+            std::vector<FuncKey> dead, unknown;
+            if (by_module) {
+                CUmodule unloaded = reinterpret_cast<cuModuleUnload_params*>(params)->hmod;
+                for (const auto& kv : g_mod) if (kv.second == unloaded) dead.push_back(kv.first);
+                for (const auto& key : g_owner_unknown) if (key.first == ctx) unknown.push_back(key);
+            } else {
+                CUlibrary unloaded = reinterpret_cast<cuLibraryUnload_params*>(params)->library;
+                for (const auto& kv : g_lib) if (kv.second == unloaded) dead.push_back(kv.first);
+                for (auto it = g_kernel_lib.begin(); it != g_kernel_lib.end();) {
+                    if (it->second == unloaded) it = g_kernel_lib.erase(it); else ++it;
+                }
+                for (const auto& key : g_owner_unknown) unknown.push_back(key);
+            }
             for (const auto& key : dead) erase_func(key);
+            for (const auto& key : unknown) { taint_context(key.first); erase_func(key); }
         }
         return;
     }
@@ -560,12 +613,23 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid, cons
             auto* p = reinterpret_cast<cuMemsetD8_v2_params*>(params);
             CUdevice dev = 0; uint64_t mapped_bytes = 0, cseq = 0;
             std::lock_guard<std::mutex> lk(g_mu);
+            if (g_ctx_tainted.count(ctx)) { taint_context(ctx); return; }
             if (p->dstDevice == (CUdeviceptr)WP_BASE && p->uc == 0 &&
                 cuCtxGetDevice(&dev) == CUDA_SUCCESS && alloc_ok(dev, &mapped_bytes, &cseq) &&
                 p->N == mapped_bytes && cseq > g_clear_seq[ctx]) {
                 g_clear_seq[ctx] = cseq; reset_ordinals(ctx);
                 for (const auto& dst : g_ctx_dsts[ctx]) unlink(dst.c_str());
                 for (auto& entry : g_pending) if (entry.first.first == ctx) entry.second.committed = false;
+            }
+        }
+        return;
+    }
+    if (cbid == API_CUDA_cuLibraryGetKernel) {
+        if (is_exit && status != nullptr && *status == CUDA_SUCCESS) {
+            auto* p = reinterpret_cast<cuLibraryGetKernel_params*>(params);
+            if (p->pKernel != nullptr && *p->pKernel != nullptr) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_kernel_lib[reinterpret_cast<CUfunction>(*p->pKernel)] = p->library;
             }
         }
         return;
@@ -586,43 +650,46 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid, cons
         for (const auto& r : g_rules) if (r.func == name) any = true;
         if (!any) return;
         const FuncKey key{ctx, f};
-        if (g_inflight.count(key) || g_tainted.count(key)) {
-            g_tainted.insert(key); revoke(ctx, f); return;
+        if (g_ctx_tainted.count(ctx) || g_ctx_inflight.count(ctx)) {
+            taint_context(ctx); return;
         }
-        g_inflight.insert(key);
+        g_ctx_inflight.insert(ctx);
         CUdevice dev = 0;
         if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) { revoke(ctx, f); return; }
         PendingLaunch pending; pending.active = true; pending.ctx = ctx; pending.f = f;
-        pending.dev = dev; pending.next_ord = g_ord[{ctx, f}] + 1ull;
+        pending.dev = dev; pending.next_ord = g_ord[key] + 1ull;
+        pending.clear_seq = g_clear_seq[ctx];
         if (pending.next_ord == (uint64_t)g_launch + 1ull)
             pending.token = ((uint64_t)getpid() << 32) | (++g_seq);
         if (!g_done[ctx].count(f)) {
-            if (!install(ctx, f, dev, name, stream)) { revoke(ctx, f); return; }
+            if (!install(ctx, f, dev, name, stream)) { revoke(ctx, f, pending.token); return; }
             g_done[ctx].insert(f);
-        } else if (!alloc_ok(dev)) { revoke(ctx, f); return; }
+        } else if (!alloc_ok(dev)) { revoke(ctx, f, pending.token); return; }
         else nvbit_enable_instrumented(ctx, f, true);
-        // A different stream may still be executing the preceding launch. On one stream,
-        // this asynchronous token write is ordered immediately before the target launch.
-        if (g_has_stream[ctx] && g_last_stream[ctx] != stream && cuCtxSynchronize() != CUDA_SUCCESS) {
-            revoke(ctx, f); return;
+        // A stream handle alone does not identify a per-thread default stream.
+        const std::pair<CUstream, std::thread::id> current{stream, std::this_thread::get_id()};
+        if (g_has_stream[ctx] && g_last_stream[ctx] != current && cuCtxSynchronize() != CUDA_SUCCESS) {
+            revoke(ctx, f, pending.token); return;
         }
-        g_last_stream[ctx] = stream; g_has_stream[ctx] = true;
+        g_last_stream[ctx] = current; g_has_stream[ctx] = true;
         CUresult token_rc = cuMemsetD32Async(g_live[ctx], (uint32_t)pending.token, 1, stream);
         if (token_rc == CUDA_SUCCESS)
             token_rc = cuMemsetD32Async(g_live[ctx] + 4, (uint32_t)(pending.token >> 32), 1, stream);
-        if (token_rc != CUDA_SUCCESS) { revoke(ctx, f); return; }
+        if (token_rc != CUDA_SUCCESS) { revoke(ctx, f, pending.token); return; }
         g_launch_pending = pending;
         return;
     }
     PendingLaunch pending = g_launch_pending; g_launch_pending = PendingLaunch{};
     if (!pending.active || pending.ctx != ctx || pending.f != f) return;
     std::lock_guard<std::mutex> lk(g_mu);
-    const FuncKey key{ctx, f}; g_inflight.erase(key);
-    if (g_tainted.count(key)) { revoke(ctx, f); return; }
+    const FuncKey key{ctx, f}; g_ctx_inflight.erase(ctx);
+    if (g_ctx_tainted.count(ctx) || pending.clear_seq != g_clear_seq[ctx]) {
+        taint_context(ctx); return;
+    }
     if (status != nullptr && *status == CUDA_SUCCESS) {
         g_ord[key] = pending.next_ord;
-        if (pending.token != 0ull && !commit(ctx, f, pending.next_ord, pending.token))
-            revoke(ctx, f);
-    } else if (pending.token != 0ull) revoke(ctx, f);
+        if (pending.token != 0ull)
+            commit(ctx, f, pending.next_ord, pending.token, pending.clear_seq);
+    } else if (pending.token != 0ull) revoke(ctx, f, pending.token);
 }
 #endif

@@ -799,6 +799,7 @@ def _launch_geometry(data: Any, pid: int, window: tuple[int, int] | None) -> Any
 def _decoupled_identity(
     run6, hw_run, timelines, windows, mangled: str,
     rec_windows: Mapping[str, tuple[int, int]] | None = None,
+    recorded_launches: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[Problem]:
     """Same symbol, same launch ordinal and same launch shape as the recorded run."""
     problems: list[Problem] = []
@@ -819,14 +820,19 @@ def _decoupled_identity(
             capture.profiled_windows(rec_data, mangled, rec_pid) if rec_pid and rec_data else []
         )
         untraced_record = rec_data is None and rec_windows is not None
-        n_hw, n_rec = len(hw_wins), 1 if untraced_record else len(rec_wins)
+        n_hw, n_rec = len(hw_wins), len(rec_wins)
         geo = _launch_geometry(hw_data, pid, win)
         want = (timeline.grid, timeline.block, timeline.dynamic_shared)
         if untraced_record:
-            # The recorder and its marked-call protocol prove one recorded launch; the separate
-            # collector pass must contain exactly that one call with the same symbol and shape.
             rec_win = None
-            rec_geo_ok, same_ordinal = True, n_hw == 1 and win in hw_wins
+            rec_geo_ok = True
+            obs = recorded_launches.get(gpu) if recorded_launches is not None else None
+            obs_count, obs_ord = obs if obs is not None else (0, 0)
+            n_rec = obs_count
+            same_ordinal = (
+                obs_count >= 1 and 1 <= obs_ord <= obs_count and n_hw == n_rec
+                and win in hw_wins and hw_wins.index(win) == obs_ord - 1
+            )
         elif rec_windows is not None:
             rec_win = rec_windows.get(gpu)
             rec_geo = _launch_geometry(rec_data, rec_pid, rec_win)
@@ -1762,7 +1768,7 @@ class _Call:
         )
         if decoupled:
             hardware_rows, power_rows, power_summary, power_payload = self._decoupled_hardware(
-                spec, platform, orig, run1, run6, timelines, kernel[1].name, probe,
+                spec, platform, orig, run1, run6, final, timelines, kernel[1].name, probe,
                 traced=traced, marked_calls=marked_calls, recorded_offset=recorded_offset,
                 mode=mode, recorded_windows=recorded_windows,
             )
@@ -2413,7 +2419,7 @@ class _Call:
         }
 
     def _decoupled_hardware(
-        self, spec, platform, orig, run1, run6, timelines, mangled, probe, *,
+        self, spec, platform, orig, run1, run6, final, timelines, mangled, probe, *,
         traced, marked_calls, recorded_offset, mode, recorded_windows,
     ):
         """Hardware and power of a separate uninstrumented pass, bound to the recorded run.
@@ -2438,8 +2444,30 @@ class _Call:
             hw_run, mangled, timelines, probe,
             marked_calls=marked_calls, recorded_offset=recorded_offset,
         )
+        recorded_launches = None
+        if not traced:
+            evidence = self.runtime_evidence.get("run6-record")
+            manifests = evidence.manifests if evidence is not None else ()
+            recorded_launches = {}
+            for gpu, rec in run6[0].items():
+                try:
+                    pid = int(rec.result["pid"])
+                    uuid = _norm_uuid((rec.result.get("device") or {}).get("uuid"))
+                    manifest = next(
+                        m for m in manifests
+                        if m.pid == pid and _norm_uuid(m.gpu_uuid) == uuid
+                    )
+                    buf = records.split(
+                        (rec.directory / RECORDS).read_bytes(),
+                        final.segment_log2, final.n_segments,
+                    )
+                    count = int(np.max(buf.launches)) if buf.launches.size else 0
+                    recorded_launches[gpu] = (count, int(manifest.fields["launch_ordinal"]))
+                except (OSError, ValueError, TypeError, AttributeError, KeyError, StopIteration):
+                    recorded_launches[gpu] = (0, 0)
         problems = _decoupled_identity(
-            run6, hw_run, timelines, windows, mangled, rec_windows=recorded_windows
+            run6, hw_run, timelines, windows, mangled, rec_windows=recorded_windows,
+            recorded_launches=recorded_launches,
         )
         problems += _workload_problems(pairs, hw[0], run1[0], run6[0])
         if problems:
