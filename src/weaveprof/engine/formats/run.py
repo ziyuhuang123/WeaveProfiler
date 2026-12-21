@@ -10,8 +10,8 @@ from pathlib import Path
 
 from pydantic import Field, field_validator
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.feedback import read_input
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.feedback import read_input
 
 FILE_NAME = "run.json"
 

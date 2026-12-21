@@ -14,8 +14,8 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import Field, ValidationError
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.vocab import Action, Check, ExitCode, Who
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode, Who
 
 Model = TypeVar("Model", bound=Strict)
 

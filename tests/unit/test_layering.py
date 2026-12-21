@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import weaveprof
-from weaveprof.formats import artifacts
+from weaveprof.engine.formats import artifacts
 
 ROOT = Path(weaveprof.__file__).parent
 

@@ -19,9 +19,9 @@ from typing import Annotated, Any
 
 from pydantic import Field, StringConstraints, field_validator
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.feedback import Problem, Rejected, pointer, read_json, validate
-from weaveprof.formats.vocab import Action, Check, StrEnum
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.feedback import Problem, Rejected, pointer, read_json, validate
+from weaveprof.engine.formats.vocab import Action, Check, StrEnum
 
 FILE_NAME = "probe.json"
 
