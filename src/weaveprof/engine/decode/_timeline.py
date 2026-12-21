@@ -13,14 +13,14 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.formats import records
-from weaveprof.formats.feedback import Problem
-from weaveprof.formats.probe import (
+from weaveprof.engine.formats import records
+from weaveprof.engine.formats.feedback import Problem
+from weaveprof.engine.formats.probe import (
     ProbeSpec,
 )
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import InjectionPlan, RecorderConstants, SiteKind
-from weaveprof.model import (
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.frontends.base import InjectionPlan, RecorderConstants, SiteKind
+from weaveprof.engine.model import (
     CROSS_WARP_JITTER_NS,
     RATE_NONE,
     RATE_OTHERS,

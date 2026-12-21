@@ -11,11 +11,11 @@ from typing import Any, Literal
 
 import numpy as np
 
-from weaveprof.decode._timeline import (
+from weaveprof.engine.decode._timeline import (
     _at_least,
     _at_most,
 )
-from weaveprof.model import (
+from weaveprof.engine.model import (
     Timeline,
 )
 
