@@ -7,9 +7,9 @@ come from these launches, and with the input when `launch` is missing or too lar
 from collections.abc import Mapping
 from typing import Any
 
-from weaveprof.checks._common import _problem
-from weaveprof.formats.feedback import Problem
-from weaveprof.formats.vocab import Action, Check
+from weaveprof.engine.checks._common import _problem
+from weaveprof.engine.formats.feedback import Problem
+from weaveprof.engine.formats.vocab import Action, Check
 
 
 def _json_safe(value: Any) -> Any:

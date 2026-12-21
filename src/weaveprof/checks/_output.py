@@ -11,16 +11,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from weaveprof.checks._common import (
-    CheckResult,
-    Evidence,
-    Process,
-    Run,
-    _absent,
-    _blocking,
-    _Found,
-    _problem,
-)
 from weaveprof.checks._output_arrays import _TORCH as _TORCH
 
 # Re-exported so every existing `module.<name>` reference keeps working.
@@ -43,6 +33,16 @@ from weaveprof.checks._output_compare import _difference as _difference
 from weaveprof.checks._output_compare import _float_near as _float_near
 from weaveprof.checks._output_compare import _int64_difference as _int64_difference
 from weaveprof.checks._output_compare import _size_mismatch as _size_mismatch
+from weaveprof.engine.checks._common import (
+    CheckResult,
+    Evidence,
+    Process,
+    Run,
+    _absent,
+    _blocking,
+    _Found,
+    _problem,
+)
 from weaveprof.formats.run import Tolerance
 from weaveprof.formats.vocab import Action, Check
 

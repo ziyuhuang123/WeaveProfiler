@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.checks._common import (
+from weaveprof.engine.checks._common import (
     Evidence,
     Process,
     _absent,

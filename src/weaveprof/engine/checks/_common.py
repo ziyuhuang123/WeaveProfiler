@@ -6,13 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from weaveprof.formats.feedback import Problem
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.run import Tolerance
-from weaveprof.formats.vocab import Action, Check, Who
-from weaveprof.frontends.base import InjectionPlan
-from weaveprof.model import Instance, Timeline
-from weaveprof.platforms.base import Platform
+from weaveprof.backends.base import Platform
+from weaveprof.engine.formats.feedback import Problem
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.run import Tolerance
+from weaveprof.engine.formats.vocab import Action, Check, Who
+from weaveprof.engine.frontends.base import InjectionPlan
+from weaveprof.engine.model import Instance, Timeline
 
 _SHOWN = 5  # how many warps or probes a problem lists by name
 
