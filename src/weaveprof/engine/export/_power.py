@@ -598,6 +598,7 @@ def _draw_curves(
     ax: Any, plotted: Sequence[PlottedCurve], span: tuple[float, float],
     zoom_span: tuple[float, float] | None = None, n_cols: int = 4,
     xlim_span: tuple[float, float] | None = None, resolution: str = "time_series",
+    *, panel_letter: str = "A", gpu_tag: str | None = None,
 ) -> None:
     peak_max = 100.0
     if resolution == "per_dispatch":
@@ -648,11 +649,12 @@ def _draw_curves(
         fontsize=8.5 if eff_cols >= 5 else 8.7, ncols=eff_cols,
         handlelength=1.8 if eff_cols >= 5 else 2.0, columnspacing=1.15 if eff_cols >= 5 else 1.4,
     )
-    title_a = (
-        "(A) Per-Dispatch Hardware Aggregate (constant band)"
-        if resolution == "per_dispatch"
-        else "(A) Aligned Hardware Utilization Curves"
-    )
+    if resolution == "per_dispatch":
+        suffix = f" ({gpu_tag}, constant band)" if gpu_tag else " (constant band)"
+        title_a = f"({panel_letter}) Per-Dispatch Hardware Aggregate{suffix}"
+    else:
+        suffix = f" ({gpu_tag})" if gpu_tag else ""
+        title_a = f"({panel_letter}) Aligned Hardware Utilization Curves{suffix}"
     ax.set_title(
         title_a, loc="center", fontsize=10.5,
         fontweight="bold", color="#0F172A", pad=14 + 15 * n_rows,

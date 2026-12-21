@@ -1453,23 +1453,29 @@ def _draw(
 
     header_in = 0.80 + (0.22 * len(notes) + 0.06 if (has_hw and notes) else 0.0)
     header_in += 0.27 * len(leg1_rows) + 0.14
-    header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
+    if multi_gpu is not None:
+        header_in += 0.34
+    else:
+        header_in += (0.24 * n_hw_rows + 0.56) if has_hw else 0.20
 
     base_a_h = 1.95 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
+    hw_head_in = (0.24 * n_hw_rows + 0.18) if (multi_gpu is not None and has_hw) else 0.0
     a_ratios = (
-        [base_a_h]
+        ([hw_head_in] if hw_head_in > 0.0 else [])
+        + [base_a_h]
         + ([CLOCK_STRIP_H_IN] if has_clock else [])
         + ([POWER_STRIP_H_IN] if has_in_win_power else [])
     )
-    panel_heights: list[float] = [sum(a_ratios)]
-    if power_is_full_run:
-        panel_heights.append(POWER_STRIP_H_IN + 0.18)
+    panel_heights: list[float] = []
     if multi_gpu is not None:
         n_g = len(multi_gpu.rows)
         panel_heights.append(
             max(1.55, min(3.20, 0.24 * n_g + 0.65)) if n_g <= 16
             else max(2.25, min(4.30, 0.044 * n_g + 1.15))
         )
+    panel_heights.append(sum(a_ratios))
+    if power_is_full_run:
+        panel_heights.append(POWER_STRIP_H_IN + 0.18)
     for p in panels:
         if p.kind == "sm_waterfall":
             base_h = max(2.05, min(4.85, 0.025 * len(p.rows) + 1.10))
@@ -1502,24 +1508,29 @@ def _draw(
         bottom=footer_in / fig_h, hspace=gap_in / max(sum(panel_heights) / len(panel_heights), 0.5),
     )
 
+    next_row = 0
+    ax_gpus = None
+    if multi_gpu is not None:
+        ax_gpus = figure.add_subplot(gs[next_row])
+        next_row += 1
     ax_clock, ax_power = None, None
     if len(a_ratios) > 1:
-        a_gs = gs[0].subgridspec(len(a_ratios), 1, height_ratios=a_ratios, hspace=0.22)
-        ax_a = figure.add_subplot(a_gs[0])
-        cur = 1
+        a_gs = gs[next_row].subgridspec(len(a_ratios), 1, height_ratios=a_ratios, hspace=0.22)
+        cur = 1 if hw_head_in > 0.0 else 0
+        ax_a = figure.add_subplot(a_gs[cur])
+        cur += 1
         if has_clock:
             ax_clock = figure.add_subplot(a_gs[cur], sharex=ax_a)
             cur += 1
         if has_in_win_power:
             ax_power = figure.add_subplot(a_gs[cur], sharex=ax_a)
     else:
-        ax_a = figure.add_subplot(gs[0])
-    next_row = 1
+        ax_a = figure.add_subplot(gs[next_row])
+    next_row += 1
     if power_is_full_run:
         ax_power = figure.add_subplot(gs[next_row])
         next_row += 1
-    ax_gpus = figure.add_subplot(gs[next_row]) if multi_gpu is not None else None
-    panel_start = next_row + (1 if multi_gpu is not None else 0)
+    panel_start = next_row
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
     for idx, p in enumerate(panels, start=panel_start):
         if p.kind == "sm_waterfall":
@@ -1614,6 +1625,8 @@ def _draw(
         _draw_curves(
             ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
             xlim_span=shared_span, resolution=hardware_resolution,
+            panel_letter="B" if multi_gpu is not None else "A",
+            gpu_tag=f"GPU {multi_gpu.shown_gpu}" if multi_gpu is not None else None,
         )
     else:
         ax_a.axis("off")

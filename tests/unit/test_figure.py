@@ -6176,9 +6176,9 @@ def test_multi_gpu_layout_none_for_single_gpu():
 
 
 def test_multi_gpu_layout_skew_chronological_and_strict_axis_alignment(tmp_path, monkeypatch):
-    """Shown GPU is anchored at t=0 (earlier peers negative, later peers positive), and real
-    rendered `transData` X-pixels align within <0.5 px across Panel A (Util, SM MHz, Power W),
-    Panel B (GPUs), Panel C (CTAs + SMs), and Panel D (Warps)."""
+    """Shown GPU is anchored at t=0 (earlier peers negative, later peers positive), panels
+    drill down strictly top-down (A: All GPUs -> B: GPU HW/Clock/Power -> C: GPU SMs ->
+    D: SM Warps -> E: Zoom), and rendered `transData` X-pixels align within <0.5 px."""
     from types import SimpleNamespace
 
     from matplotlib.figure import Figure
@@ -6235,10 +6235,26 @@ def test_multi_gpu_layout_skew_chronological_and_strict_axis_alignment(tmp_path,
 
     captured_x: dict[float, list[float]] = {}
     captured_xlims: dict[str, tuple[float, float]] = {}
+    captured_y: list[tuple[str, float, float]] = []
+    captured_titles: list[str] = []
+    overlap_gap_px: list[float] = []
     real_savefig = Figure.savefig
 
     def spy_savefig(self, *args, **kwargs):
+        rnd = self.canvas.get_renderer()
         full_axes = [ax for ax in self.axes if "(E)" not in ax.get_title()]
+        for ax in self.axes:
+            bb = ax.get_position()
+            title = ax.get_title(loc="left") or ax.get_title()
+            key = ax.get_ylabel() or title
+            captured_y.append((key, float(bb.y0), float(bb.y1)))
+            if title:
+                captured_titles.append(title)
+        gpu_ax = next(ax for ax in self.axes if ax.get_ylabel().startswith("GPUs"))
+        hw_ax = next(ax for ax in self.axes if ax.get_ylabel() == "Utilization (%)")
+        gpu_bot = float(gpu_ax.get_tightbbox(rnd).y0)
+        hw_top = float(hw_ax.title.get_window_extent(rnd).y1)
+        overlap_gap_px.append(gpu_bot - hw_top)
         for ax in full_axes:
             key = ax.get_ylabel() or ax.get_title()
             captured_xlims[key] = ax.get_xlim()
@@ -6259,7 +6275,23 @@ def test_multi_gpu_layout_skew_chronological_and_strict_axis_alignment(tmp_path,
     assert meta["clock_drawn"] is True and meta["power_drawn"] is True
     assert meta["panel_gpus"]["shown_gpu"] == "2" and meta["panel_gpus"]["shared_clock"] is True
     assert meta["panel_gpus"]["launch_stagger_us"] == pytest.approx(5.0)
-    # Every full-span axis (Util, SM MHz, Power W, GPUs, CTAs, SMs, Warps) shares (-3, 272)
+    assert meta["panel_a_title"] == "(B) Aligned Hardware Utilization Curves (GPU 2)"
+    # Strict top-down hierarchy: All GPUs (A) -> Rep GPU HW/Clock/Power (B) -> SMs (C) ->
+    # Warps (D) -> Micro-Zoom (E), with zero overlap between (A) ticks and (B) title/legend.
+    assert [t[:3] for t in captured_titles] == ["(A)", "(B)", "(C)", "(D)", "(E)"]
+    y_by_key = {k: (y0, y1) for k, y0, y1 in captured_y}
+    top_down = [
+        "GPUs (4)", "Utilization (%)", "SM MHz", "Power W",
+        "CTAs", "Physical SM (1)", "SM 0 warp", "SM 0 zoom",
+    ]
+    for upper, lower in zip(top_down[:-1], top_down[1:], strict=True):
+        assert y_by_key[upper][0] > y_by_key[lower][1] - 0.01, (
+            f"Expected {upper} above {lower}, got {y_by_key[upper]} vs {y_by_key[lower]}"
+        )
+    assert overlap_gap_px and overlap_gap_px[0] > 4.0, (
+        f"Panel (A) ticks collide with Panel (B) title: gap={overlap_gap_px}"
+    )
+    # Every full-span axis (GPUs, Util, SM MHz, Power W, CTAs, SMs, Warps) shares (-3, 272)
     # and transforms every timestamp to within < 0.5 px!
     assert len(captured_xlims) == 7
     for name, xl in captured_xlims.items():
