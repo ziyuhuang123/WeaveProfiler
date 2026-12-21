@@ -13,11 +13,11 @@ import numpy as np
 import pytest
 
 from tests.unit.test_decode import A_, B_, C_, END, PLAN, PROBE, A, B, C, make, site, two_warps
-from weaveprof import decode, export
-from weaveprof.export import Selection, figure
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, ScopeSite, SiteKind
-from weaveprof.model import CaptureData
+from weaveprof.engine import decode, export
+from weaveprof.engine.export import Selection, figure
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.frontends.base import InjectionPlan, Mark, ProbeSite, ScopeSite, SiteKind
+from weaveprof.engine.model import CaptureData
 
 
 def five_ctas():
@@ -259,9 +259,9 @@ os.environ.pop("MPLCONFIGDIR", None)
 os.environ.pop("XDG_CACHE_HOME", None)
 
 from tests.unit.test_decode import PLAN, PROBE, two_warps
-from weaveprof import decode, export
-from weaveprof.export import Selection, figure
-from weaveprof.formats import paths
+from weaveprof.engine import decode, export
+from weaveprof.engine.export import Selection, figure
+from weaveprof.engine.formats import paths
 
 timeline = decode.timeline_of(two_warps(), 2, PLAN)
 figure.write([timeline], PROBE, None, export.select([timeline], Selection(None, None)), out)
@@ -4614,7 +4614,7 @@ def test_panel_c_serial_chain_presorts_once_and_gap_fills_without_blanks():
     """P2.1: the chain backbone is the representative's whole place chain, other-place CTAs
     that fit an uncovered gap are filled earliest-first (candidates sorted once, not per gap),
     a CTA spanning the chain is never forced in, and the result stays non-overlapping/sorted."""
-    from weaveprof.export import CTA
+    from weaveprof.engine.export import CTA
 
     # rep CTA 10 (place 0) chain = {10:[0,50), 11:[150,200)}; gap [50,150) is exactly filled by
     # place-1 CTA 12:[50,150); place-2 CTA 13:[0,200) spans the chain and must stay excluded.

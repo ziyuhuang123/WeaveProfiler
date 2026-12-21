@@ -7,10 +7,10 @@ import textwrap
 import numpy as np
 import pytest
 
-from weaveprof import decode
-from weaveprof.formats import records
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, ScopeSite, SiteKind
+from weaveprof.engine import decode
+from weaveprof.engine.formats import records
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.frontends.base import InjectionPlan, Mark, ProbeSite, ScopeSite, SiteKind
 
 END = 0x8000_0000
 K = 6  # 64 records a segment
@@ -153,7 +153,7 @@ def test_the_wall_timers_tick_rate_scales_every_time_to_nanoseconds(tmp_path):
     """The anchors count the device's wall timer, not nanoseconds: a timer slower than
     1 GHz makes every decoded time longer than its tick count, by exactly 1e9/timer_hz.
     The default (1 GHz) leaves a one-tick-per-nanosecond device untouched."""
-    from weaveprof.frontends.base import RecorderConstants
+    from weaveprof.engine.frontends.base import RecorderConstants
 
     buf = make(
         {0: {"t0": 1000, "c0": 100, "rate": 1.0, "end": 200,
@@ -442,7 +442,7 @@ def test_warp_lists_are_written_as_ranges():
 
 
 def test_read_timeline_reads_a_file(tmp_path):
-    from weaveprof.frontends.base import RecorderConstants
+    from weaveprof.engine.frontends.base import RecorderConstants
 
     raw = np.zeros(records.buffer_bytes(K, 4), np.uint8)
     path = tmp_path / "records.bin"
@@ -946,7 +946,7 @@ def test_the_provable_bounds_stay_quiet_on_the_hardware_curves_too():
 def test_an_impossible_number_is_the_engines_own_failure_not_the_inputs():
     """`pipeline.profile` turns `Rejected` into a code for the agent or the user and
     everything else into code 3 (UI 3.2), so this must not be a `Rejected`."""
-    from weaveprof.formats.feedback import Rejected
+    from weaveprof.engine.formats.feedback import Rejected
 
     assert issubclass(decode.Impossible, Exception)
     assert not issubclass(decode.Impossible, Rejected)
@@ -2056,7 +2056,7 @@ def test_align_hardware_clips_right_edge_to_software_span_with_short_kernel_fall
     """Samples in `(sw_span, span]` are excluded so summary stats match the overview figure
     sample-for-sample, while ultra-short kernels still fall back to `span` if the intersection
     has no sample."""
-    from weaveprof.export import figure
+    from weaveprof.engine.export import figure
 
     # 1. Collector span=641_300 ns, recorded sw_span=639_500 ns, spillover spike at 640_200 ns.
     sw_span, hw_span = 639_500, 641_300
@@ -2144,7 +2144,7 @@ def test_curve_stats_filters_non_finite_values():
 def test_unreliable_unprobed_warp_classified_as_missing_consistently_across_export_and_decode():
     """Unreliable-anchor unprobed warps map to 'missing' in export, summary groups, and
     diagnostic_quality (never mixed as missing vs (no phase) vs unobserved)."""
-    from weaveprof import export
+    from weaveprof.engine import export
 
     segs = {
         0: {"t0": 1000, "c0": 0, "rate": 2.0, "end": 200, "records": [(110, A, 0), (150, A_, 0)]},

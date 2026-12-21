@@ -10,9 +10,10 @@ from packaging.requirements import Requirement
 from PIL import Image
 
 import weaveprof
-from weaveprof import inject, install
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats import run as run_format
+from weaveprof.engine import inject
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats import run as run_format
+from weaveprof.integrations import install
 
 if sys.version_info >= (3, 11):
     import tomllib
