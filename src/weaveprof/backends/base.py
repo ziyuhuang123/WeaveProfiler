@@ -14,9 +14,9 @@ from typing import Any, Literal, Protocol
 
 from pydantic import field_validator, model_validator
 
-from weaveprof.formats._base import Strict
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, CapturePlan, Instance, PowerData
+from weaveprof.engine.formats._base import Strict
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.engine.model import CaptureData, CapturePlan, Instance, PowerData
 
 
 class UnitLimits(Strict):

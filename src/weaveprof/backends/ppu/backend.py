@@ -19,10 +19,8 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, HardwareData, Instance, Op
-from weaveprof.platforms.base import Gpu, Platform, TimerCalibration, Tool
-from weaveprof.platforms.nvidia import (
+from weaveprof.backends.base import Gpu, Platform, TimerCalibration, Tool
+from weaveprof.backends.nvidia.backend import (
     ASK_TIMEOUT_S,
     HW_DEVICES_ENV,
     NSYS_ENV,
@@ -32,6 +30,8 @@ from weaveprof.platforms.nvidia import (
     _uuid,
     _version,
 )
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.engine.model import CaptureData, HardwareData, Instance, Op
 
 MODEL = "ZW-M890P"
 DISASSEMBLER = "hgobjdump"

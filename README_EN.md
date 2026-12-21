@@ -45,7 +45,7 @@ You do not need to memorize CLI flags or hand-craft configuration files first. S
 
 Run `weaveprof doctor` to check devices and tools. The model describes probes in `probe.json`. The project supplies build and run commands in `run.json`. Preview changes with `weaveprof plan --diff`. The engine instruments an isolated copy, runs six passes, checks outputs, aligns samples and renders the report. The `.sass` frontend supports offline planning. A run without a verifiable instrumented binary cannot produce a sealed report.
 
-To add a model to an existing backend, start with the [MI308X](src/weaveprof/backends/amd/mi308x.json) or [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) description and test your JSON via `WEAVEPROF_PLATFORM_FILE`. For a new vendor, implement [Vendor](src/weaveprof/platforms/base.py) and register it in [VENDORS](src/weaveprof/platforms/__init__.py). Extend `frontends/`, `recorders/` or `runonce/` when the source language or recording mechanism requires it.
+To add a model to an existing backend, start with the [MI308X](src/weaveprof/backends/amd/mi308x.json) or [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) description and test your JSON via `WEAVEPROF_PLATFORM_FILE`. For a new vendor, implement [Vendor](src/weaveprof/backends/base.py) and register it in [VENDORS](src/weaveprof/backends/__init__.py). Extend `frontends/`, `recorders/` or `runonce/` when the source language or recording mechanism requires it.
 
 ## 🔍 Real Open-Source Kernel Results (Read All 4 Panels in 30 Seconds)
 

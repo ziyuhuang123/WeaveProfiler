@@ -18,12 +18,12 @@ from pathlib import Path
 import numpy as np
 
 from weaveprof import runonce
-from weaveprof.formats import paths
-from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_END, TAG_OPEN
-from weaveprof.formats.vocab import Action, Check, HardwareMode
-from weaveprof.model import CaptureData, CapturePlan, HardwareData, Instance, Op, PowerData
-from weaveprof.platforms.base import Gpu, Tool, Vendor
+from weaveprof.backends.base import Gpu, Tool, Vendor
+from weaveprof.engine.formats import paths
+from weaveprof.engine.formats.feedback import Problem, Rejected
+from weaveprof.engine.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_END, TAG_OPEN
+from weaveprof.engine.formats.vocab import Action, Check, HardwareMode
+from weaveprof.engine.model import CaptureData, CapturePlan, HardwareData, Instance, Op, PowerData
 
 SMI, ROCPROF, ROCPROF_ENV = "rocm-smi", "rocprofv3", "WEAVEPROF_ROCPROF"
 BUNDLER, OBJDUMP, READELF = ("/opt/rocm/llvm/bin/clang-offload-bundler", "/opt/rocm/llvm/bin/llvm-objdump", "/opt/rocm/llvm/bin/llvm-readelf")
@@ -39,7 +39,7 @@ XCC_PER_DEVICE = 4
 # SIMDs a CU has, and only becomes a 0-100% duty cycle once divided by that width.
 SIMD_PER_CU = 4
 CLOCK_CURVE, CLOCK_MAX_CURVE = "sm_clock_mhz", "sm_clock_max_mhz"
-DCS_SOURCE = Path(__file__).parents[1] / "backends" / "amd" / "wp_rocm_dcs.cpp"
+DCS_SOURCE = Path(__file__).with_name("wp_rocm_dcs.cpp")
 DCS_INTERVAL_US, DCS_MAX_ROWS, DCS_BUILD_TIMEOUT_S = 50, 200_000, 300
 DCS_GLOB, DCS_RETRY_US = "dcs_*.csv", 200
 TOOL_LIB_ENV, HIPCC, ROCM_ROOT = "ROCP_TOOL_LIBRARIES", "hipcc", "/opt/rocm"
