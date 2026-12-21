@@ -28,6 +28,7 @@ from collections.abc import Callable
 
 from weaveprof.engine.checks._binary import compiled_kernel, occupancy, structure
 from weaveprof.engine.checks._common import CheckResult, Evidence, Process, Run, _registered
+from weaveprof.engine.checks._gate import evaluate_gate, render_markdown
 from weaveprof.engine.checks._hardware import hardware_gate, power_gate, utilization_gate
 from weaveprof.engine.checks._launches import launches_per_call
 from weaveprof.engine.checks._output import output
@@ -45,6 +46,7 @@ __all__ = [
     "Process",
     "Run",
     "compiled_kernel",
+    "evaluate_gate",
     "hardware_gate",
     "launches_per_call",
     "occupancy",
@@ -52,6 +54,7 @@ __all__ = [
     "overhead",
     "power_gate",
     "records",
+    "render_markdown",
     "stack_flags",
     "structure",
     "utilization_gate",

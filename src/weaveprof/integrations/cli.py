@@ -101,6 +101,26 @@ def _parser() -> argparse.ArgumentParser:
     )
     cmd.set_defaults(run=_verify)
 
+    cmd = commands.add_parser(
+        "gate",
+        help="evaluate Correctness CI and Performance CI policy against sealed artifacts",
+    )
+    cmd.add_argument("out_dir", type=Path, help="candidate artifact directory")
+    cmd.add_argument("source_dir", type=Path, help="candidate source directory for seal check")
+    cmd.add_argument("--baseline", type=Path, help="optional baseline artifact directory")
+    cmd.add_argument(
+        "--baseline-source",
+        type=Path,
+        help="optional baseline source directory when checking baseline sources too",
+    )
+    cmd.add_argument("--policy", type=Path, help="optional ci_policy.json file")
+    cmd.add_argument(
+        "--markdown",
+        type=Path,
+        help="optional path outside artifact directories to write a PR Markdown report",
+    )
+    cmd.set_defaults(run=_gate)
+
     cmd = commands.add_parser("trace", help="export a Perfetto trace again from kept records")
     cmd.add_argument("out_dir", type=Path)
     which = cmd.add_mutually_exclusive_group(required=True)
@@ -175,6 +195,31 @@ def _verify(args: argparse.Namespace) -> int:
     print(answer.why or MATCHES.format(out_dir=args.out_dir))
     print(answer.model_dump_json(by_alias=True))
     return answer.code
+
+
+def _gate(args: argparse.Namespace) -> int:
+    """Evaluate CI correctness and performance gates and emit one JSON verdict line."""
+    try:
+        report = pipeline.gate(
+            args.out_dir,
+            args.source_dir,
+            baseline_dir=args.baseline,
+            baseline_source_dir=args.baseline_source,
+            policy_path=args.policy,
+            markdown_path=args.markdown,
+        )
+    except Rejected as refused:
+        code = (
+            ExitCode.STOP
+            if any(problem.who == "user" for problem in refused.problems)
+            else ExitCode.AGENT_CAN_FIX
+        )
+        feedback = Feedback(code=code, problems=refused.problems, next=refused.next)
+        print(feedback.model_dump_json(by_alias=True))
+        return code
+    print(report.summary_line)
+    print(report.model_dump_json(by_alias=True))
+    return report.code
 
 
 def _trace(args: argparse.Namespace) -> int:
