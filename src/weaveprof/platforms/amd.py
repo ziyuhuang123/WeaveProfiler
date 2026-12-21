@@ -39,7 +39,7 @@ XCC_PER_DEVICE = 4
 # SIMDs a CU has, and only becomes a 0-100% duty cycle once divided by that width.
 SIMD_PER_CU = 4
 CLOCK_CURVE, CLOCK_MAX_CURVE = "sm_clock_mhz", "sm_clock_max_mhz"
-DCS_SOURCE = Path(runonce.__file__).with_name("wp_rocm_dcs.cpp")
+DCS_SOURCE = Path(__file__).parents[1] / "backends" / "amd" / "wp_rocm_dcs.cpp"
 DCS_INTERVAL_US, DCS_MAX_ROWS, DCS_BUILD_TIMEOUT_S = 50, 200_000, 300
 DCS_GLOB, DCS_RETRY_US = "dcs_*.csv", 200
 TOOL_LIB_ENV, HIPCC, ROCM_ROOT = "ROCP_TOOL_LIBRARIES", "hipcc", "/opt/rocm"
