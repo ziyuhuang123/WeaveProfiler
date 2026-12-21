@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from weaveprof.backends import load as load_platform
+from weaveprof.backends.amd import backend as amd
 from weaveprof.backends.nvidia import backend as nvidia
 from weaveprof.engine import decode
 
@@ -401,3 +402,11 @@ def test_sub_ms_kernel_preserves_run_power_and_ref_clock_masks_nan_rows(
         (procs, cap), "_Z1kv", tls, prb, marked_calls=2, recorded_offset=1
     )
     assert wins == {"0": (7_000, 7_800), "1": (7_500, 8_400)}
+
+
+def test_power_row_cap_covers_a_long_run_without_truncating():
+    """Run 6 holds the kernel plus its warmup: the buffer must outlast both vendors'
+    cadence for a long run instead of truncating the series at 15 s (AMD) / 10 min (NVIDIA)."""
+    assert amd.POWER_MAX_ROWS == nvidia.POWER_MAX_ROWS == 180_000
+    assert amd.POWER_MAX_ROWS * amd.POWER_INTERVAL_S >= 90.0
+    assert nvidia.POWER_MAX_ROWS * nvidia.POWER_INTERVAL_S >= 3600.0

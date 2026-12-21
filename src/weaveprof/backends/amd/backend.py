@@ -42,10 +42,15 @@ CLOCK_CURVE, CLOCK_MAX_CURVE = "sm_clock_mhz", "sm_clock_max_mhz"
 DCS_SOURCE = Path(__file__).with_name("wp_rocm_dcs.cpp")
 DCS_INTERVAL_US, DCS_MAX_ROWS, DCS_BUILD_TIMEOUT_S = 50, 200_000, 300
 DCS_GLOB, DCS_RETRY_US = "dcs_*.csv", 200
+# Linux CAP_PERFMON is bit 38: the device-counting service requires it in the process's
+# effective set (even root in a container that dropped bit 38 cannot arm DCS).
+CAP_PERFMON, PROC_STATUS = 1 << 38, Path("/proc/self/status")
 TOOL_LIB_ENV, HIPCC, ROCM_ROOT = "ROCP_TOOL_LIBRARIES", "hipcc", "/opt/rocm"
 HBM_PEAK_BPS, HW_DEVICES_ENV, ASK_TIMEOUT_S = 3684e9, "WEAVEPROF_HW_DEVICES", 60
 HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
-POWER_INTERVAL_S, POWER_MAX_ROWS = 0.0005, 30_000
+# 180k rows hold 90 s at the 0.5 ms hwmon cadence: a long Run-6 kernel plus its warmup must
+# not truncate the board-power series before the run ends.
+POWER_INTERVAL_S, POWER_MAX_ROWS = 0.0005, 180_000
 VERSION, WORDS = re.compile(r"\d+(?:\.\d+)+"), re.compile(r"[^0-9A-Za-z]+")
 KERNEL = np.dtype([("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")])
 DISPATCH = np.dtype([("pid", "<i8"), ("start", "<i8"), ("end", "<i8"), ("dispatch_id", "<i8"), ("correlation_id", "<i8")])
@@ -212,6 +217,20 @@ def _dcs_frequency(env, platform, freq_override_hz=None):
             if value > 0: return value
         except (TypeError, ValueError): continue
     return platform.metric_frequency_hz
+
+def _has_cap_perfmon() -> bool:
+    """Whether this process holds Linux CAP_PERFMON (bit 38) for the device-counting service.
+
+    An unreadable or keyless `/proc/self/status` fails open so non-Linux hosts leave the
+    decision to the collector's own probe."""
+    try: text = PROC_STATUS.read_text(encoding="ascii", errors="replace")
+    except OSError: return True
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if not sep or key.strip() != "CapEff": continue
+        try: return bool(int(value.strip(), 16) & CAP_PERFMON)
+        except ValueError: return True
+    return True
 
 def _dcs_library():
     """Build the periodic device-counter tool once per source revision, or None if it cannot be.
@@ -429,11 +448,15 @@ class Amd(Vendor):
     def _dcs_plan(self, mode, trace_only, env, platform, devices, output_dir, freq_override_hz=None):
         """One-shot DCS sampling plan, or None to fall back to per-dispatch PMCs (P0-6).
 
-        Validates that the tool can be built, that EVERY requested device (including
-        `WEAVEPROF_HW_DEVICES=all`) is coverable by its real PCI, and that output is isolated
-        per process/device. None means the caller must keep `--pmc`: there is never a
-        no-metric hole where `--pmc` is dropped but no DCS environment is armed."""
+        Validates that this process holds CAP_PERFMON, that the tool can be built, that
+        EVERY requested device (including `WEAVEPROF_HW_DEVICES=all`) is coverable by its real
+        PCI, and that output is isolated per process/device. None means the caller must keep
+        `--pmc`: there is never a no-metric hole where `--pmc` is dropped but no DCS
+        environment is armed."""
         if mode == HardwareMode.OFF or trace_only or output_dir is None or not devices: return None
+        # Without CAP_PERFMON the service would arm and then report unusable counters, so the
+        # six-counter per-dispatch fallback is the honest measurement here.
+        if not _has_cap_perfmon(): return None
         library = _dcs_library()
         if library is None: return None
         cards = {c["uuid"]: c for c in (_smi_cards() or [])}
