@@ -613,3 +613,12 @@ def test_engine_hash_covers_py_cuh_c_cpp_and_json_assets(tmp_path):
         assert seal._engine_hash(pkg) != baseline, f"changing {target.suffix} did not change hash"
         target.write_text(original, encoding="utf-8")
         assert seal._engine_hash(pkg) == baseline
+
+def test_engine_hash_includes_all_installed_packages():
+    from pathlib import Path
+
+    import weaveprof
+
+    root = Path(weaveprof.__file__).resolve().parent
+    assert seal._engine_hash() == seal._engine_hash(root)
+    assert seal._engine_hash() != seal._engine_hash(root / "engine")
