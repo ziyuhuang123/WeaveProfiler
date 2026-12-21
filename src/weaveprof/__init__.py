@@ -5,16 +5,13 @@ engine builds an instrumented copy, runs both versions, checks that the
 instrumented one still behaves like the original, and writes a figure, a
 numeric summary and a Perfetto trace.
 
-Layers. Dependencies flow strictly top-down (no upward imports). Within a layer,
-`access` and `descriptions` allow intra-layer imports, `capabilities` modules
-never import sibling capability modules, and `in-kernel` imports no `weaveprof`
-modules:
+Package layout:
+    integrations   CLI, MCP, installer and host descriptors
+    engine         profiling protocol, source frontends, analysis and export
+    backends       per-vendor profiles and collectors, shared device runtimes
+    runonce        standard-library entry point for the target process
 
-    access         cli, mcp_server, install
-    orchestration  pipeline, doctor
-    capabilities   inject, runner, capture, decode, checks, export, seal
-    descriptions   formats, model, frontends, platforms, hosts
-    in-kernel      recorders, runonce
+The dependency rules across these components are in docs/architecture.md.
 
 Docstrings cite the interface reference by section: "UI N" is section N of
 docs/ui.md (the definition of the user interfaces and schemas).

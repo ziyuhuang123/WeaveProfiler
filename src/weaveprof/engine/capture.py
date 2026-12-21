@@ -4,7 +4,7 @@ Responsible for: wrapping a run in the vendor's collector via an isolated launch
 isolating the collector's output and scratch directory on local storage, restoring
 the tested program's environment, reading kernel windows and hardware metrics, and
 safely removing raw and scratch directories bound to this run.
-Not responsible for: vendor-specific collector flags (handled in `platforms`), choosing
+Not responsible for: vendor-specific collector flags (handled in `backends`), choosing
 GPUs, or deciding whether to elevate (the caller passes `HardwareMode` explicitly).
 """
 
