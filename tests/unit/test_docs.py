@@ -10,7 +10,7 @@ from packaging.requirements import Requirement
 from PIL import Image
 
 import weaveprof
-from weaveprof import inject
+from weaveprof import inject, install
 from weaveprof.formats import probe as probe_format
 from weaveprof.formats import run as run_format
 
@@ -242,7 +242,7 @@ def test_open_source_docs_and_skill_contain_no_private_or_internal_jargon():
         for p in sorted(ROOT.rglob("AGENTS.md"))
         if ".git" not in p.parts and ".venv" not in p.parts
     ]
-    targets += sorted((CODE / "install" / "skill").rglob("*.md"))
+    targets += sorted(install.SKILL_SOURCE.rglob("*.md"))
     targets += [p for p in sorted((ROOT / "examples").rglob("*")) if p.is_file()]
     hits: list[str] = []
     for path in targets:

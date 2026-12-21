@@ -40,7 +40,7 @@ dependencies = [
 mcp = ["mcp>=2.3"]
 
 [project.scripts]
-weaveprof = "weaveprof.cli:main"
+weaveprof = "weaveprof.integrations.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "weaveprof[mcp]"]

@@ -15,12 +15,12 @@ from mcp import types
 from mcp.server import MCPServer
 from pydantic import Field
 
-from weaveprof import doctor as doctor_module
-from weaveprof import pipeline, runner, seal
-from weaveprof.export import Selection
-from weaveprof.formats import paths
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import HardwareMode
+from weaveprof.engine import doctor as doctor_module
+from weaveprof.engine import pipeline, runner, seal
+from weaveprof.engine.export import Selection
+from weaveprof.engine.formats import paths
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.vocab import HardwareMode
 
 NAME = "weaveprof"
 INSTRUCTIONS = """In-kernel timelines for one GPU kernel.

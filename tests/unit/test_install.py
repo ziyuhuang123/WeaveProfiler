@@ -330,7 +330,7 @@ def test_a_server_that_cannot_start_is_not_registered(home, device, no_server):
 
 def test_the_question_asked_is_whether_the_server_itself_imports(monkeypatch):
     assert _hosts._why_no_server() is None
-    monkeypatch.delitem(sys.modules, "weaveprof.mcp_server", raising=False)
+    monkeypatch.delitem(sys.modules, "weaveprof.integrations.mcp_server", raising=False)
     monkeypatch.setitem(sys.modules, "mcp", None)
     why = _hosts._why_no_server()
     assert why is not None and why
@@ -338,7 +338,7 @@ def test_the_question_asked_is_whether_the_server_itself_imports(monkeypatch):
 
 @pytest.fixture
 def no_server(monkeypatch):
-    monkeypatch.delitem(sys.modules, "weaveprof.mcp_server", raising=False)
+    monkeypatch.delitem(sys.modules, "weaveprof.integrations.mcp_server", raising=False)
     monkeypatch.setitem(sys.modules, "mcp", None)
 
 
@@ -377,7 +377,7 @@ def test_a_machine_with_nothing_to_register_is_told_that_and_not_to_install_thin
         ("pydantic", False),
         ("weaveprof", True),
         ("weaveprof.formats", True),
-        ("weaveprof.mcp_server", True),
+        ("weaveprof.integrations.mcp_server", True),
         (None, True),
     ],
 )
@@ -399,7 +399,7 @@ def test_installing_does_not_pull_the_server_s_packages_into_the_import_chain(tm
     driver.write_text(
         "import sys\n"
         "import weaveprof.install  # noqa: F401\n"
-        "print('mcp' in sys.modules, 'weaveprof.mcp_server' in sys.modules)\n",
+        "print('mcp' in sys.modules, 'weaveprof.integrations.mcp_server' in sys.modules)\n",
         encoding="utf-8",
     )
     done = subprocess.run(
