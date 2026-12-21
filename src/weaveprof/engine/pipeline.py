@@ -773,6 +773,11 @@ def _decoupled_indices(
             raise _decoupled_refuse("a recorded device has no unique collector device",
                                     {"gpu": gpu, "uuid": u})
         out[gpu] = seen[u]
+    sampled = set((getattr(hw, "samples", None) or {}).keys())
+    if not sampled <= set(out.values()):
+        raise _decoupled_refuse(
+            "a sampled collector device has no recorded GPU", {"indices": sorted(sampled)}
+        )
     return out
 
 
@@ -790,7 +795,10 @@ def _launch_geometry(data: Any, pid: int, window: tuple[int, int] | None) -> Any
             tuple(int(row[f"block_{a}"]) for a in "xyz"), int(row["shared"]))
 
 
-def _decoupled_identity(run6, hw_run, timelines, windows, mangled: str) -> list[Problem]:
+def _decoupled_identity(
+    run6, hw_run, timelines, windows, mangled: str,
+    rec_windows: Mapping[str, tuple[int, int]] | None = None,
+) -> list[Problem]:
     """Same symbol, same launch ordinal and same launch shape as the recorded run."""
     problems: list[Problem] = []
     rec_procs, rec_data = run6
@@ -805,15 +813,32 @@ def _decoupled_identity(run6, hw_run, timelines, windows, mangled: str) -> list[
                 "the separate hardware pass has no profiled launch of the recorded kernel",
                 {"gpu": gpu, "symbol": mangled}))
             continue
-        n_hw = len(capture.profiled_windows(hw_data, mangled, pid))
-        n_rec = len(capture.profiled_windows(rec_data, mangled, rec_pid)) if rec_pid else 0
+        hw_wins = capture.profiled_windows(hw_data, mangled, pid)
+        rec_wins = capture.profiled_windows(rec_data, mangled, rec_pid) if rec_pid else []
+        n_hw, n_rec = len(hw_wins), len(rec_wins)
         geo = _launch_geometry(hw_data, pid, win)
         want = (timeline.grid, timeline.block, timeline.dynamic_shared)
-        if n_hw != n_rec or geo is None or geo != want:
+        if rec_windows is not None:
+            rec_win = rec_windows.get(gpu)
+            rec_geo = _launch_geometry(rec_data, rec_pid, rec_win)
+            rec_geo_ok = rec_geo is None or rec_geo == want
+            same_ordinal = (
+                rec_win is not None and rec_win in rec_wins and win in hw_wins
+                and hw_wins.index(win) == rec_wins.index(rec_win)
+            )
+        else:
+            matches = [w for w in rec_wins if _launch_geometry(rec_data, rec_pid, w) == want]
+            rec_win = matches[0] if len(matches) == 1 else None
+            rec_geo_ok = rec_win is not None
+            same_ordinal = rec_win is not None and win in hw_wins and (
+                hw_wins.index(win) == rec_wins.index(rec_win)
+            )
+        if (n_rec <= 0 or n_hw != n_rec or geo is None or geo != want
+                or not rec_geo_ok or not same_ordinal):
             problems.append(_decoupled_problem(
                 "the separate hardware pass did not launch the recorded kernel's identity",
                 {"gpu": gpu, "launches": {"record": n_rec, "hardware": n_hw},
-                 "geometry": geo, "recorded": list(want)}))
+                 "geometry": geo, "recorded": list(want), "same_ordinal": same_ordinal}))
     return problems
 
 
@@ -1522,7 +1547,7 @@ class _Call:
             inst, spec, count_plan, "run2-count", platform, False, original=False,
             **self._inst_env(frontend, plan, inst, spec, counting),
         )
-        self._keep_evidence("run2-count", vendor, inst, run2[0])
+        self._keep_evidence("run2-count", vendor, inst, run2[0], counting)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
         inject.write(plan, inst, final)
         (self.artifacts / DIFF).write_text(inject.diff(self.source, inst, plan))
@@ -1540,7 +1565,7 @@ class _Call:
             inst, spec, inst_timed, "run3-inst", platform, traced, original=False,
             **self._inst_env(frontend, plan, inst, spec, final),
         )
-        self._keep_evidence("run3-inst", vendor, inst, run3[0])
+        self._keep_evidence("run3-inst", vendor, inst, run3[0], final)
         inst_timed = RunPlan(
             calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size,
             backend=backend,
@@ -1549,7 +1574,7 @@ class _Call:
             inst, spec, inst_timed, "run4-inst", platform, traced, original=False,
             **self._inst_env(frontend, plan, inst, spec, final),
         )
-        self._keep_evidence("run4-inst", vendor, inst, run4[0])
+        self._keep_evidence("run4-inst", vendor, inst, run4[0], final)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
             calls=RECORD_CALL,
@@ -1586,7 +1611,7 @@ class _Call:
                 )
             except Rejected as retry_failed:
                 raise _fallback_failure("run6-record", failed, retry_failed) from retry_failed
-        self._keep_evidence("run6-record", vendor, inst, run6[0])
+        self._keep_evidence("run6-record", vendor, inst, run6[0], final)
         self._bind_runtime_evidence()
 
         vendor = vendor_of(platform)
@@ -1676,7 +1701,7 @@ class _Call:
                         "run6-record-lowfreq", failed, retry_failed
                     ) from retry_failed
             if getattr(frontend, "runtime_injection", False):
-                self._keep_evidence("run6-record", vendor, inst, run6[0])
+                self._keep_evidence("run6-record", vendor, inst, run6[0], final)
                 self._bind_runtime_evidence()
                 files = frontend.find_binaries(inst, _home(inst), probe.kernel)
                 evidence = self.runtime_evidence["run6-record"]
@@ -1722,7 +1747,7 @@ class _Call:
             hardware_rows, power_rows, power_summary, power_payload = self._decoupled_hardware(
                 spec, platform, orig, run1, run6, timelines, kernel[1].name, probe,
                 traced=traced, marked_calls=marked_calls, recorded_offset=recorded_offset,
-                mode=mode,
+                mode=mode, recorded_windows=recorded_windows,
             )
             power_rows, power_summary = _commit_power_artifact(
                 self.artifacts, timelines, power_rows, power_summary, power_payload
@@ -1903,6 +1928,7 @@ class _Call:
             gpu_summaries=gpu_summaries,
             power_summary=power_summary,
         )
+        summary["runtime_injection"] = bool(getattr(frontend, "runtime_injection", False))
         if self.runtime_manifests:
             keys = ("plan_digest", "func_digest", "tool_so_sha256", "sm")
             summary["runtime_manifests"] = self.runtime_manifests
@@ -2250,8 +2276,8 @@ class _Call:
         self.runtime_env = env
         return {"extra_env": env}
 
-    def _keep_evidence(self, name: str, vendor, copy: Path, processes) -> None:
-        """Verify and keep one instrumented run's per-device post-instrumentation evidence."""
+    def _keep_evidence(self, name: str, vendor, copy: Path, processes, consts=None) -> None:
+        """Verify post-instrumentation evidence and the committed launch's device owner."""
         if not self.runtime_env:  # build-time probes hand no runtime identity to verify
             return
         targets = tuple(
@@ -2266,6 +2292,31 @@ class _Call:
                 "so structure and occupancy cannot be judged",
                 measured={"run": name}, action=Action.NONE, who="user")],
                 "Tell the user the runtime injector's evidence is unavailable for this run.")
+        if name in ("run2-count", "run6-record"):
+            owners = {(m.pid, _norm_uuid(m.gpu_uuid)): int(m.fields["launch_token"])
+                      for m in evidence.manifests}
+            bad = []
+            for gpu, proc in processes.items():
+                pid = int(proc.result["pid"])
+                uuid = _norm_uuid((proc.result.get("device") or {}).get("uuid"))
+                want = owners.get((pid, uuid), 0)
+                try:
+                    buf = records.split(
+                        (proc.directory / RECORDS).read_bytes(),
+                        consts.segment_log2, consts.n_segments,
+                    )
+                    found = buf.launch_owner
+                except (OSError, ValueError, AttributeError):
+                    found = None
+                if not want or found != want:
+                    bad.append({"gpu": gpu, "expected": want, "found": found})
+            if bad:
+                raise Rejected([Problem(
+                    check=Check.STRUCTURE,
+                    what=f"{name}: the device buffer was not written by the committed launch",
+                    measured={"run": name, "launch_owners": bad},
+                    action=Action.NONE, who="user")],
+                    "Tell the user the recorded buffer has no matching committed launch owner.")
         self.runtime_evidence[name] = evidence
 
     def _bind_runtime_evidence(self) -> None:
@@ -2305,7 +2356,7 @@ class _Call:
 
     def _decoupled_hardware(
         self, spec, platform, orig, run1, run6, timelines, mangled, probe, *,
-        traced, marked_calls, recorded_offset, mode,
+        traced, marked_calls, recorded_offset, mode, recorded_windows,
     ):
         """Hardware and power of a separate uninstrumented pass, bound to the recorded run.
 
@@ -2327,7 +2378,9 @@ class _Call:
             hw_run, mangled, timelines, probe,
             marked_calls=marked_calls, recorded_offset=recorded_offset,
         )
-        problems = _decoupled_identity(run6, hw_run, timelines, windows, mangled)
+        problems = _decoupled_identity(
+            run6, hw_run, timelines, windows, mangled, rec_windows=recorded_windows
+        )
         problems += _workload_problems(pairs, hw[0], run1[0], run6[0])
         if problems:
             raise Rejected(problems,

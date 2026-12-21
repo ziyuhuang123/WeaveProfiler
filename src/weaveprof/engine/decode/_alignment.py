@@ -538,13 +538,6 @@ def align_power(
     period_ns = float(np.median(spacing[spacing > 0])) if (spacing > 0).any() else 0.0
     abs_tol_ns = max(ALIGN_PERIOD_FACTOR * period_ns, ALIGN_ABS_FLOOR_NS)
     joint = error <= ALIGN_RELAXED_LIMIT_PCT and abs(last - span) <= abs_tol_ns
-    if error <= max(lim_pct, ALIGN_RELAXED_LIMIT_PCT) and raw_scodes in ({1}, {2}):
-        run_trace = _build_run_power_trace(t_ns[canon], power_w[canon], limit_w[canon])
-        if run_trace is not None:
-            run_trace["launch_alignment_confidence"] = (
-                "ok" if error <= lim_pct and not decoupled else "low"
-            )
-            run_pw["trace"] = run_trace
     block["run_power_w"] = run_pw
     if not (joint if decoupled else error <= lim_pct):  # a separate pass needs BOTH tolerances
         why = (
@@ -555,6 +548,13 @@ def align_power(
             f"(<= {ALIGN_RELAXED_LIMIT_PCT:g}% and <= {abs_tol_ns:.0f} ns)"
         )
         return None, block | {"alignment_confidence": "rejected", "why": why}
+    if error <= max(lim_pct, ALIGN_RELAXED_LIMIT_PCT) and raw_scodes in ({1}, {2}):
+        run_trace = _build_run_power_trace(t_ns[canon], power_w[canon], limit_w[canon])
+        if run_trace is not None:
+            run_trace["launch_alignment_confidence"] = (
+                "ok" if error <= lim_pct and not decoupled else "low"
+            )
+            run_pw["trace"] = run_trace
     if raw_scodes == {2}:
         why = "no power curve: averaged sensor spans pre-kernel activity; run_power_w only"
         return None, block | {"why": why}
