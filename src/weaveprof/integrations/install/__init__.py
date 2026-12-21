@@ -21,11 +21,13 @@ import os
 import sys
 from pathlib import Path
 
-from weaveprof import hosts, platforms, seal
-from weaveprof.hosts.base import Host
-from weaveprof.install import _hosts
-from weaveprof.install._files import Refused
-from weaveprof.install._hosts import WITH_MCP, engine_s_own
+from weaveprof import backends as platforms
+from weaveprof.engine import seal
+from weaveprof.integrations import hosts
+from weaveprof.integrations.hosts.base import Host
+from weaveprof.integrations.install import _hosts
+from weaveprof.integrations.install._files import Refused
+from weaveprof.integrations.install._hosts import WITH_MCP, engine_s_own
 
 __all__ = ["WITH_MCP", "Refused", "engine_s_own", "install"]
 
