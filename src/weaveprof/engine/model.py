@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from weaveprof.formats.vocab import HardwareMode
+from weaveprof.engine.formats.vocab import HardwareMode
 
 
 @dataclass(frozen=True)
