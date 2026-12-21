@@ -44,7 +44,7 @@ DCS_INTERVAL_US, DCS_MAX_ROWS, DCS_BUILD_TIMEOUT_S = 50, 200_000, 300
 DCS_GLOB, DCS_RETRY_US = "dcs_*.csv", 200
 # Linux CAP_PERFMON is bit 38: the device-counting service requires it in the process's
 # effective set (even root in a container that dropped bit 38 cannot arm DCS).
-CAP_PERFMON, PROC_STATUS = 1 << 38, Path("/proc/self/status")
+CAP_SYS_ADMIN, CAP_PERFMON, PROC_STATUS = 1 << 21, 1 << 38, Path("/proc/self/status")
 TOOL_LIB_ENV, HIPCC, ROCM_ROOT = "ROCP_TOOL_LIBRARIES", "hipcc", "/opt/rocm"
 HBM_PEAK_BPS, HW_DEVICES_ENV, ASK_TIMEOUT_S = 3684e9, "WEAVEPROF_HW_DEVICES", 60
 HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
@@ -219,7 +219,7 @@ def _dcs_frequency(env, platform, freq_override_hz=None):
     return platform.metric_frequency_hz
 
 def _has_cap_perfmon() -> bool:
-    """Whether this process holds Linux CAP_PERFMON (bit 38) for the device-counting service.
+    """Whether this process satisfies Linux perfmon_capable(): CAP_PERFMON (bit 38) or CAP_SYS_ADMIN (bit 21).
 
     An unreadable or keyless `/proc/self/status` fails open so non-Linux hosts leave the
     decision to the collector's own probe."""
@@ -228,7 +228,7 @@ def _has_cap_perfmon() -> bool:
     for line in text.splitlines():
         key, sep, value = line.partition(":")
         if not sep or key.strip() != "CapEff": continue
-        try: return bool(int(value.strip(), 16) & CAP_PERFMON)
+        try: return bool(int(value.strip(), 16) & (CAP_PERFMON | CAP_SYS_ADMIN))
         except ValueError: return True
     return True
 

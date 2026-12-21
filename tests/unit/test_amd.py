@@ -241,11 +241,13 @@ def test_collector_environment_arms_the_periodic_device_counter_tool(tmp_path, m
 
 
 def test_has_cap_perfmon_reads_effective_capability_mask(tmp_path, monkeypatch):
-    # Real container mask: CAP_SYS_ADMIN (bit 21) is set, CAP_PERFMON (bit 38) is dropped.
-    _host_status(tmp_path, monkeypatch, "0000001cfdbdffff")
+    # Unprivileged mask: neither CAP_SYS_ADMIN (bit 21) nor CAP_PERFMON (bit 38) is set.
+    _host_status(tmp_path, monkeypatch, "0000000000000000")
     assert amd._has_cap_perfmon() is False
-    # Setting bit 38 grants CAP_PERFMON.
-    _host_status(tmp_path, monkeypatch, "0000005cfdbdffff")
+    # Linux perfmon_capable(): CAP_SYS_ADMIN (bit 21) or CAP_PERFMON (bit 38) both suffice.
+    _host_status(tmp_path, monkeypatch, "0000001cfdbdffff")
+    assert amd._has_cap_perfmon() is True
+    _host_status(tmp_path, monkeypatch, "0000004000000000")
     assert amd._has_cap_perfmon() is True
     # Unreadable, keyless, or non-hex status fails open so non-Linux hosts are not refused.
     monkeypatch.setattr(amd, "PROC_STATUS", tmp_path / "absent")
@@ -264,18 +266,19 @@ def test_missing_cap_perfmon_keeps_pmc_and_never_arms_the_tool(tmp_path, monkeyp
     vendor, p, raw = amd.Amd(), _mi308x(), Path("/tmp/raw")
     devices = [(1, "56a24ecf03af2238")]
     for mode in (amd.HardwareMode.DIRECT, amd.HardwareMode.SUDO):
-        _host_status(tmp_path, monkeypatch, "0000001cfdbdffff")
+        _host_status(tmp_path, monkeypatch, "0000000000000000")
         blind = vendor.capture_plan(mode, False, {}, raw, p, devices, output_dir=tmp_path)
         assert blind.environment == {}
         assert (
             list(blind.command[blind.command.index("--pmc") + 1 : blind.command.index("--")])
             == list(amd.PMC_COUNTERS)
         )
-        _host_status(tmp_path, monkeypatch, "0000005cfdbdffff")
-        armed = vendor.capture_plan(mode, False, {}, raw, p, devices, output_dir=tmp_path)
-        assert "--pmc" not in armed.command
-        assert armed.environment["WP_DCS_PCI"] == "0000:80:00.0"
-        assert armed.environment[amd.TOOL_LIB_ENV].endswith("libwp_rocm_dcs-abc.so")
+        for mask in ("0000001cfdbdffff", "0000004000000000"):
+            _host_status(tmp_path, monkeypatch, mask)
+            armed = vendor.capture_plan(mode, False, {}, raw, p, devices, output_dir=tmp_path)
+            assert "--pmc" not in armed.command
+            assert armed.environment["WP_DCS_PCI"] == "0000:80:00.0"
+            assert armed.environment[amd.TOOL_LIB_ENV].endswith("libwp_rocm_dcs-abc.so")
 
 
 def _write_collection(root: Path, counters: dict[str, float], *, marked_dispatch: int = 3):
@@ -822,3 +825,4 @@ def test_per_dispatch_aggregates_carry_their_exact_dispatch_identity():
     assert table["dispatch_id"].tolist() == [1, 2]
     assert table["correlation_id"].tolist() == [7, 8]
     assert table["tensor_active_pct"][0] > table["tensor_active_pct"][1]
+
