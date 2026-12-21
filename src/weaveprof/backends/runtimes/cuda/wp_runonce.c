@@ -38,6 +38,8 @@
 /* Must equal WP_BASE in backends/runtimes/cuda/wp_recorder.cuh; a test compares the two. */
 #define WP_BASE 0x600000000000ULL
 #define WP_ALIGN (1ULL << 30)
+/* Stable CUDA C ABI value; minimal stand-in headers need not declare the newer enum. */
+#define WP_POINTER_ATTRIBUTE_BUFFER_ID 7
 
 #define WP_STR(x) #x
 #define WP_NAME(x) WP_STR(x) /* the exported symbol: cuda.h maps some names to a _v2 */
@@ -48,6 +50,7 @@ static CUdeviceptr g_buffer;
 static size_t g_size;    /* backed by memory and mapped */
 static size_t g_span;    /* reserved: g_size rounded up to whole GiB */
 static CUmemGenericAllocationHandle g_handle;
+static unsigned long long g_buffer_id;
 
 #define WP_FUNCTIONS(X)                                                                      \
     X(cuInit) X(cuGetErrorName) X(cuGetErrorString) X(cuCtxGetCurrent) X(cuCtxSetCurrent)    \
@@ -59,6 +62,8 @@ static CUmemGenericAllocationHandle g_handle;
 
 #define WP_POINTER(f) static __typeof__(&f) p_##f;
 WP_FUNCTIONS(WP_POINTER)
+typedef CUresult (*WpPointerGetAttribute)(void*, int, CUdeviceptr);
+static WpPointerGetAttribute p_cuPointerGetAttribute;
 
 /* Keep a sentence about a failure for wp_error(); returns the code it was given. */
 static int fail(CUresult code, const char* format, ...) {
@@ -85,6 +90,10 @@ const char* wp_error(void) { return g_error; }
 
 unsigned long long wp_base(void) { return WP_BASE; }
 unsigned long long wp_mapped_size(void) { return (unsigned long long)g_size; }
+unsigned long long
+wp_buffer_id(void) { return g_buffer_id; }
+unsigned long long
+wp_alloc_handle(void) { return (unsigned long long)g_handle; }
 
 /* Open the driver and make sure a context is current; say which device it is on.
  * With no context yet (torch not initialised), the first device's primary
@@ -102,6 +111,11 @@ int wp_open(int* ordinal, char uuid[33], char bus[32]) {
             return fail(CUDA_SUCCESS, "libcuda.so.1 has no %s", WP_NAME(f));             \
         }
         WP_FUNCTIONS(WP_LOAD)
+        p_cuPointerGetAttribute = (WpPointerGetAttribute)dlsym(driver, "cuPointerGetAttribute");
+        if (!p_cuPointerGetAttribute) {
+            dlclose(driver);
+            return fail(CUDA_SUCCESS, "libcuda.so.1 has no cuPointerGetAttribute");
+        }
         g_driver = driver;
     }
     WP_CHECK(p_cuInit(0), "cuInit failed");
@@ -178,6 +192,8 @@ int wp_map(unsigned long long bytes) {
     access.location = prop.location;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     WP_CHECK(p_cuMemSetAccess(g_buffer, g_size, &access, 1), "cannot give access to the record buffer");
+    WP_CHECK(p_cuPointerGetAttribute(&g_buffer_id, WP_POINTER_ATTRIBUTE_BUFFER_ID, g_buffer),
+             "cannot identify the record buffer allocation");
     WP_CHECK(p_cuMemsetD8(g_buffer, 0, g_size), "cannot clear the record buffer");
     return 0;
 }
@@ -298,5 +314,7 @@ int wp_unmap(void) {
     g_buffer = 0;
     g_size = 0;
     g_span = 0;
+    g_buffer_id = 0;
+    g_handle = 0;
     return 0;
 }

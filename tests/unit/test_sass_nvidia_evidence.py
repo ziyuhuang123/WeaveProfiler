@@ -39,15 +39,17 @@ REG:32 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:368
         /*0040*/                   EXIT ;
 """
 ROWS = f"{FUNC}\t10\t0\t1\t0\n{FUNC}\t30\t1\t{2 | TAG_END:x}\t0\n"
-PD = hashlib.sha256(ROWS.encode()).hexdigest()
-META = f"#meta\tsm_90a\t{FUNC}\t5\t0\t40\t{FD}\t{PD}\t90\n"
+META = f"#meta\tsm_90a\t{FUNC}\t5\t0\t40\t{FD}\t90\n"
+PD = hashlib.sha256((META + ROWS).encode()).hexdigest()
 INST_MNEMONICS = ["MOV", "STL", "STL", "FFMA", "BRA", "LDL", "STG", "EXIT"]
 
 
 def _manifest(**over: object) -> dict:
     fields = {
         "run_id": RUN, "pid": PID, "gpu_uuid": UUID, "sm": 90, "function": FUNC,
-        "plan_digest": PD, "func_digest": FD, "tool_so_sha256": TOOL,
+        "plan_digest": PD, "func_digest": FD, "inst_func_digest": "e" * 64,
+        "tool_so_sha256": TOOL, "launch_committed": True, "launch_ordinal": 1,
+        "launch_token": 0x12345, "inserted_open": 1, "inserted_close": 1,
         "orig_instrs": 5, "inst_instrs": 8, "first_pc": 0, "last_pc": 0x40,
         "orig_regs": 32, "inst_regs": 40, "orig_shared": 0, "inst_shared": 0,
         "orig_local": 0, "inst_local": 8, "local_bytes_delta": 8,
@@ -74,7 +76,10 @@ def _copy(tmp_path: Path, *, write: bool = True, **over: object) -> tuple[Path, 
     if write:
         name = f"{nv.RUNTIME_PREFIX}{RUN}.{PID}.{UUID}.json"
         (copy / name).write_text(json.dumps(_manifest(**over)), encoding="utf-8")
-    env = {nv.RUN_ID_ENV: RUN, nv.PLAN_DIGEST_ENV: PD, nv.TOOL_SHA_ENV: TOOL}
+    env = {
+        nv.RUN_ID_ENV: RUN, nv.PLAN_DIGEST_ENV: PD, nv.TOOL_SHA_ENV: TOOL,
+        nv.FUNC_DIGEST_ENV: FD, nv.EXPECTED_SM_ENV: "90",
+    }
     return copy, env
 
 
@@ -93,6 +98,9 @@ def _refused(call, chk: Check = Check.ENVIRONMENT) -> Rejected:
 def test_the_injector_contract_is_spelled_the_same_in_every_place() -> None:
     assert (nv.RUN_ID_ENV, nv.PLAN_DIGEST_ENV, nv.TOOL_SHA_ENV) == (
         _nvbit.RUN_ID_ENV, _nvbit.PLAN_DIGEST_ENV, _nvbit.TOOL_SHA_ENV
+    )
+    assert (nv.FUNC_DIGEST_ENV, nv.EXPECTED_SM_ENV) == (
+        _nvbit.FUNC_DIGEST_ENV, _nvbit.EXPECTED_SM_ENV
     )
     assert nv.PLAN_FILE == _nvbit.PLAN_FILE
     assert nv.RUNTIME_PREFIX == _nvbit._RUNTIME_PREFIX + "."
@@ -151,6 +159,12 @@ def test_p0_4_the_loader_reads_only_this_runs_process_and_device(tmp_path: Path)
         ({"func_digest": "f" * 64}, Check.ENVIRONMENT),
         ({"tool_so_sha256": "sha256:" + "0" * 64}, Check.ENVIRONMENT),
         ({"inst_binary_observed": False}, Check.STRUCTURE),
+        ({"launch_committed": False}, Check.STRUCTURE),
+        ({"launch_committed": 1}, Check.STRUCTURE),
+        ({"launch_token": 0}, Check.STRUCTURE),
+        ({"launch_ordinal": 0}, Check.STRUCTURE),
+        ({"inserted_open": 0}, Check.STRUCTURE),
+        ({"inserted_close": 0}, Check.STRUCTURE),
         ({"inst_instrs": 9}, Check.STRUCTURE),
         ({"inst_counts": {"MOV": 1}}, Check.STRUCTURE),
         ({"inst_stl": 5}, Check.STRUCTURE),
@@ -300,3 +314,18 @@ def test_a_disassembly_without_resource_usage_is_refused_not_guessed(tmp_path: P
         nv.Nvidia().read_binaries([bare])
     assert exc.value.problems[0].check == Check.INPUT
     assert "res-usage" in exc.value.problems[0].what
+
+
+def test_p0_n7_meta_tampering_is_rejected_even_when_site_rows_are_unchanged(
+    tmp_path: Path,
+) -> None:
+    copy, env = _copy(tmp_path)
+    path = copy / nv.PLAN_FILE
+    original = path.read_text("utf-8")
+    for old, new in (("sm_90a", "sm_90"), (FD, "f" * 64), ("\t90\n", "\t91\n")):
+        changed = original.replace(old, new, 1)
+        assert changed.endswith(ROWS)
+        path.write_text(changed, "utf-8")
+        _refused(lambda: nv.Nvidia().runtime_evidence(_expect(copy, env)))
+    path.write_text(original, "utf-8")
+    assert nv.Nvidia().runtime_evidence(_expect(copy, env)) is not None

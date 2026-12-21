@@ -726,13 +726,18 @@ PLAN_FILE = ".wp_sass_plan.tsv"
 RUNTIME_PREFIX = ".wp_sass_runtime."
 RUN_ID_ENV = "WP_SASS_RUN_ID"
 PLAN_DIGEST_ENV = "WP_SASS_PLAN_DIGEST"
+FUNC_DIGEST_ENV, EXPECTED_SM_ENV = "WP_SASS_FUNC_DIGEST", "WP_SASS_EXPECTED_SM"
 TOOL_SHA_ENV = "WP_SASS_TOOL_SHA256"
 _RUNTIME_INTS = (
     "pid", "sm", "orig_instrs", "inst_instrs", "first_pc", "last_pc",
     "orig_regs", "inst_regs", "orig_shared", "inst_shared", "orig_local", "inst_local",
     "local_bytes_delta", "orig_stl", "inst_stl", "orig_ldl", "inst_ldl",
+    "launch_ordinal", "launch_token", "inserted_open", "inserted_close",
 )
-_RUNTIME_STRS = ("run_id", "gpu_uuid", "function", "plan_digest", "func_digest", "tool_so_sha256")
+_RUNTIME_STRS = (
+    "run_id", "gpu_uuid", "function", "plan_digest", "func_digest", "inst_func_digest",
+    "tool_so_sha256",
+)
 _RUNTIME_LISTS = ("orig_counts", "inst_counts", "inst_mnemonics", "inst_loop_spans",
                   "installed_sites", "installed_tags")
 
@@ -756,15 +761,17 @@ def _plan_dir(file: Path) -> Path | None:
 
 
 def _plan_meta(plan_dir: Path) -> tuple[str, int, str, str] | None:
-    """`(function, sm, func_digest, plan_digest)` from the plan's metadata line."""
+    """Metadata plus a digest over every non-empty plan line, including `#meta`."""
     try:
-        head = (plan_dir / PLAN_FILE).read_text("utf-8").splitlines()[0].split("\t")
+        lines = [ln for ln in (plan_dir / PLAN_FILE).read_text("utf-8").splitlines() if ln]
+        head = lines[0].split("\t")
     except (OSError, IndexError):
         return None
-    if len(head) != 9 or head[0] != "#meta":
+    if len(head) != 8 or head[0] != "#meta" or sum(ln.startswith("#") for ln in lines) != 1:
         return None
     try:
-        return head[2], int(head[8]), head[6], head[7]
+        digest = hashlib.sha256(("\n".join(lines) + "\n").encode("utf-8")).hexdigest()
+        return head[2], int(head[7]), head[6], digest
     except ValueError:
         return None
 
@@ -805,19 +812,26 @@ def _load_runtime(expect: RuntimeExpectation) -> RuntimeEvidence:
     env = expect.run_env
     run_id = str(env.get(RUN_ID_ENV) or "")
     want_plan = str(env.get(PLAN_DIGEST_ENV) or "")
+    want_func = str(env.get(FUNC_DIGEST_ENV) or "")
     want_tool = str(env.get(TOOL_SHA_ENV) or "")
+    try:
+        want_sm = int(str(env.get(EXPECTED_SM_ENV) or ""))
+    except ValueError:
+        want_sm = 0
     meta = _plan_meta(expect.plan_dir)
-    if not run_id or not want_plan or not want_tool or meta is None or not expect.targets:
+    complete = all((run_id, want_plan, want_func, want_tool, want_sm))
+    if not complete or meta is None or not expect.targets:
         raise _runtime_refusal(
             "the run was handed no complete runtime identity: a run id, a plan digest, a tool "
             "hash, an injection plan and at least one process are all required to scope evidence",
             {"plan_dir": str(expect.plan_dir), "run_id": run_id, "targets": len(expect.targets)},
         )
     function, sm, func_digest, plan_digest = meta
-    if plan_digest != want_plan:
+    if (plan_digest, func_digest, sm) != (want_plan, want_func, want_sm):
         raise _runtime_refusal(
             "the plan in the instrumented copy is not the plan this run was handed",
-            {"expected": want_plan, "found": plan_digest},
+            {"expected": [want_plan, want_func, want_sm],
+             "found": [plan_digest, func_digest, sm]},
         )
     planned = sorted((s["pc"], s["after"], s["tag"], s["guarded"])
                      for s in _plan_sites(expect.plan_dir))
@@ -853,7 +867,10 @@ def _verified_manifest(path: Path, name: str, want: Mapping[str, Any]) -> Verifi
     if not isinstance(fields, dict):
         raise _runtime_refusal(f"{name} is not a readable JSON object", {"manifest": name})
     missing = sorted(
-        k for k in (*_RUNTIME_STRS, *_RUNTIME_INTS, *_RUNTIME_LISTS, "inst_binary_observed")
+        k for k in (
+            *_RUNTIME_STRS, *_RUNTIME_INTS, *_RUNTIME_LISTS,
+            "inst_binary_observed", "launch_committed",
+        )
         if k not in fields
     )
     if missing:
@@ -938,6 +955,13 @@ def _check_counts(name: str, f: Mapping[str, Any]) -> None:
             tags_ok and sites_ok and {s["tag"] for s in sites} | {TAG_OPEN, TAG_CLOSE} <= set(tags)
         ),
         "the_post_instrumentation_binary_was_observed": f["inst_binary_observed"] is True,
+        "the_target_launch_was_committed": (
+            f["launch_committed"] is True and f["launch_ordinal"] >= 1
+            and f["launch_token"] > 0
+        ),
+        "the_open_and_close_calls_were_actually_inserted": (
+            f["inserted_open"] == 1 and f["inserted_close"] >= 1
+        ),
     }
     failed = sorted(k for k, ok in checks.items() if not ok)
     if failed:
@@ -956,7 +980,8 @@ def _one_view(evidence: RuntimeEvidence) -> Mapping[str, Any]:
     keys = (
         "orig_instrs", "inst_instrs", "orig_regs", "inst_regs", "orig_shared", "inst_shared",
         "orig_local", "inst_local", "orig_counts", "inst_counts", "inst_mnemonics",
-        "inst_loop_spans", "installed_tags", "inst_binary_observed",
+        "inst_loop_spans", "installed_tags", "inst_binary_observed", "inst_func_digest",
+        "inserted_open", "inserted_close",
     )
     first = evidence.manifests[0].fields
     for one in evidence.manifests[1:]:

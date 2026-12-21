@@ -207,13 +207,12 @@ class SassBinary:
                                 {target.file: raws[target.file]}, enclosed)
 
     def write(self, plan: fb.InjectionPlan, copy_dir: Path, consts: fb.RecorderConstants) -> None:
-        base, head, tsv, meta = copy_dir.resolve(), recorder.banner(**asdict(consts)), [], None
+        base, head = copy_dir.resolve(), recorder.banner(**asdict(consts))
         for name, raw in sorted(plan.originals.items()):
             path, text = _safe_dest(base, copy_dir, name), raw.decode("utf-8", errors="replace")
             funcs, bef_m, aft_m, fn = _parse_sass(name, text), {}, {}, None
             for sc in (s for s in plan.scopes if s.file == name and s.is_kernel_entry):
                 fn = next(f for f in funcs if f.name == sc.function and f.lo <= sc.line <= f.hi)
-                meta = fn
                 bef_m.setdefault(sc.line, []).append(
                     f"        /* wp_sass_anchor tag=0x{TAG_OPEN:08x} */\n"
                     f"        /* wp_sass_anchor tag=0x{TAG_CLOSE:08x} */\n"
@@ -222,8 +221,6 @@ class SassBinary:
                 tag, ins = site.id | (0 if site.before else TAG_END), fn.insts[site.line]
                 note = f"        /* wp_sass_probe tag=0x{tag:08x} pc=0x{ins.pc:04x} */\n"
                 (bef_m if site.before else aft_m).setdefault(site.line, []).append(note)
-                grd = 1 if all(m.kind == fb.SiteKind.ISSUE for m in site.marks) else 0
-                tsv.append(f"{fn.name}\t{ins.pc:x}\t{0 if site.before else 1}\t{tag:x}\t{grd}")
             rows, out = text.split("\n"), [head]
             for idx, row in enumerate(rows, start=1):
                 out.extend(bef_m.get(idx, ()))
@@ -231,15 +228,9 @@ class SassBinary:
                 out.extend(aft_m.get(idx, ()))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes("".join(out).encode("utf-8"))
-        if meta is not None:
-            pcs = [i.pc for i in meta.insts.values()]
-            rows = "".join(ln + "\n" for ln in tsv)
-            pd = hashlib.sha256(rows.encode("utf-8")).hexdigest()
-            tsv.insert(0, f"#meta\t{meta.arch or '-'}\t{meta.name}\t{len(pcs)}\t{min(pcs):x}"
-                          f"\t{max(pcs):x}\t{_cfg.func_digest(meta.insts)}\t{pd}"
-                          f"\t{_nvbit.sm_of(meta.arch)}")
-        tsv_text = "\n".join(tsv) + ("\n" if tsv else "")
-        _safe_dest(base, copy_dir, PLAN_FILE).write_text(tsv_text, encoding="utf-8")
+        _safe_dest(base, copy_dir, PLAN_FILE).write_text(
+            _plan_identity(plan)[3], encoding="utf-8"
+        )
 
     def pasted_header(self) -> str:
         return recorder.commented_header()
@@ -269,11 +260,35 @@ class SassBinary:
         arch = next((fn.arch for name, raw in sorted(plan.originals.items())
                      for fn in _parse_sass(name, raw.decode("utf-8", "replace"))
                      if any(s.function == fn.name for s in plan.scopes)), None)
-        return _nvbit.runtime_env(plan, copy_dir, constants, env, arch)
+        return _nvbit.runtime_env(
+            plan, copy_dir, constants, env, arch, _plan_identity(plan)
+        )
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
         return [p for p in (sorted(copy_dir.rglob("*.sass")) if copy_dir.is_dir() else ())
                 if p.is_file() and not p.is_symlink() and kernel in p.read_text("utf-8", "replace")]
+
+
+def _plan_identity(plan: fb.InjectionPlan) -> tuple[str, str, int, str]:
+    """Canonical metadata and site rows, derived only from the trusted in-memory plan."""
+    sc = next(s for s in plan.scopes if s.is_kernel_entry)
+    text = plan.originals[sc.file].decode("utf-8", errors="replace")
+    fn = next(
+        f for f in _parse_sass(sc.file, text)
+        if f.name == sc.function and f.lo <= sc.line <= f.hi
+    )
+    rows = []
+    for site in (s for s in plan.sites if s.file == sc.file):
+        ins = fn.insts[site.line]
+        tag = site.id | (0 if site.before else TAG_END)
+        grd = 1 if all(m.kind == fb.SiteKind.ISSUE for m in site.marks) else 0
+        rows.append(f"{fn.name}\t{ins.pc:x}\t{0 if site.before else 1}\t{tag:x}\t{grd}")
+    pcs = [i.pc for i in fn.insts.values()]
+    fd = _cfg.func_digest(fn.insts)
+    meta = (f"#meta\t{fn.arch or '-'}\t{fn.name}\t{len(pcs)}\t{min(pcs):x}\t{max(pcs):x}"
+            f"\t{fd}\t{_nvbit.sm_of(fn.arch)}")
+    tsv = "\n".join([meta, *rows]) + "\n"
+    return hashlib.sha256(tsv.encode("utf-8")).hexdigest(), fd, _nvbit.sm_of(fn.arch), tsv
 
 
 def _parse_sass(file: str, text: str) -> list[_Func]:

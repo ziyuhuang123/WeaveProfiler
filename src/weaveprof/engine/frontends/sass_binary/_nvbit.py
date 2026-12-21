@@ -27,11 +27,10 @@ RUNTIME_ENV, ALLOC_ENV = "WP_SASS_RUNTIME", "WP_SASS_ALLOC"
 RUN_ID_ENV, PLAN_DIGEST_ENV, TOOL_SHA_ENV = (
     "WP_SASS_RUN_ID", "WP_SASS_PLAN_DIGEST", "WP_SASS_TOOL_SHA256",
 )
+FUNC_DIGEST_ENV, EXPECTED_SM_ENV = "WP_SASS_FUNC_DIGEST", "WP_SASS_EXPECTED_SM"
 PLAN_FILE, TOOL_SO = ".wp_sass_plan.tsv", ".wp_nvbit_tool.so"
 _RUNTIME_PREFIX = ".wp_sass_runtime"
 _ALLOC_PREFIX = ".wp_sass_alloc"
-_HEADERS = ("nvbit.h", "nvbit_tool.h", "instr_types.h", "tools_cuda_api_meta.h",
-            "generated_cuda_meta.h", "cuda.h")
 # The flags of all three build steps. The cache key covers every one of them, so a changed
 # host `-cloning=no` or link line is a different tool, never a hit on the old object.
 _DEV_FLAGS = ("-O3", "-Xptxas", "-astoolspatch", "--keep-device-functions", "-Xcompiler", "-fPIC")
@@ -68,21 +67,26 @@ def target_sm(arch: str | None, env: Mapping[str, str]) -> str:
 
 
 def _cache_key(src: str, sm: str, core: Path, flags: tuple[str, ...]) -> str:
-    """Everything a rebuild depends on: the recorder, the core library, EVERY header it is
-    compiled against (the declared includes and every other `*.h` they pull in), the
-    compiler's own version, and the flags of all three steps. A new NVBit core with the
-    same recorder source is a different tool, not a cache hit."""
+    """Hash the complete toolchain identity and every recursively included header."""
     digest = hashlib.sha256()
     digest.update(src.encode("utf-8"))
     digest.update(f"\0{sm}\0{flags!r}\0{_HOST_FLAGS!r}\0{_LINK_FLAGS!r}\0{_LINK_LIBS!r}\0".encode())
-    headers = sorted({*(core / h for h in _HEADERS), *core.glob("*.h")})
-    for path in (core / "libnvbit.a", *headers):
+    for path in (core / "libnvbit.a", *sorted(core.rglob("*.h"))):
+        digest.update(path.relative_to(core).as_posix().encode("utf-8"))
         digest.update(path.read_bytes() if path.is_file() else b"missing")
-    try:
-        ver = subprocess.run(["nvcc", "--version"], capture_output=True, text=True, timeout=30)
-        digest.update(ver.stdout.encode("utf-8"))
-    except (OSError, subprocess.SubprocessError):
-        digest.update(b"no-compiler-version")
+    for name in ("nvcc", "c++", "g++"):
+        found = shutil.which(name)
+        if not found or (name == "g++" and shutil.which("c++")):
+            continue
+        resolved = str(Path(found).resolve())
+        digest.update(resolved.encode("utf-8"))
+        try:
+            ver = subprocess.run(
+                [resolved, "--version"], capture_output=True, text=True, timeout=30
+            )
+            digest.update((ver.stdout + ver.stderr).encode("utf-8"))
+        except (OSError, subprocess.SubprocessError):
+            digest.update(b"no-compiler-version")
     return digest.hexdigest()[:16]
 
 
@@ -130,17 +134,9 @@ def build(
     return dest, "sha256:" + hashlib.sha256(dest.read_bytes()).hexdigest()
 
 
-def plan_digest(plan: fb.InjectionPlan, copy_dir: Path) -> str:
-    """SHA-256 of the plan's site rows: the metadata line carries this digest, so it cannot
-    be part of what is hashed."""
-    text = (copy_dir / PLAN_FILE).read_text(encoding="utf-8")
-    rows = "".join(ln + "\n" for ln in text.splitlines() if ln and not ln.startswith("#"))
-    return hashlib.sha256(rows.encode("utf-8")).hexdigest()
-
-
 def runtime_env(
     plan: fb.InjectionPlan, copy_dir: Path, constants: fb.RecorderConstants,
-    env: Mapping[str, str], arch: str | None,
+    env: Mapping[str, str], arch: str | None, identity: tuple[str, str, int, str],
 ) -> dict[str, str]:
     """A fresh run identity and the addresses the injector and the helper share.
 
@@ -152,6 +148,7 @@ def runtime_env(
         raise _prob(f"{NVBIT_ENV} is required to profile .sass inputs", NVBIT_ENV)
     so, sha = build(Path(nvbit_raw), copy_dir, arch, env)
     run_id = secrets.token_hex(8)
+    plan_digest, func_digest, sm, _ = identity
     c = constants
     packed = f"{int(c.counting)},{c.n_segments},{c.launch},{c.segment_log2},{c.warps_per_cta}"
     return {
@@ -160,7 +157,9 @@ def runtime_env(
         RUNTIME_ENV: str((copy_dir / _RUNTIME_PREFIX).resolve()),
         ALLOC_ENV: str((copy_dir / _ALLOC_PREFIX).resolve()),
         RUN_ID_ENV: run_id,
-        PLAN_DIGEST_ENV: plan_digest(plan, copy_dir),
+        PLAN_DIGEST_ENV: plan_digest,
+        FUNC_DIGEST_ENV: func_digest,
+        EXPECTED_SM_ENV: str(sm),
         TOOL_SHA_ENV: sha,
         "CUDA_INJECTION64_PATH": str(so.resolve()),
     }
