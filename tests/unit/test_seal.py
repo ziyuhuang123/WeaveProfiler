@@ -481,6 +481,7 @@ WRITTEN_FROM = {
     "dependencies": "names and versions of the packages the call ran with",
     "hardware": "one of three members of an enum",
     "tolerance": "two numbers out of run.json, or null",
+    "runtime_manifests": "the engine's own run names, kept paths, hashes, pids and device UUIDs",
 }
 
 

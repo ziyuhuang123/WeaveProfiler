@@ -794,6 +794,7 @@ def test_capture_data_carries_kernel_facts_only():
         "session_start_mono_ns",
         "session_start_unix_ns",
         "dispatch_ids",
+        "launch_geometry",
     ]
     assert [f.name for f in dataclasses.fields(HardwareData)] == [
         "source",

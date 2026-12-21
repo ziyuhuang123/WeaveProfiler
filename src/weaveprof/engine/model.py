@@ -134,6 +134,9 @@ class CaptureData:
     # only adopted for the launch whose identity it carries, so alignment verifies these
     # instead of trusting a time window alone. None when the collector reports no ids.
     dispatch_ids: Any = None
+    # One row per launch of `kernels`: pid, start, end, grid_x/y/z, block_x/y/z, shared.
+    # The launch shape of a recordless pass, to prove it launched what the recorded one did.
+    launch_geometry: Any = None
 
 
 @dataclass(frozen=True)
