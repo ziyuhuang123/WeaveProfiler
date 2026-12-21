@@ -12,3 +12,7 @@ any measurement.
     summary   summary.json  written by the engine: the numbers (UI 4.2)
     records   the record buffer the recorder writes on the device
 """
+
+from pathlib import Path
+
+__path__.append(str(Path(__file__).parents[1] / "engine" / "formats"))
