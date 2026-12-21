@@ -141,9 +141,10 @@ def test_p0_4_kept_evidence_that_changed_while_copying_is_refused(tmp_path: Path
 def _manifest_bundle() -> tuple[dict[str, str], list[dict]]:
     files: dict[str, str] = {}
     refs: list[dict] = []
-    for run in RUNS:
-        text = json.dumps(_manifest(run_id=run))
-        name = f"{nv.RUNTIME_PREFIX}{run}.{PID}.{UUID}.json"
+    for index, run in enumerate(RUNS, 1):
+        run_id = f"{index:016x}"
+        text = json.dumps(_manifest(run_id=run_id))
+        name = f"{nv.RUNTIME_PREFIX}{run_id}.{PID}.{UUID}.json"
         kept = f"runtime_manifests/{run}.{name}"
         files[kept] = text
         refs.append(
@@ -251,8 +252,10 @@ def test_seal_runtime_evidence_must_be_complete_and_identical(tmp_path: Path, ki
         elif kind == "shared-run-id":
             old = refs[1]["name"]
             fields = json.loads(files.pop(old))
-            fields["run_id"] = RUNS[0]
-            new = old.replace(f".{RUNS[1]}.", f".{RUNS[0]}.")
+            shared = json.loads(files[refs[0]["name"]])["run_id"]
+            previous = fields["run_id"]
+            fields["run_id"] = shared
+            new = old.replace(f".{previous}.", f".{shared}.")
             files[new] = json.dumps(fields)
             refs[1]["name"] = new
             refs[1]["sha256"] = sha256(files[new].encode())
@@ -262,6 +265,44 @@ def test_seal_runtime_evidence_must_be_complete_and_identical(tmp_path: Path, ki
     out, src, _ = _sealed_with_manifests(tmp_path, mutate=mutate, write_seal=False)
     reason = seal.seal(out, src)
     assert reason and not (out / artifacts.SEAL).exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("short-run-id", "no strict run id"),
+        ("upper-run-id", "no strict run id"),
+        ("parent-path", "canonical path"),
+        ("wrong-run", "canonical filename"),
+        ("empty-prefix", "no single filename prefix"),
+        ("mixed-prefix", "share one filename prefix"),
+    ],
+)
+def test_p0_r3_4_manifest_names_have_one_strict_canonical_binding(
+    tmp_path: Path, kind: str, message: str
+) -> None:
+    def mutate(files: dict, refs: list[dict]) -> None:
+        old = refs[1]["name"]
+        fields = json.loads(files.pop(old))
+        previous = fields["run_id"]
+        run_id = {"short-run-id": "abc", "upper-run-id": "A" * 16}.get(kind, previous)
+        fields["run_id"] = run_id
+        new = old.replace(f".{previous}.", f".{run_id}.")
+        if kind == "parent-path":
+            new = new.replace("runtime_manifests/", "runtime_manifests/../")
+        elif kind == "wrong-run":
+            new = new.replace(f"{refs[1]['run']}.", "other.", 1)
+        elif kind == "empty-prefix":
+            new = f"runtime_manifests/{Path(new).name.replace(nv.RUNTIME_PREFIX, '')}"
+        elif kind == "mixed-prefix":
+            new = new.replace(nv.RUNTIME_PREFIX, ".wp_other_runtime.")
+        files[new] = json.dumps(fields)
+        refs[1]["name"] = new
+        refs[1]["sha256"] = sha256(files[new].encode())
+
+    out, src, _ = _sealed_with_manifests(tmp_path, mutate=mutate, write_seal=False)
+    reason = seal.seal(out, src)
+    assert reason and message in reason and not (out / artifacts.SEAL).exists()
 
 
 def test_p0_r3_4_all_none_or_wrongly_typed_identity_is_never_equal(tmp_path: Path) -> None:
@@ -564,7 +605,7 @@ def test_p0_6_a_present_recording_geometry_table_may_not_fall_back_to_none(monke
     assert problems and problems[0].measured["same_ordinal"] is True
 
 
-def test_p0_6_an_untraced_recording_requires_one_exact_hardware_launch(monkeypatch) -> None:
+def test_p0_6_an_untraced_recording_requires_its_observed_launch_and_ordinal(monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline.capture, "profiled_windows", lambda data, m, pid: data.windows
     )
@@ -574,10 +615,69 @@ def test_p0_6_an_untraced_recording_requires_one_exact_hardware_launch(monkeypat
     tl = SimpleNamespace(grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=0)
     args = (({"0": _proc("u0")}, None), ({"0": _proc("u0")}, hw),
             {"0": tl}, {"0": (0, 100)}, MANGLED)
-    assert pipeline._decoupled_identity(*args, rec_windows={}) == []
+    observed = {"0": (1, 1)}
+    assert pipeline._decoupled_identity(
+        *args, rec_windows={}, recorded_launches=observed
+    ) == []
     hw.windows.append((100, 200))
-    problems = pipeline._decoupled_identity(*args, rec_windows={})
+    problems = pipeline._decoupled_identity(*args, rec_windows={}, recorded_launches=observed)
     assert problems and problems[0].measured["launches"] == {"record": 1, "hardware": 2}
+    problems = pipeline._decoupled_identity(*args, rec_windows={}, recorded_launches=None)
+    assert problems and problems[0].measured["launches"]["record"] == 0
+    assert problems[0].measured["same_ordinal"] is False
+
+
+def test_p0_6_untraced_multiple_launches_use_the_real_one_based_ordinal(monkeypatch) -> None:
+    monkeypatch.setattr(pipeline.capture, "profiled_windows", lambda data, m, pid: data.windows)
+    geo = np.repeat(_geometry((1, 1, 1), (64, 1, 1), 0), 2)
+    geo["start"], geo["end"] = [0, 100], [100, 200]
+    hw = SimpleNamespace(launch_geometry=geo, windows=[(0, 100), (100, 200)])
+    tl = SimpleNamespace(grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=0)
+    args = (({"0": _proc("u0")}, None), ({"0": _proc("u0")}, hw),
+            {"0": tl}, {"0": (100, 200)}, MANGLED)
+    assert pipeline._decoupled_identity(
+        *args, rec_windows={}, recorded_launches={"0": (2, 2)}
+    ) == []
+    for observed in ({"0": (2, 1)}, {"0": (1, 1)}, {"0": (2, 3)}):
+        problems = pipeline._decoupled_identity(
+            *args, rec_windows={}, recorded_launches=observed
+        )
+        assert problems and problems[0].measured["same_ordinal"] is False
+
+
+def test_p0_6_decoupled_hardware_reads_launch_observations_from_records_and_manifest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    call = _call(tmp_path)
+    rec = _proc("u0")
+    rec.directory = tmp_path / "rec"
+    rec.directory.mkdir()
+    final = SimpleNamespace(segment_log2=3, n_segments=2)
+    raw = np.zeros(records.buffer_bytes(3, 2), dtype=np.uint8)
+    raw[:2 * 16 << 3].view("<u4").reshape(2, -1)[:, 2] = (2, 1)
+    (rec.directory / pipeline.RECORDS).write_bytes(raw.tobytes())
+    manifest = VerifiedManifest("m", "sha256:" + "0" * 64, PID, "u0", {"launch_ordinal": 2})
+    call.runtime_evidence["run6-record"] = RuntimeEvidence(tmp_path, (manifest,))
+    hw_run = ({"a": _proc("u0")}, SimpleNamespace())
+    monkeypatch.setattr(call, "_run", lambda *a, **k: hw_run)
+    monkeypatch.setattr(pipeline, "vendor_of", lambda _: SimpleNamespace(runonce_backend=None))
+    monkeypatch.setattr(pipeline, "_resolve_recorded_windows", lambda *a, **k: {"0": (100, 200)})
+    monkeypatch.setattr(pipeline, "_workload_problems", lambda *a: [])
+    monkeypatch.setattr(call, "_hardware", lambda *a, **k: {})
+    monkeypatch.setattr(call, "_power", lambda *a, **k: ({}, {}, None))
+    seen = {}
+
+    def identity(*args, **kwargs):
+        seen.update(kwargs["recorded_launches"])
+        return []
+
+    monkeypatch.setattr(pipeline, "_decoupled_identity", identity)
+    call._decoupled_hardware(
+        None, None, None, ({"0": _proc("u0")}, None), ({"0": rec}, None), final,
+        {"0": object()}, MANGLED, None, traced=False, marked_calls=1,
+        recorded_offset=None, mode=HardwareMode.OFF, recorded_windows={},
+    )
+    assert seen == {"0": (2, 2)}
 
 
 # --- P1-1: decoupled alignment keeps the joint tolerance, never "ok", never stretches -------
