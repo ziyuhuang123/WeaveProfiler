@@ -302,3 +302,54 @@ def test_p1_5_the_host_ordinals_restart_when_the_helper_clears_the_buffer():
 ])
 def test_the_constants_keep_every_numeric_guard_of_the_layout(guard):
     assert guard in HOST
+
+
+def test_p0_n2_a_partial_predicated_exit_never_closes_the_warp():
+    """Audit P0-N2: with only some lanes taking a predicated EXIT, closing the whole warp
+    dropped every later probe of the surviving lanes and truncated the timeline."""
+    body = DEVICE.split("void wp_sass_close(")[1].split("\n}")[0]
+    guard = next(ln.strip() for ln in body.splitlines() if "return;" in ln and "lanes" in ln)
+    assert "lanes != active" in guard
+    assert body.index("lanes != active") < body.index("h[0] = WP_STATE_CLOSED")
+    # A surviving lane's probe is NOT restricted to all-active: it still records.
+    probe = DEVICE.split("void wp_sass_probe(")[1].split("\n}")[0]
+    assert "lanes != active" not in probe
+
+
+def test_p0_1_every_launch_rechecks_the_allocation_even_when_already_installed():
+    """Audit P0-1: a g_done hit skipped alloc_ok, so an unmapped-and-remapped buffer kept
+    being written as if it were still the mapping the helper described."""
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    assert "} else if (!alloc_ok(dev)) {" in event
+    branch = event.split("} else if (!alloc_ok(dev)) {")[1].split("\n    }")[0]
+    assert "nvbit_enable_instrumented(ctx, f, false)" in branch
+    assert "g_done[ctx].erase(f);" in branch and "return;" in branch
+    assert event.index("} else if (!alloc_ok(dev))") < event.index("const uint64_t ordinal")
+
+
+def test_p0_2_ordinals_reset_only_after_a_successful_memset_and_owner_is_read_atomically():
+    """Audit P0-2: any memset targeting WP_BASE reset ordinals before the call succeeded,
+    and owner mixed an atomicCAS write with a plain read."""
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    memset = event.split("API_CUDA_cuMemsetD8_v2 ||")[1].split("\n    }")[0]
+    assert "is_exit && (!status || *status == CUDA_SUCCESS)" in memset
+    assert "!is_exit &&" not in event
+    assert "atomicAdd((unsigned long long*)(info + WP_INFO_OWNER_), 0ull)" in DEVICE
+    assert "*reinterpret_cast<uint64_t*>(info + WP_INFO_OWNER_)" not in DEVICE
+
+
+def test_p1_4_the_segment_index_and_the_probe_slot_bound_are_explicit():
+    """Audit P1-4: `cta * w` in 32 bits wraps on a large grid, and the probe cursor had no
+    independent in-segment upper bound beside the byte-offset check."""
+    assert "return (uint64_t)cta * (uint64_t)w + (uint64_t)(tid >> 5);" in DEVICE
+    assert "if (seg >= (uint64_t)n_seg)" in DEVICE
+    probe = DEVICE.split("void wp_sass_probe(")[1].split("\n}")[0]
+    assert "idx + 1u >= (1u << log2)" in probe
+
+
+def test_p1_5_unload_invalidates_the_contexts_install_state_and_ordinals():
+    """Audit P1-5: a reused CUfunction handle after module/library unload must re-verify."""
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    unload = event.split("API_CUDA_cuCtxDestroy_v2")[1].split("\n    }")[0]
+    assert "is_exit && (!status || *status == CUDA_SUCCESS)" in unload
+    assert "reset_ordinals(ctx); g_done.erase(ctx);" in unload
