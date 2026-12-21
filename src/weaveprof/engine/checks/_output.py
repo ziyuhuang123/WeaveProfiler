@@ -11,28 +11,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from weaveprof.checks._output_arrays import _TORCH as _TORCH
-
-# Re-exported so every existing `module.<name>` reference keeps working.
-from weaveprof.checks._output_arrays import _Array as _Array
-from weaveprof.checks._output_arrays import _dtype_of as _dtype_of
-from weaveprof.checks._output_arrays import _index as _index
-from weaveprof.checks._output_arrays import _is_nonzero as _is_nonzero
-from weaveprof.checks._output_arrays import _is_numeric_dtype as _is_numeric_dtype
-from weaveprof.checks._output_arrays import _larger as _larger
-from weaveprof.checks._output_arrays import _load as _load
-from weaveprof.checks._output_arrays import _load_once as _load_once
-from weaveprof.checks._output_arrays import _number as _number
-from weaveprof.checks._output_arrays import _Saved as _Saved
-from weaveprof.checks._output_arrays import _saved as _saved
-from weaveprof.checks._output_arrays import _Stats as _Stats
-from weaveprof.checks._output_arrays import _storage_itemsize as _storage_itemsize
-from weaveprof.checks._output_arrays import _values as _values
-from weaveprof.checks._output_compare import _degenerate_kind as _degenerate_kind
-from weaveprof.checks._output_compare import _difference as _difference
-from weaveprof.checks._output_compare import _float_near as _float_near
-from weaveprof.checks._output_compare import _int64_difference as _int64_difference
-from weaveprof.checks._output_compare import _size_mismatch as _size_mismatch
 from weaveprof.engine.checks._common import (
     CheckResult,
     Evidence,
@@ -43,8 +21,30 @@ from weaveprof.engine.checks._common import (
     _Found,
     _problem,
 )
-from weaveprof.formats.run import Tolerance
-from weaveprof.formats.vocab import Action, Check
+from weaveprof.engine.checks._output_arrays import _TORCH as _TORCH
+
+# Re-exported so every existing `module.<name>` reference keeps working.
+from weaveprof.engine.checks._output_arrays import _Array as _Array
+from weaveprof.engine.checks._output_arrays import _dtype_of as _dtype_of
+from weaveprof.engine.checks._output_arrays import _index as _index
+from weaveprof.engine.checks._output_arrays import _is_nonzero as _is_nonzero
+from weaveprof.engine.checks._output_arrays import _is_numeric_dtype as _is_numeric_dtype
+from weaveprof.engine.checks._output_arrays import _larger as _larger
+from weaveprof.engine.checks._output_arrays import _load as _load
+from weaveprof.engine.checks._output_arrays import _load_once as _load_once
+from weaveprof.engine.checks._output_arrays import _number as _number
+from weaveprof.engine.checks._output_arrays import _Saved as _Saved
+from weaveprof.engine.checks._output_arrays import _saved as _saved
+from weaveprof.engine.checks._output_arrays import _Stats as _Stats
+from weaveprof.engine.checks._output_arrays import _storage_itemsize as _storage_itemsize
+from weaveprof.engine.checks._output_arrays import _values as _values
+from weaveprof.engine.checks._output_compare import _degenerate_kind as _degenerate_kind
+from weaveprof.engine.checks._output_compare import _difference as _difference
+from weaveprof.engine.checks._output_compare import _float_near as _float_near
+from weaveprof.engine.checks._output_compare import _int64_difference as _int64_difference
+from weaveprof.engine.checks._output_compare import _size_mismatch as _size_mismatch
+from weaveprof.engine.formats.run import Tolerance
+from weaveprof.engine.formats.vocab import Action, Check
 
 
 @_blocking

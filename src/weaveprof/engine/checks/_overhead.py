@@ -17,8 +17,8 @@ from weaveprof.engine.checks._common import (
     _loops,
     _problem,
 )
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.model import Timeline
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.model import Timeline
 
 LIMIT_PCT = 10.0  # how far the kernel's time may move either way (Spec 4.4)
 # How far the original's two runs may differ before nothing is judged: half the limit,

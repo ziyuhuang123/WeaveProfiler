@@ -27,9 +27,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from weaveprof.engine.checks._common import Evidence, _executions
-from weaveprof.formats.records import TAG_END
-from weaveprof.frontends.base import SiteKind
-from weaveprof.model import Op, Timeline
+from weaveprof.engine.formats.records import TAG_END
+from weaveprof.engine.frontends.base import SiteKind
+from weaveprof.engine.model import Op, Timeline
 
 # The probes that open a span: an instruction of one of these runs inside the span it
 # opens, while an end probe's (and an issue's, which opens nothing) runs outside it.
