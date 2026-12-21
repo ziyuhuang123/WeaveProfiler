@@ -11,8 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.model import (
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.model import (
     CROSS_WARP_JITTER_NS,
     Timeline,
     async_pair_causal,

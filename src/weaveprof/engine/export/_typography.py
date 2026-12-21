@@ -13,14 +13,14 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.export import warp_roles_of
-from weaveprof.export._async import (
+from weaveprof.engine.export import warp_roles_of
+from weaveprof.engine.export._async import (
     AsyncStrip,
     _async_wait_ops_by_warp,
     _is_explicit_idle,
 )
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.model import (
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.model import (
     Timeline,
 )
 

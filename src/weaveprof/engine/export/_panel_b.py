@@ -17,11 +17,11 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.export._async import (
+from weaveprof.engine.export._async import (
     AsyncStrip,
     _merged_intervals_us,
 )
-from weaveprof.export._colors import (
+from weaveprof.engine.export._colors import (
     PANEL_B_UNOBSERVED_RGB,
     PANEL_B_WAIT_RGB,
     ZOOM_ACCENT,
@@ -29,13 +29,13 @@ from weaveprof.export._colors import (
     _hex_to_rgb_u8,
     _region_family,
 )
-from weaveprof.export._typography import (
+from weaveprof.engine.export._typography import (
     LEGEND_FILTER_MIN_REGIONS,
     _format_duration_us,
     _nice_sm_tick_step,
 )
-from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
-from weaveprof.model import (
+from weaveprof.engine.formats.probe import ProbeSpec, expand_warp_roles
+from weaveprof.engine.model import (
     CaptureData,
     Timeline,
 )

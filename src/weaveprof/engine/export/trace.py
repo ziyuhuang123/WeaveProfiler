@@ -43,9 +43,9 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.export import Selection, cta_spans, warp_roles_by_cta
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.model import CaptureData, Timeline
+from weaveprof.engine.export import Selection, cta_spans, warp_roles_by_cta
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.model import CaptureData, Timeline
 
 BUDGET = 5_000_000  # warp-detail slices, all GPUs together (UI 4.5)
 # Every packet of one writer carries the same sequence id; Perfetto orders a sequence's

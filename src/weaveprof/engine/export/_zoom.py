@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof.export._async import (
+from weaveprof.engine.export._async import (
     _analyze_async_ops,
     _AsyncAnalysis,
     _dedup_times,
@@ -21,7 +21,7 @@ from weaveprof.export._async import (
     _merged_intervals_us,
     _reconstruct_async_strips,
 )
-from weaveprof.export._colors import (
+from weaveprof.engine.export._colors import (
     ASYNC_PIN_COLOR,
     ASYNC_RAIL_BG,
     ASYNC_RAIL_EDGE,
@@ -30,7 +30,7 @@ from weaveprof.export._colors import (
     _depth_color,
     _hex_to_rgb_u8,
 )
-from weaveprof.export._panel_b import (
+from weaveprof.engine.export._panel_b import (
     PANEL_C_DENSE_BINS,
     PANEL_C_DENSE_MAX_MED_PX,
     PANEL_C_DENSE_MIN_BARS,
@@ -45,7 +45,7 @@ from weaveprof.export._panel_b import (
     _places,
     _ribbon_target_height_px,
 )
-from weaveprof.export._typography import (
+from weaveprof.engine.export._typography import (
     _build_warp_rows,
     _format_binned_row_ranges,
     _format_duration_us,
@@ -53,8 +53,8 @@ from weaveprof.export._typography import (
     _median_gap_px,
     _select_warp_yticks,
 )
-from weaveprof.formats.probe import ProbeSpec, expand_warp_roles
-from weaveprof.model import (
+from weaveprof.engine.formats.probe import ProbeSpec, expand_warp_roles
+from weaveprof.engine.model import (
     Timeline,
 )
 
