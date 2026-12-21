@@ -10,11 +10,11 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import DATA
-from weaveprof import inject
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.vocab import Action, Check
+from weaveprof.engine import inject
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.vocab import Action, Check
 
 CASES = DATA / "inject_scope"
 HASH = "sha256:" + "0" * 64

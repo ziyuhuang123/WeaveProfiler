@@ -12,9 +12,9 @@ import os
 import pytest
 
 from tests.conftest import DATA
-from weaveprof.formats import probe
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import Action, Check
+from weaveprof.engine.formats import probe
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.vocab import Action, Check
 
 KERNELS = DATA / "kernels"
 V6 = json.loads((DATA / "examples" / "02-gemm-v6" / "probe.json").read_text())

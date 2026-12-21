@@ -23,11 +23,11 @@ import pytest
 
 from tests.unit.test_pipeline import _make_hw_capture
 from tests.unit.test_pipeline import call as _given_call
-from weaveprof import checks, pipeline
-from weaveprof.export import figure
-from weaveprof.formats.vocab import Check, ExitCode, HardwareMode
-from weaveprof.model import PowerData
-from weaveprof.platforms.base import HardwareCurve
+from weaveprof.backends.base import HardwareCurve
+from weaveprof.engine import checks, pipeline
+from weaveprof.engine.export import figure
+from weaveprof.engine.formats.vocab import Check, ExitCode, HardwareMode
+from weaveprof.engine.model import PowerData
 
 # Re-register test_pipeline's stand-in program fixture here under its own name. Its
 # module's autouse board-power stand-in deliberately does not apply to these tests:

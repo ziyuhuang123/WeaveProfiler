@@ -3,8 +3,8 @@
 import pytest
 
 from tests.conftest import DATA
-from weaveprof.formats import run
-from weaveprof.formats.feedback import Rejected
+from weaveprof.engine.formats import run
+from weaveprof.engine.formats.feedback import Rejected
 
 
 def test_examples_load(example_dir):

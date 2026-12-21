@@ -9,7 +9,7 @@ import pytest
 
 from tests.unit.test_runonce import FakeCore
 from weaveprof import runonce
-from weaveprof.formats import records
+from weaveprof.engine.formats import records
 from weaveprof.runonce import RunOnceError
 
 _FAKE_HIP_HEADER = """\
