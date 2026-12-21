@@ -1,9 +1,22 @@
-"""Commented SASS probe header for offline `.sass` instrumentation diffs (L5 in-kernel layer)."""
+"""The NVBit SASS runtime recorder asset (L5 in-kernel layer).
 
+Responsible for: the recorder source the runtime builder compiles, and the commented
+banner the offline `.sass` diff shows. Not responsible for: building it (the frontend's
+runtime helper) or for what the records mean (formats.records, decode).
+"""
+
+from importlib import resources
+
+TOOL = "wp_nvbit_tool.cu"
 _HEADER = (
     "// WeaveProfiler SASS offline probe plan header (plan / plan --diff).\n"
-    "// Verified runtime profile sealing requires an auditable post-instrumentation binary."
+    "// Runtime injection compiles wp_nvbit_tool.cu against the NVBit core library."
 )
+
+
+def source() -> str:
+    """The recorder itself: one CUDA translation unit, device half and host half."""
+    return resources.files(__package__).joinpath(TOOL).read_text(encoding="utf-8")
 
 
 def banner(

@@ -84,6 +84,7 @@ static int fail(CUresult code, const char* format, ...) {
 const char* wp_error(void) { return g_error; }
 
 unsigned long long wp_base(void) { return WP_BASE; }
+unsigned long long wp_mapped_size(void) { return (unsigned long long)g_size; }
 
 /* Open the driver and make sure a context is current; say which device it is on.
  * With no context yet (torch not initialised), the first device's primary
