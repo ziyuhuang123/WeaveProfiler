@@ -45,7 +45,7 @@ You do not need to memorize CLI flags or hand-craft configuration files first. S
 
 Run `weaveprof doctor` to check devices and tools. The model describes probes in `probe.json`. The project supplies build and run commands in `run.json`. Preview changes with `weaveprof plan --diff`. The engine instruments an isolated copy, runs six passes, checks outputs, aligns samples and renders the report. The `.sass` frontend supports offline planning. A run without a verifiable instrumented binary cannot produce a sealed report.
 
-To add a model to an existing backend, start with the [MI308X](src/weaveprof/backends/amd/mi308x.json) or [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) description and test your JSON via `WEAVEPROF_PLATFORM_FILE`. For a new vendor, implement [Vendor](src/weaveprof/backends/base.py) and register it in [VENDORS](src/weaveprof/backends/__init__.py). Extend `frontends/`, `recorders/` or `runonce/` when the source language or recording mechanism requires it.
+To add a model to an existing backend, start with the [MI308X](src/weaveprof/backends/amd/mi308x.json) or [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) description and test your JSON via `WEAVEPROF_PLATFORM_FILE`. For a new vendor, implement [Vendor](src/weaveprof/backends/base.py) and register it in [VENDORS](src/weaveprof/backends/__init__.py). Extend `engine/frontends/`, `backends/runtimes/` or `runonce.py` when the source language or recording mechanism requires it.
 
 ## 🔍 Real Open-Source Kernel Results (Read All 4 Panels in 30 Seconds)
 
@@ -100,13 +100,13 @@ All four figures below were produced directly by WeaveProfiler on real GPUs (sin
 
 | Layer | Role | Modules / Directories | Responsibility |
 |---|---|---|---|
-| **L1 Access** | User & agent interface | `cli.py`, `mcp_server.py`, `install/` | CLI commands, MCP tools, and bundled skill — argument parsing and delivery only, zero profiling logic |
-| **L2 Orchestration** | End-to-end controller | `pipeline.py`, `doctor.py` | Sequences isolated builds, A/B runs, validation, plotting, and sealing; read-only machine inspection (zero `sudo`) |
-| **L3 Capabilities** | 7 isolated stations | `inject`, `runner`, `capture`, `decode`, `checks/`, `export/`, `seal` | AST injection, isolated build/run, hardware capture, decoding, 5 checks, figure/Perfetto export, sealing — **no cross-imports** |
-| **L4 Descriptions** | Schemas & adapters | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | Shared data schemas isolating GPU models, kernel languages, and AI coding host specifics from the core engine |
-| **L5 In-Kernel** | Minimal GPU runtime | `recorders/`, `runonce/` | Zero-dependency GPU timer macros and fixed-address buffer mapping that keep kernel signatures untouched |
+| **L1 Access** | User & agent interface | `integrations/{cli.py,mcp_server.py,install/}` | CLI commands, MCP tools, and bundled skill — argument parsing and delivery only, zero profiling logic |
+| **L2 Orchestration** | End-to-end controller | `engine/{pipeline.py,doctor.py}` | Sequences isolated builds, A/B runs, validation, plotting, and sealing; read-only machine inspection (zero `sudo`) |
+| **L3 Capabilities** | 7 isolated stations | `engine/{inject,runner,capture,decode,checks,export,seal}` | AST injection, isolated build/run, hardware capture, decoding, 5 checks, figure/Perfetto export, sealing — **no cross-imports** |
+| **L4 Descriptions** | Schemas & adapters | `engine/formats/`, `engine/model.py`, `engine/frontends/`, `backends/`, `integrations/hosts/` | Shared data schemas isolating GPU models, kernel languages, and AI coding host specifics from the core engine |
+| **L5 In-Kernel** | Minimal GPU runtime | `backends/runtimes/`, `runonce.py` | Zero-dependency GPU timer macros and fixed-address buffer mapping that keep kernel signatures untouched |
 
-**Clean boundary & easy extension**: Everything that varies across users or clusters (remote access, package installs, GPU selection, device locking, `sudo` policy) stays with the user and their agent; only the invariant scientific profiling core lives in WeaveProfiler. Code follows top-down layering (no upward dependencies, and L3's 7 capability modules never import each other, enforced mechanically by `tests/unit/test_layering.py`). Supporting a new GPU architecture touches only `platforms/`, a new kernel language (e.g., Triton or HIP) touches `frontends/` + `recorders/`, and a new AI coding host touches only `hosts/` — with zero edits to L1–L3.
+Three directories group tools, the fixed engine and device code. The five dependency layers are checked by `tests/unit/test_layering.py`. See [layout and hardware setup](docs/architecture.md).
 
 ---
 

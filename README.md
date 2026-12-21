@@ -45,7 +45,7 @@
 
 先运行 `weaveprof doctor` 检查设备和工具。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐与绘图。`.sass` 支持离线规划。无法核验插桩后二进制的运行不会生成已签封报告。
 
-同一后端的新型号可参照 [MI308X](src/weaveprof/backends/amd/mi308x.json) 和 [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) 添加配置，先用 `WEAVEPROF_PLATFORM_FILE` 指定本地 JSON 验证。新厂商需实现 [Vendor 接口](src/weaveprof/backends/base.py) 并在 [VENDORS](src/weaveprof/backends/__init__.py) 注册。如果源语言或设备记录方式变化，再扩展 `frontends/`、`recorders/` 或 `runonce/`。
+同一后端的新型号可参照 [MI308X](src/weaveprof/backends/amd/mi308x.json) 和 [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) 添加配置，先用 `WEAVEPROF_PLATFORM_FILE` 指定本地 JSON 验证。新厂商需实现 [Vendor 接口](src/weaveprof/backends/base.py) 并在 [VENDORS](src/weaveprof/backends/__init__.py) 注册。如果源语言或设备记录方式变化，再扩展 `engine/frontends/`、`backends/runtimes/` 或 `runonce.py`。
 
 ## 🔍 真实开源算子效果图（30 秒看懂这 4 个面板）
 
@@ -100,13 +100,13 @@
 
 | 层级 | 通俗角色 | 目录 / 模块 | 一句话职责 |
 |---|---|---|---|
-| **L1 入口层** | 对外窗口（Access） | `cli.py`, `mcp_server.py`, `install/` | 提供 CLI、MCP 工具与内置 Skill，只管收发参数与结果，不含剖析逻辑 |
-| **L2 编排层** | 总控调度（Orchestration） | `pipeline.py`, `doctor.py` | 串联隔离构建、对照实测、质检出图与封签；只读体检机器环境（永不提权） |
-| **L3 能力层** | 7 个独立工位（Capabilities） | `inject`, `runner`, `capture`, `decode`, `checks/`, `export/`, `seal` | 插桩、构建运行、硬件采集、解码、质检、出图/Perfetto 与封签，**彼此严禁互调** |
-| **L4 适配层** | 硬件/语言/宿主协议（Descriptions） | `formats/`, `model.py`, `frontends/`, `platforms/`, `hosts/` | 统一数据协议，把显卡差异、算子语言与 AI 助手配置全部隔离在此层 |
-| **L5 核内层** | 极简计时器（In-Kernel） | `recorders/`, `runonce/` | 零外部依赖的 GPU 核内计时宏与隐形缓冲映射，不改动被测 Kernel 签名 |
+| **L1 入口层** | 对外窗口（Access） | `integrations/{cli.py,mcp_server.py,install/}` | 提供 CLI、MCP 工具与内置 Skill，只管收发参数与结果，不含剖析逻辑 |
+| **L2 编排层** | 总控调度（Orchestration） | `engine/{pipeline.py,doctor.py}` | 串联隔离构建、对照实测、质检出图与封签；只读体检机器环境（永不提权） |
+| **L3 能力层** | 7 个独立工位（Capabilities） | `engine/{inject,runner,capture,decode,checks,export,seal}` | 插桩、构建运行、硬件采集、解码、质检、出图/Perfetto 与封签，**彼此严禁互调** |
+| **L4 适配层** | 硬件/语言/宿主协议（Descriptions） | `engine/formats/`, `engine/model.py`, `engine/frontends/`, `backends/`, `integrations/hosts/` | 统一数据协议，把显卡差异、算子语言与 AI 助手配置全部隔离在此层 |
+| **L5 核内层** | 极简计时器（In-Kernel） | `backends/runtimes/`, `runonce.py` | 零外部依赖的 GPU 核内计时宏与隐形缓冲映射，不改动被测 Kernel 签名 |
 
-**清晰边界与高可扩展性**：所有会随用户或集群变化的流程（远端登录、装包、选卡、作业队列加锁、是否授权 `sudo`）交还给用户与 AI 助手；只有不变的剖析与校验核心留在引擎。代码采用自顶向下分层（禁止向上依赖，且 L3 七大能力模块严禁互相导入，由 `tests/unit/test_layering.py` 自动守护）。新增显卡架构只需扩展 `platforms/`，新增算子语言（如 Triton / HIP）只需扩展 `frontends/` + `recorders/`，新增 AI 助手只需扩展 `hosts/` —— 核心 3 层零改动。
+源代码按工具、固定引擎、硬件分成三个目录，五层依赖规则由 `tests/unit/test_layering.py` 检查。详见[目录结构和新增硬件步骤](docs/architecture.md)。
 
 ---
 
