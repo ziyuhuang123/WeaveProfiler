@@ -82,35 +82,48 @@ __device__ __forceinline__ bool wp_seg_ok(uint64_t seg, uint32_t n_seg, uint32_t
     if (seg >= (uint64_t)n_seg) { atomicOr(wp_info(n_seg, cfg) + WP_INFO_FLAGS_, WP_FLAG_OVERFLOW); return false; }
     return true;
 }
+// The host writes the launch token into this per-context allocation on the launch stream.
+// An atomic zero-add reads through L2, never a stale launch constant or read-only L1 copy.
+__device__ __forceinline__ uint64_t wp_read_token(uint64_t state_ptr) {
+    if (!state_ptr) return 0ull;
+    return (uint64_t)atomicAdd(reinterpret_cast<unsigned long long*>(state_ptr), 0ull);
+}
 // The lowest lane still executing records: under a predicated EXIT lane 0 may leave first.
-extern "C" __device__ __noinline__ void wp_sass_open(uint64_t token, uint32_t n_seg, uint32_t cfg, uint64_t live_ptr) {
+extern "C" __device__ __noinline__ void wp_sass_open(uint64_t state_ptr, uint32_t n_seg, uint32_t cfg) {
     uint32_t active = __activemask();
-    if (wp_lane() != (uint32_t)(__ffs((int)active) - 1)) return;
-    const uint64_t seg = wp_seg(cfg); if (!wp_seg_ok(seg, n_seg, cfg)) return;
-    uint32_t* info = wp_info(n_seg, cfg); uint32_t* h = wp_hdr(seg, cfg);
-    wp_sat_add(h + 2, 1u, info + WP_INFO_FLAGS_);
-    if (token == 0ull || !wp_claim(n_seg, cfg, token)) return;
-    const uint32_t w = (blockDim.x * blockDim.y * blockDim.z + 31u) >> 5;
-    if (!(cfg & 1u) && (w != ((cfg >> 6) & 127u) || (uint64_t)gridDim.x * gridDim.y * gridDim.z * w > n_seg)) {
-        atomicOr(info + WP_INFO_FLAGS_, WP_FLAG_OVERFLOW); return;
+    const uint32_t leader = (uint32_t)(__ffs((int)active) - 1);
+    if (wp_lane() == leader) {
+        const uint64_t token = wp_read_token(state_ptr);
+        uint32_t* live = state_ptr ? reinterpret_cast<uint32_t*>(state_ptr + 8ull) : nullptr;
+        const uint64_t seg = wp_seg(cfg); if (!wp_seg_ok(seg, n_seg, cfg)) goto done;
+        uint32_t* info = wp_info(n_seg, cfg); uint32_t* h = wp_hdr(seg, cfg);
+        wp_sat_add(h + 2, 1u, info + WP_INFO_FLAGS_);
+        if (token == 0ull || !wp_claim(n_seg, cfg, token)) goto done;
+        const uint32_t w = (blockDim.x * blockDim.y * blockDim.z + 31u) >> 5;
+        if (!(cfg & 1u) && (w != ((cfg >> 6) & 127u) || (uint64_t)gridDim.x * gridDim.y * gridDim.z * w > n_seg)) {
+            atomicOr(info + WP_INFO_FLAGS_, WP_FLAG_OVERFLOW); goto done;
+        }
+        if (!live) { atomicOr(info + WP_INFO_FLAGS_, WP_FLAG_OVERFLOW); goto done; }
+        if ((atomicAdd(h, 0u) & WP_STATE_OPEN) != 0u) { atomicOr(h, WP_FLAG_UNWRAPPED); goto done; }
+        atomicExch(live + seg, active);
+        if (seg == 0u) {
+            uint32_t dyn = 0u; asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(dyn));
+            info[0] = gridDim.x; info[1] = gridDim.y; info[2] = gridDim.z; info[3] = blockDim.x; info[4] = blockDim.y; info[5] = blockDim.z; info[6] = dyn;
+        }
+        const uint32_t co = cfg & 1u, log2 = (cfg >> 1) & 31u; h[3] = 0u;
+        if (!co) wp_anchor(((uint64_t)seg << log2) | 1u, WP_TAG_OPEN, n_seg, cfg);
+        atomicExch(h + 1, 3u); __threadfence(); atomicOr(h, WP_STATE_OPEN);
     }
-    if (!live_ptr) { atomicOr(info + WP_INFO_FLAGS_, WP_FLAG_OVERFLOW); return; }
-    if ((atomicAdd(h, 0u) & WP_STATE_OPEN) != 0u) { atomicOr(h, WP_FLAG_UNWRAPPED); return; }
-    atomicExch(reinterpret_cast<uint32_t*>(live_ptr) + seg, active);
-    if (seg == 0u) {
-        uint32_t dyn = 0u; asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(dyn));
-        info[0] = gridDim.x; info[1] = gridDim.y; info[2] = gridDim.z; info[3] = blockDim.x; info[4] = blockDim.y; info[5] = blockDim.z; info[6] = dyn;
-    }
-    const uint32_t co = cfg & 1u, log2 = (cfg >> 1) & 31u; h[3] = 0u;
-    if (!co) wp_anchor(((uint64_t)seg << log2) | 1u, WP_TAG_OPEN, n_seg, cfg);
-    atomicExch(h + 1, 3u); __threadfence(); atomicOr(h, WP_STATE_OPEN);
+done:
+    __syncwarp(active);
 }
 // A guarded site elects the lowest lane whose predicate HOLDS, not the lowest active lane:
 // lane 0 may be the one the guard excludes. The ballot precedes every return, so its mask
 // is the whole warp.
-extern "C" __device__ __noinline__ void wp_sass_probe(int pred, uint32_t tag, uint64_t token, uint32_t n_seg, uint32_t cfg) {
+extern "C" __device__ __noinline__ void wp_sass_probe(int pred, uint32_t tag, uint64_t state_ptr, uint32_t n_seg, uint32_t cfg) {
     uint32_t active = __activemask(); uint32_t lanes = __ballot_sync(active, pred != 0);
     if (!lanes || wp_lane() != (uint32_t)(__ffs((int)lanes) - 1)) return;
+    const uint64_t token = wp_read_token(state_ptr);
     const uint64_t seg = wp_seg(cfg); if (!wp_seg_ok(seg, n_seg, cfg)) return;
     uint32_t* info = wp_info(n_seg, cfg); uint32_t* h = wp_hdr(seg, cfg);
     if (!wp_owned(h, n_seg, cfg, token) ||
@@ -127,14 +140,15 @@ extern "C" __device__ __noinline__ void wp_sass_probe(int pred, uint32_t tag, ui
 }
 // A partial predicated EXIT leaves lanes alive: closing the warp here would drop their later
 // probes. Only the last surviving batch closes; a segment left open is refused, not truncated.
-extern "C" __device__ __noinline__ void wp_sass_close(uint64_t token, int pred, uint32_t n_seg, uint32_t cfg, uint64_t live_ptr) {
+extern "C" __device__ __noinline__ void wp_sass_close(uint64_t state_ptr, int pred, uint32_t n_seg, uint32_t cfg) {
     uint32_t active = __activemask(); uint32_t lanes = __ballot_sync(active, pred != 0);
     if (!lanes || wp_lane() != (uint32_t)(__ffs((int)lanes) - 1)) return;
+    const uint64_t token = wp_read_token(state_ptr);
+    uint32_t* live = state_ptr ? reinterpret_cast<uint32_t*>(state_ptr + 8ull) : nullptr;
     const uint64_t seg = wp_seg(cfg); if (!wp_seg_ok(seg, n_seg, cfg)) return;
     uint32_t* info = wp_info(n_seg, cfg); uint32_t* h = wp_hdr(seg, cfg);
     if (!wp_owned(h, n_seg, cfg, token) ||
         (atomicAdd(h, 0u) & (WP_STATE_OPEN | WP_FLAG_UNWRAPPED)) != WP_STATE_OPEN) return;
-    uint32_t* live = reinterpret_cast<uint32_t*>(live_ptr);
     if (!live) { atomicOr(info + WP_INFO_FLAGS_, WP_FLAG_OVERFLOW); return; }
     uint32_t prev = atomicAnd(live + seg, ~lanes);
     if ((prev & ~lanes) != 0u) return;
@@ -183,8 +197,14 @@ struct PendingLaunch {
 std::map<FuncKey, uint64_t> g_ord;
 std::map<CUcontext, std::set<CUfunction>> g_done;
 std::map<FuncKey, Pending> g_pending;
+std::map<FuncKey, CUmodule> g_mod;
 std::map<CUcontext, CUdeviceptr> g_live;
+std::map<CUcontext, CUstream> g_last_stream;
+std::map<CUcontext, bool> g_has_stream;
 std::map<CUcontext, uint64_t> g_clear_seq;
+std::map<CUcontext, std::vector<uint64_t>> g_commit_seqs;
+std::map<CUcontext, std::set<std::string>> g_ctx_dsts;
+std::set<FuncKey> g_inflight, g_tainted;
 thread_local PendingLaunch g_launch_pending;
 uint64_t g_seq = 0;
 uint32_t shift_of(uint32_t cfg) { return (cfg & 1u) ? 4u : (((cfg >> 1) & 31u) + 4u); }
@@ -227,6 +247,7 @@ struct Sha256 {
     }
 };
 long long branch_target(Instr* ins) {
+    if (ins->hasPred() && ins->isPredNeg() && ins->getPredNum() == 7) return -1;
     std::string mn = ins->getOpcodeShort(), sass = ins->getSass(); size_t at = sass.find("0x");
     if ((mn != "BRA" && mn != "JMP") || at == std::string::npos) return -1;
     return (long long)strtoll(sass.c_str() + at, nullptr, 16);
@@ -344,7 +365,7 @@ std::string loops_json(const std::vector<Instr*>& v) {
 }
 void add_consts(Instr* ins) { for (uint32_t v : {g_nseg, g_cfg}) nvbit_add_call_arg_const_val32(ins, v); }
 // Identity checks, then installation, then the manifest. False unless the plan matches.
-bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name) {
+bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name, CUstream stream) {
     size_t need = 0;
     for (const auto& r : g_rules) if (r.func == name) ++need;
     if (!need || !alloc_ok(dev)) return false;
@@ -377,27 +398,26 @@ bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name)
     const std::string oc = counts_json(pre, &ostl, &oldl);
     if (!g_live[ctx]) {
         CUdeviceptr live = 0;
-        if (cuMemAlloc_v2(&live, g_nseg * sizeof(uint32_t)) != CUDA_SUCCESS) return false;
-        if (cuMemsetD32(live, 0, g_nseg) != CUDA_SUCCESS) { cuMemFree(live); return false; }
+        const size_t bytes = (2ull + (uint64_t)g_nseg) * sizeof(uint32_t);
+        if (cuMemAlloc_v2(&live, bytes) != CUDA_SUCCESS) return false;
+        if (cuMemsetD8Async(live, 0, bytes, stream) != CUDA_SUCCESS) { cuMemFree(live); return false; }
         g_live[ctx] = live;
     }
-    const uint64_t live = (uint64_t)g_live[ctx];
+    const uint64_t state = (uint64_t)g_live[ctx];
     nvbit_insert_call(pre.front(), "wp_sass_open", IPOINT_BEFORE); ++inserted_open;
-    nvbit_add_call_arg_launch_val64(pre.front(), 0); add_consts(pre.front());
-    nvbit_add_call_arg_const_val64(pre.front(), live);
+    nvbit_add_call_arg_const_val64(pre.front(), state); add_consts(pre.front());
     for (Instr* ins : pre) {
         for (const auto& r : g_rules) {
             if (r.func != name || r.pc != ins->getOffset()) continue;
             nvbit_insert_call(ins, "wp_sass_probe", r.after ? IPOINT_AFTER : IPOINT_BEFORE);
             if (r.guarded) nvbit_add_call_arg_guard_pred_val(ins); else nvbit_add_call_arg_const_val32(ins, 1);
-            nvbit_add_call_arg_const_val32(ins, r.tag); nvbit_add_call_arg_launch_val64(ins, 0); add_consts(ins);
+            nvbit_add_call_arg_const_val32(ins, r.tag); nvbit_add_call_arg_const_val64(ins, state); add_consts(ins);
             sites.push_back("{\"pc\":" + std::to_string(r.pc) + ",\"after\":" + (r.after ? "true" : "false") + ",\"tag\":" + std::to_string(r.tag) + ",\"guarded\":" + (r.guarded ? "true" : "false") + "}");
         }
         if (is_exit(ins)) {
             nvbit_insert_call(ins, "wp_sass_close", IPOINT_BEFORE); ++inserted_close;
-            nvbit_add_call_arg_launch_val64(ins, 0);
-            nvbit_add_call_arg_guard_pred_val(ins); add_consts(ins);
-            nvbit_add_call_arg_const_val64(ins, live); tags.insert(WP_TAG_CLOSE);
+            nvbit_add_call_arg_const_val64(ins, state);
+            nvbit_add_call_arg_guard_pred_val(ins); add_consts(ins); tags.insert(WP_TAG_CLOSE);
         }
     }
     if (inserted_open != 1 || inserted_close < 1) return false;
@@ -429,10 +449,36 @@ bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name)
     os << "]";
     const std::string dst = g_runtime + "." + g_run_id + "." + std::to_string(pid) + "." + uuid + ".json";
     Pending pending; pending.dst = dst; pending.body = os.str();
-    g_pending[{ctx, f}] = pending;
+    g_pending[{ctx, f}] = pending; g_ctx_dsts[ctx].insert(dst);
+    CUmodule mod = nullptr; if (cuFuncGetModule(&mod, f) != CUDA_SUCCESS) mod = nullptr;
+    g_mod[{ctx, f}] = mod;
     return true;
 }
 void reset_ordinals(CUcontext ctx) { for (auto it = g_ord.begin(); it != g_ord.end();) { if (it->first.first == ctx) it = g_ord.erase(it); else ++it; } }
+void erase_func(const FuncKey& key) {
+    g_ord.erase(key); g_inflight.erase(key); g_tainted.erase(key); g_mod.erase(key);
+    g_done[key.first].erase(key.second);
+    auto it = g_pending.find(key);
+    if (it != g_pending.end()) {
+        if (!it->second.committed) unlink(it->second.dst.c_str());
+        g_pending.erase(it);
+    }
+}
+void erase_context(CUcontext ctx) {
+    for (auto it = g_pending.begin(); it != g_pending.end();) {
+        if (it->first.first != ctx) { ++it; continue; }
+        if (!it->second.committed) unlink(it->second.dst.c_str());
+        it = g_pending.erase(it);
+    }
+    reset_ordinals(ctx);
+    for (auto it = g_mod.begin(); it != g_mod.end();) { if (it->first.first == ctx) it = g_mod.erase(it); else ++it; }
+    for (auto it = g_inflight.begin(); it != g_inflight.end();) { if (it->first == ctx) it = g_inflight.erase(it); else ++it; }
+    for (auto it = g_tainted.begin(); it != g_tainted.end();) { if (it->first == ctx) it = g_tainted.erase(it); else ++it; }
+    auto lit = g_live.find(ctx);
+    if (lit != g_live.end() && lit->second) cuMemFree(lit->second);
+    g_live.erase(ctx); g_last_stream.erase(ctx); g_has_stream.erase(ctx);
+    g_done.erase(ctx); g_clear_seq.erase(ctx); g_commit_seqs.erase(ctx); g_ctx_dsts.erase(ctx);
+}
 void revoke(CUcontext ctx, CUfunction f) {
     nvbit_enable_instrumented(ctx, f, false);
     auto it = g_pending.find({ctx, f});
@@ -441,13 +487,20 @@ void revoke(CUcontext ctx, CUfunction f) {
 }
 bool commit(CUcontext ctx, CUfunction f, uint64_t ordinal, uint64_t token) {
     auto it = g_pending.find({ctx, f});
-    if (it == g_pending.end()) return false;
+    const uint64_t seq = g_clear_seq[ctx];
+    if (it == g_pending.end() || !seq || !ordinal || !token) return false;
+    auto& seqs = g_commit_seqs[ctx];
+    if (!seqs.empty() && seq <= seqs.back()) return false;
+    std::ostringstream history; history << "[";
+    for (uint64_t old : seqs) history << old << ",";
+    history << seq << "]";
     const std::string tmp = it->second.dst + "." + std::to_string((long)getpid()) + ".tmp";
     { std::ofstream out(tmp, std::ios::trunc);
       out << it->second.body << ",\"launch_committed\":true,\"launch_ordinal\":" << ordinal
-          << ",\"launch_token\":" << token << "}\n"; }
+          << ",\"launch_token\":" << token << ",\"clear_seq\":" << seq
+          << ",\"committed_clear_seqs\":" << history.str() << "}\n"; }
     if (std::rename(tmp.c_str(), it->second.dst.c_str()) != 0) return false;
-    it->second.committed = true;
+    it->second.committed = true; seqs.push_back(seq);
     return true;
 }
 }  // namespace
@@ -461,11 +514,12 @@ void nvbit_at_init() {
     g_run_id = env("WP_SASS_RUN_ID"); g_alloc = env("WP_SASS_ALLOC");
     g_runtime = env("WP_SASS_RUNTIME"); g_tool_sha = env("WP_SASS_TOOL_SHA256");
     const std::string want = env("WP_SASS_PLAN_DIGEST");
-    std::ifstream in(env("WP_SASS_PLAN").empty() ? ".wp_sass_plan.tsv" : env("WP_SASS_PLAN"));
-    bool meta = false, bad = !in; Sha256 plan;
-    for (std::string ln; std::getline(in, ln);) {
-        if (ln.empty()) continue;
-        plan.update(ln + "\n");
+    std::ifstream in(env("WP_SASS_PLAN").empty() ? ".wp_sass_plan.tsv" : env("WP_SASS_PLAN"), std::ios::binary);
+    std::ostringstream bytes; bytes << in.rdbuf(); const std::string raw = bytes.str();
+    bool meta = false, bad = !in || raw.empty() || raw.find('\r') != std::string::npos;
+    Sha256 plan; plan.update(raw); std::istringstream lines(raw);
+    for (std::string ln; std::getline(lines, ln);) {
+        if (ln.empty()) { bad = true; continue; }
         std::istringstream iss(ln);
         std::string extra;
         if (ln[0] == '#') {
@@ -491,16 +545,13 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid, cons
     if (cbid == API_CUDA_cuCtxDestroy_v2 || cbid == API_CUDA_cuModuleUnload || cbid == API_CUDA_cuLibraryUnload) {
         if (is_exit && status != nullptr && *status == CUDA_SUCCESS) {
             std::lock_guard<std::mutex> lk(g_mu);
-            for (auto it = g_pending.begin(); it != g_pending.end();) {
-                if (it->first.first != ctx) { ++it; continue; }
-                if (!it->second.committed) unlink(it->second.dst.c_str());
-                it = g_pending.erase(it);
-            }
-            reset_ordinals(ctx); g_done.erase(ctx); g_clear_seq.erase(ctx);
-            auto lit = g_live.find(ctx);
-            if (cbid == API_CUDA_cuCtxDestroy_v2 && lit != g_live.end() && lit->second) {
-                cuMemFree(lit->second); g_live.erase(lit);
-            }
+            if (cbid == API_CUDA_cuCtxDestroy_v2) { erase_context(ctx); return; }
+            const bool by_module = cbid == API_CUDA_cuModuleUnload;
+            CUmodule unloaded = by_module ? reinterpret_cast<cuModuleUnload_params*>(params)->hmod : nullptr;
+            std::vector<FuncKey> dead;
+            for (const auto& kv : g_mod) if (kv.first.first == ctx &&
+                (by_module ? kv.second == unloaded : kv.second == nullptr)) dead.push_back(kv.first);
+            for (const auto& key : dead) erase_func(key);
         }
         return;
     }
@@ -513,11 +564,8 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid, cons
                 cuCtxGetDevice(&dev) == CUDA_SUCCESS && alloc_ok(dev, &mapped_bytes, &cseq) &&
                 p->N == mapped_bytes && cseq > g_clear_seq[ctx]) {
                 g_clear_seq[ctx] = cseq; reset_ordinals(ctx);
-                auto lit = g_live.find(ctx);
-                if (lit != g_live.end() && lit->second) cuMemsetD32(lit->second, 0, g_nseg);
-                for (auto& entry : g_pending) if (entry.first.first == ctx) {
-                    unlink(entry.second.dst.c_str()); entry.second.committed = false;
-                }
+                for (const auto& dst : g_ctx_dsts[ctx]) unlink(dst.c_str());
+                for (auto& entry : g_pending) if (entry.first.first == ctx) entry.second.committed = false;
             }
         }
         return;
@@ -537,25 +585,42 @@ void nvbit_at_cuda_event(CUcontext ctx, int is_exit, nvbit_api_cuda_t cbid, cons
         bool any = false;
         for (const auto& r : g_rules) if (r.func == name) any = true;
         if (!any) return;
+        const FuncKey key{ctx, f};
+        if (g_inflight.count(key) || g_tainted.count(key)) {
+            g_tainted.insert(key); revoke(ctx, f); return;
+        }
+        g_inflight.insert(key);
         CUdevice dev = 0;
         if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) { revoke(ctx, f); return; }
-        if (!g_done[ctx].count(f)) {
-            if (!install(ctx, f, dev, name)) { revoke(ctx, f); return; }
-            g_done[ctx].insert(f);
-        } else if (!alloc_ok(dev)) { revoke(ctx, f); return; }
         PendingLaunch pending; pending.active = true; pending.ctx = ctx; pending.f = f;
         pending.dev = dev; pending.next_ord = g_ord[{ctx, f}] + 1ull;
         if (pending.next_ord == (uint64_t)g_launch + 1ull)
             pending.token = ((uint64_t)getpid() << 32) | (++g_seq);
-        nvbit_set_at_launch(ctx, f, pending.token, stream);
+        if (!g_done[ctx].count(f)) {
+            if (!install(ctx, f, dev, name, stream)) { revoke(ctx, f); return; }
+            g_done[ctx].insert(f);
+        } else if (!alloc_ok(dev)) { revoke(ctx, f); return; }
+        else nvbit_enable_instrumented(ctx, f, true);
+        // A different stream may still be executing the preceding launch. On one stream,
+        // this asynchronous token write is ordered immediately before the target launch.
+        if (g_has_stream[ctx] && g_last_stream[ctx] != stream && cuCtxSynchronize() != CUDA_SUCCESS) {
+            revoke(ctx, f); return;
+        }
+        g_last_stream[ctx] = stream; g_has_stream[ctx] = true;
+        CUresult token_rc = cuMemsetD32Async(g_live[ctx], (uint32_t)pending.token, 1, stream);
+        if (token_rc == CUDA_SUCCESS)
+            token_rc = cuMemsetD32Async(g_live[ctx] + 4, (uint32_t)(pending.token >> 32), 1, stream);
+        if (token_rc != CUDA_SUCCESS) { revoke(ctx, f); return; }
         g_launch_pending = pending;
         return;
     }
     PendingLaunch pending = g_launch_pending; g_launch_pending = PendingLaunch{};
     if (!pending.active || pending.ctx != ctx || pending.f != f) return;
     std::lock_guard<std::mutex> lk(g_mu);
+    const FuncKey key{ctx, f}; g_inflight.erase(key);
+    if (g_tainted.count(key)) { revoke(ctx, f); return; }
     if (status != nullptr && *status == CUDA_SUCCESS) {
-        g_ord[{ctx, f}] = pending.next_ord;
+        g_ord[key] = pending.next_ord;
         if (pending.token != 0ull && !commit(ctx, f, pending.next_ord, pending.token))
             revoke(ctx, f);
     } else if (pending.token != 0ull) revoke(ctx, f);

@@ -300,6 +300,7 @@ def test_sass_profile_stops_with_code_2_even_on_illegal_probe_lines_and_forges_n
     det = Detection(platform=platforms.load("h20"), why="fixture", known=("H20",), gpus=())
     monkeypatch.setattr(pipeline, "detect_platform", lambda: det)
     monkeypatch.setattr(pipeline.capture, "available", lambda *a: (False, "off"))
+    monkeypatch.delenv(_nvbit.NVBIT_ENV, raising=False)
     for tag, lines in (("legal", [12, 13]), ("illegal", [6, 16])):
         src, inp, out = tmp_path / f"s_{tag}", tmp_path / f"i_{tag}", tmp_path / f"o_{tag}"
         _write_probe(src, inp, {"kernel": "gemm", "regions": [
@@ -533,6 +534,12 @@ def test_p1_5_the_placed_tool_is_addressed_by_its_own_sha256(
     assert any("-DWP_NVBIT_DEVICE" in c and "-astoolspatch" in c for c in cmds)
     assert any("-cloning=no" in c for c in cmds)
     assert any("-shared" in c and "-lnvbit" in c and "-lcuda" in c for c in cmds)
+    cxx = _nvbit._host_cxx()
+    builds = [c for c in cmds if c[0] == "nvcc" and ("-c" in c or "-shared" in c)]
+    assert cxx and len(builds) == 3
+    assert all(c[c.index("-ccbin") + 1] == cxx for c in builds)
+    key_source = Path(_nvbit.__file__).read_text(encoding="utf-8").split("def _cache_key(")[1]
+    assert 'digest.update(b"\\0-DWP_NVBIT_DEVICE\\0")' in key_source
     assert dest == copy / _nvbit.TOOL_SO and dest.read_bytes() == payload
     assert sha == "sha256:" + hashlib.sha256(payload).hexdigest()
     cached = sorted((tmp_path / "lib").glob("wp_nvbit_sm90_*.so"))

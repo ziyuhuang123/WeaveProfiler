@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,8 @@ def _manifest(**over: object) -> dict:
         "run_id": RUN, "pid": PID, "gpu_uuid": UUID, "sm": 90, "function": FUNC,
         "plan_digest": PD, "func_digest": FD, "inst_func_digest": "e" * 64,
         "tool_so_sha256": TOOL, "launch_committed": True, "launch_ordinal": 1,
-        "launch_token": 0x12345, "inserted_open": 1, "inserted_close": 1,
+        "launch_token": 0x12345, "clear_seq": 1, "committed_clear_seqs": [1],
+        "inserted_open": 1, "inserted_close": 1,
         "orig_instrs": 5, "inst_instrs": 8, "first_pc": 0, "last_pc": 0x40,
         "orig_regs": 32, "inst_regs": 40, "orig_shared": 0, "inst_shared": 0,
         "orig_local": 0, "inst_local": 8, "local_bytes_delta": 8,
@@ -158,11 +160,18 @@ def test_p0_4_the_loader_reads_only_this_runs_process_and_device(tmp_path: Path)
         ({"plan_digest": "e" * 64}, Check.ENVIRONMENT),
         ({"func_digest": "f" * 64}, Check.ENVIRONMENT),
         ({"tool_so_sha256": "sha256:" + "0" * 64}, Check.ENVIRONMENT),
-        ({"inst_binary_observed": False}, Check.STRUCTURE),
+        ({"inst_binary_observed": 0}, Check.STRUCTURE),
+        ({"inst_binary_observed": 1}, Check.STRUCTURE),
+        ({"inst_binary_observed": None}, Check.STRUCTURE),
         ({"launch_committed": False}, Check.STRUCTURE),
         ({"launch_committed": 1}, Check.STRUCTURE),
         ({"launch_token": 0}, Check.STRUCTURE),
         ({"launch_ordinal": 0}, Check.STRUCTURE),
+        ({"clear_seq": 0, "committed_clear_seqs": [0]}, Check.STRUCTURE),
+        ({"committed_clear_seqs": []}, Check.STRUCTURE),
+        ({"clear_seq": 2, "committed_clear_seqs": [1, 1]}, Check.STRUCTURE),
+        ({"clear_seq": 2, "committed_clear_seqs": [2, 1]}, Check.STRUCTURE),
+        ({"committed_clear_seqs": [2]}, Check.STRUCTURE),
         ({"inserted_open": 0}, Check.STRUCTURE),
         ({"inserted_close": 0}, Check.STRUCTURE),
         ({"inst_instrs": 9}, Check.STRUCTURE),
@@ -182,6 +191,14 @@ def test_p0_4_a_manifest_of_another_identity_or_incomplete_is_refused(
 ) -> None:
     copy, env = _copy(tmp_path, **over)
     _refused(lambda: nv.Nvidia().runtime_evidence(_expect(copy, env)), chk)
+
+
+def test_an_unobserved_post_binary_is_accepted_honestly(tmp_path: Path) -> None:
+    copy, env = _copy(tmp_path, inst_binary_observed=False)
+    evidence = nv.Nvidia().runtime_evidence(_expect(copy, env))
+    assert evidence is not None
+    assert evidence.manifests[0].fields["inst_binary_observed"] is False
+    assert evidence.resources[0]["binary_observed"] is False
 
 
 def test_p0_4_missing_corrupt_or_symlinked_evidence_never_passes(tmp_path: Path) -> None:
@@ -329,3 +346,31 @@ def test_p0_n7_meta_tampering_is_rejected_even_when_site_rows_are_unchanged(
         _refused(lambda: nv.Nvidia().runtime_evidence(_expect(copy, env)))
     path.write_text(original, "utf-8")
     assert nv.Nvidia().runtime_evidence(_expect(copy, env)) is not None
+    for changed in (b"\n" + original.encode(), original.replace("\n", "\r\n").encode(),
+                    original.encode() + b"\n"):
+        path.write_bytes(changed)
+        env[nv.PLAN_DIGEST_ENV] = hashlib.sha256(changed).hexdigest()
+        _refused(lambda: nv.Nvidia().runtime_evidence(_expect(copy, env)))
+        with pytest.raises(Rejected):
+            _nvbit._raw_plan_digest(path)
+
+
+def test_p0_r4_cupti_dynamic_shared_memory_precedes_execution_configuration(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "geometry.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL ("
+            "globalPid INTEGER, start INTEGER, end INTEGER, gridX INTEGER, gridY INTEGER, "
+            "gridZ INTEGER, blockX INTEGER, blockY INTEGER, blockZ INTEGER, "
+            "dynamicSharedMemory INTEGER, sharedMemoryExecuted INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (PID << 24, 0, 100, 1, 1, 1, 64, 1, 1, 0, 32768),
+        )
+    geometry = nv._launch_geometry(path)
+    assert geometry is not None
+    assert geometry["shared"].tolist() == [0]
+    assert geometry["block_x"].tolist() == [64]

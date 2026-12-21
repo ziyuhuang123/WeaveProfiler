@@ -72,7 +72,6 @@ GEOMETRY = np.dtype(
 )
 _GEOMETRY_COLUMNS = (
     "globalPid", "start", "end", "gridX", "gridY", "gridZ", "blockX", "blockY", "blockZ",
-    "sharedMemoryExecuted",
 )
 _METRIC_ROW = np.dtype(
     [("type_id", "<i8"), ("timestamp", "<i8"), ("metric_id", "<i8"), ("value", "<f8")]
@@ -732,14 +731,14 @@ _RUNTIME_INTS = (
     "pid", "sm", "orig_instrs", "inst_instrs", "first_pc", "last_pc",
     "orig_regs", "inst_regs", "orig_shared", "inst_shared", "orig_local", "inst_local",
     "local_bytes_delta", "orig_stl", "inst_stl", "orig_ldl", "inst_ldl",
-    "launch_ordinal", "launch_token", "inserted_open", "inserted_close",
+    "launch_ordinal", "launch_token", "inserted_open", "inserted_close", "clear_seq",
 )
 _RUNTIME_STRS = (
     "run_id", "gpu_uuid", "function", "plan_digest", "func_digest", "inst_func_digest",
     "tool_so_sha256",
 )
 _RUNTIME_LISTS = ("orig_counts", "inst_counts", "inst_mnemonics", "inst_loop_spans",
-                  "installed_sites", "installed_tags")
+                  "installed_sites", "installed_tags", "committed_clear_seqs")
 
 
 def _runtime_refusal(
@@ -760,30 +759,42 @@ def _plan_dir(file: Path) -> Path | None:
     return None
 
 
-def _plan_meta(plan_dir: Path) -> tuple[str, int, str, str] | None:
-    """Metadata plus a digest over every non-empty plan line, including `#meta`."""
+def _plan_lines(plan_dir: Path) -> tuple[list[str], str] | None:
+    """Every raw plan byte is hashed; CR bytes and empty lines are never normalized away."""
     try:
-        lines = [ln for ln in (plan_dir / PLAN_FILE).read_text("utf-8").splitlines() if ln]
-        head = lines[0].split("\t")
-    except (OSError, IndexError):
+        raw = (plan_dir / PLAN_FILE).read_bytes()
+        rows = raw.split(b"\n")
+        if rows[-1] == b"":
+            rows.pop()
+        if not raw or b"\r" in raw or any(not row for row in rows):
+            return None
+        return [row.decode("utf-8") for row in rows], hashlib.sha256(raw).hexdigest()
+    except (OSError, UnicodeDecodeError, IndexError):
         return None
+
+
+def _plan_meta(plan_dir: Path) -> tuple[str, int, str, str] | None:
+    parsed = _plan_lines(plan_dir)
+    if parsed is None:
+        return None
+    lines, digest = parsed
+    head = lines[0].split("\t")
     if len(head) != 8 or head[0] != "#meta" or sum(ln.startswith("#") for ln in lines) != 1:
         return None
     try:
-        digest = hashlib.sha256(("\n".join(lines) + "\n").encode("utf-8")).hexdigest()
         return head[2], int(head[7]), head[6], digest
     except ValueError:
         return None
 
 
 def _plan_sites(plan_dir: Path) -> list[dict[str, Any]]:
-    """The sites the plan declares, in the manifest's shape: exactly these must be installed.
-
-    A probe the plan never declared, a declared one missing, or one moved to another PC or
-    ipoint is not the planned kernel."""
+    """The sites the plan declares, in the manifest's shape: exactly these must be installed."""
+    parsed = _plan_lines(plan_dir)
+    if parsed is None:
+        raise _runtime_refusal("the injection plan is not strict LF text without empty lines", {})
     rows: list[dict[str, Any]] = []
-    for ln in (plan_dir / PLAN_FILE).read_text("utf-8").splitlines():
-        if not ln or ln.startswith("#"):
+    for ln in parsed[0]:
+        if ln.startswith("#"):
             continue
         f = ln.split("\t")
         try:
@@ -924,6 +935,10 @@ def _check_counts(name: str, f: Mapping[str, Any]) -> None:
         for s in sites
     )
     tags_ok = isinstance(tags, list) and all(isinstance(t, int) for t in tags)
+    seqs = f["committed_clear_seqs"]
+    seqs_ok = (isinstance(seqs, list) and bool(seqs)
+               and all(isinstance(s, int) and not isinstance(s, bool) and s > 0 for s in seqs)
+               and seqs == sorted(set(seqs)) and seqs[-1] == f["clear_seq"])
     checks = {
         "positive_instruction_counts": n > 0 and o > 0,
         "mnemonics_cover_every_instruction": (
@@ -954,11 +969,12 @@ def _check_counts(name: str, f: Mapping[str, Any]) -> None:
         "installed_tags_cover_every_site_and_both_anchors": (
             tags_ok and sites_ok and {s["tag"] for s in sites} | {TAG_OPEN, TAG_CLOSE} <= set(tags)
         ),
-        "the_post_instrumentation_binary_was_observed": f["inst_binary_observed"] is True,
+        "binary_observation_is_a_json_boolean": isinstance(f["inst_binary_observed"], bool),
         "the_target_launch_was_committed": (
             f["launch_committed"] is True and f["launch_ordinal"] >= 1
             and f["launch_token"] > 0
         ),
+        "every_commit_is_a_positive_ordered_clear_sequence": seqs_ok and f["clear_seq"] >= 1,
         "the_open_and_close_calls_were_actually_inserted": (
             f["inserted_open"] == 1 and f["inserted_close"] >= 1
         ),
@@ -1752,10 +1768,16 @@ def _launch_geometry(database: Path) -> np.ndarray | None:
         if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables:
             return None
         held = {row[1] for row in db.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
-        if not set(_GEOMETRY_COLUMNS) <= held:
+        # Hopper exports sharedMemoryExecuted as the 32-KiB execution configuration, not the
+        # launch's dynamic allocation. Prefer the field with the recorder's exact semantics.
+        shared = next(
+            (c for c in ("dynamicSharedMemory", "sharedMemoryExecuted") if c in held), None
+        )
+        if not set(_GEOMETRY_COLUMNS) <= held or shared is None:
             return None
         rows = db.execute(
-            f"SELECT {', '.join(_GEOMETRY_COLUMNS)} FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start"
+            f"SELECT {', '.join(_GEOMETRY_COLUMNS)}, {shared} "
+            "FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start"
         ).fetchall()
     table = np.zeros(len(rows), GEOMETRY)
     for i, row in enumerate(rows):

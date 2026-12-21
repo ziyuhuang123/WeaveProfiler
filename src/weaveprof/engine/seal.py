@@ -497,47 +497,62 @@ def _tolerance(out_dir: Path) -> Tolerance | None:
 _REQUIRED_RUNTIME_RUNS = frozenset({"run2-count", "run3-inst", "run4-inst", "run6-record"})
 
 
-def _runtime_manifests(out_dir: Path) -> tuple[RuntimeManifestRef, ...]:
-    """Read and fully validate the four-run runtime evidence named by the summary."""
-    summary = read_json(out_dir / artifacts.SUMMARY)
-    raw = summary.get("runtime_manifests") or ()
+_ID_KEYS = ("plan_digest", "func_digest", "tool_so_sha256", "sm")
+
+
+def _valid_identity(fields: object) -> bool:
+    return (isinstance(fields, dict)
+            and all(isinstance(fields.get(k), str) and bool(fields[k]) for k in _ID_KEYS[:3])
+            and isinstance(fields.get("sm"), int) and not isinstance(fields["sm"], bool)
+            and fields["sm"] > 0)
+
+
+def _validate_runtime(
+    out_dir: Path, summary: dict, refs: list[RuntimeManifestRef], recorded: dict[str, str]
+) -> None:
+    """The one four-run independence contract shared by seal writing and verification."""
     is_runtime = bool(summary.get("runtime_injection")) or "runtime_evidence" in summary
     want_id = (summary.get("runtime_evidence") or {}).get("identity") or {}
-    refs: list[RuntimeManifestRef] = []
     problems: list[Problem] = []
 
     def bad(what: str) -> None:
         problems.append(_problem(what, ("runtime_manifests",)))
 
-    if is_runtime and not raw:
+    if is_runtime and not refs:
         bad("a runtime-injected call has no runtime manifests")
-    for one in raw:
-        ref, invalid = validate(RuntimeManifestRef, one, artifacts.SUMMARY)
-        if ref is None:
-            problems.extend(invalid)
-            continue
-        refs.append(ref)
+    if is_runtime and not _valid_identity(want_id):
+        bad("the sealed runtime identity is incomplete, empty or wrongly typed")
+    if is_runtime:
+        pairs = [(r.run, r.gpu_uuid) for r in refs]
+        if len(set(pairs)) != len(pairs):
+            bad("a runtime run names the same device more than once")
+        if len({r.name for r in refs}) != len(refs):
+            bad("runtime runs reuse one manifest file")
+    run_ids: dict[str, str] = {}
+    wanted = tuple(want_id.get(k) for k in _ID_KEYS)
+    for ref in refs:
         path = out_dir / ref.name
         if path.is_symlink() or not path.is_file() or _hash(path) != ref.sha256:
-            bad(f"{artifacts.SUMMARY} names runtime evidence {ref.name} that is not kept "
-                "here with the hash it was verified by")
+            bad(f"runtime evidence {ref.name} is not kept with its verified hash")
             continue
+        if is_runtime and recorded.get(ref.name) != ref.sha256:
+            bad(f"runtime evidence {ref.name} is absent from the signed file listing")
         if not is_runtime:
             continue
         fields = read_json(path)
         token = fields.get("launch_token") if isinstance(fields, dict) else None
-        identity = ()
-        if isinstance(fields, dict):
-            identity = tuple(fields.get(k) for k in
-                             ("plan_digest", "func_digest", "tool_so_sha256", "sm"))
-        wanted = tuple(want_id.get(k) for k in
-                       ("plan_digest", "func_digest", "tool_so_sha256", "sm"))
-        if (not isinstance(fields, dict) or fields.get("pid") != ref.pid
+        run_id = fields.get("run_id") if isinstance(fields, dict) else None
+        identity = tuple(fields.get(k) for k in _ID_KEYS) if isinstance(fields, dict) else ()
+        if (not _valid_identity(fields) or fields.get("pid") != ref.pid
                 or fields.get("gpu_uuid") != ref.gpu_uuid
                 or fields.get("launch_committed") is not True
                 or not isinstance(token, int) or isinstance(token, bool) or token <= 0
                 or identity != wanted):
             bad(f"runtime evidence {ref.name} does not match its sealed identity")
+        if not isinstance(run_id, str) or not run_id or f".{run_id}." not in Path(ref.name).name:
+            bad(f"runtime evidence {ref.name} has no run id bound to its filename")
+        elif run_ids.setdefault(ref.run, run_id) != run_id:
+            bad(f"runtime run {ref.run} mixes distinct run ids")
     if is_runtime:
         if {r.run for r in refs} != _REQUIRED_RUNTIME_RUNS:
             bad("a runtime-injected call must keep manifests for runs 2, 3, 4 and 6")
@@ -545,8 +560,29 @@ def _runtime_manifests(out_dir: Path) -> tuple[RuntimeManifestRef, ...]:
                    for run in _REQUIRED_RUNTIME_RUNS]
         if not devices[0] or any(s != devices[0] for s in devices[1:]):
             bad("the four runtime runs do not cover one identical non-empty device set")
+        if len(set(run_ids.values())) != 4:
+            bad("the four runtime runs do not have four distinct run ids")
     if problems:
         raise Rejected(problems, "Read the summary's runtime evidence, or run the call again.")
+
+
+def _runtime_manifests(
+    out_dir: Path, recorded: dict[str, str] | None = None
+) -> tuple[RuntimeManifestRef, ...]:
+    summary = read_json(out_dir / artifacts.SUMMARY)
+    raw = summary.get("runtime_manifests") or ()
+    refs: list[RuntimeManifestRef] = []
+    problems: list[Problem] = []
+    for one in raw:
+        ref, invalid = validate(RuntimeManifestRef, one, artifacts.SUMMARY)
+        if ref is None:
+            problems.extend(invalid)
+        else:
+            refs.append(ref)
+    if problems:
+        raise Rejected(problems, "Read the summary's runtime evidence, or run the call again.")
+    files = recorded if recorded is not None else _listing(out_dir)
+    _validate_runtime(out_dir, summary, refs, files)
     return tuple(refs)
 
 
@@ -579,7 +615,7 @@ def _required(out_dir: Path, recorded: SealFile) -> Status:
         return Status.DIFFERS
     summary = read_json(out_dir / artifacts.SUMMARY)
     try:
-        refs = _runtime_manifests(out_dir)
+        refs = _runtime_manifests(out_dir, recorded.files)
     except Rejected:
         return Status.DIFFERS
     is_runtime = bool(summary.get("runtime_injection")) or "runtime_evidence" in summary

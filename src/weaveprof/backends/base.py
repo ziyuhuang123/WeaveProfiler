@@ -292,7 +292,8 @@ def evidence_diff(
     for name, ev in runs.items():
         got = view(ev)
         both = got.keys() & want.keys()
-        diff = ["devices"] if set(got) != set(want) else []
+        diff = ["duplicate_device"] if len(got) != len(ev.manifests) else []
+        diff += ["devices"] if set(got) != set(want) else []
         diff += ["installed_sites"] if any(got[u][0] != want[u][0] for u in both) else []
         if name in rec_runs:
             rec_both = got.keys() & rec_want.keys()

@@ -774,9 +774,10 @@ def _decoupled_indices(
                                     {"gpu": gpu, "uuid": u})
         out[gpu] = seen[u]
     sampled = set((getattr(hw, "samples", None) or {}).keys())
-    if not sampled <= set(out.values()):
+    if sampled and sampled != set(out.values()):
         raise _decoupled_refuse(
-            "a sampled collector device has no recorded GPU", {"indices": sorted(sampled)}
+            "sampled collector devices and recorded GPUs are not a strict bijection",
+            {"indices": sorted(sampled), "recorded": sorted(set(out.values()))},
         )
     return out
 
@@ -814,14 +815,24 @@ def _decoupled_identity(
                 {"gpu": gpu, "symbol": mangled}))
             continue
         hw_wins = capture.profiled_windows(hw_data, mangled, pid)
-        rec_wins = capture.profiled_windows(rec_data, mangled, rec_pid) if rec_pid else []
-        n_hw, n_rec = len(hw_wins), len(rec_wins)
+        rec_wins = (
+            capture.profiled_windows(rec_data, mangled, rec_pid) if rec_pid and rec_data else []
+        )
+        untraced_record = rec_data is None and rec_windows is not None
+        n_hw, n_rec = len(hw_wins), 1 if untraced_record else len(rec_wins)
         geo = _launch_geometry(hw_data, pid, win)
         want = (timeline.grid, timeline.block, timeline.dynamic_shared)
-        if rec_windows is not None:
+        if untraced_record:
+            # The recorder and its marked-call protocol prove one recorded launch; the separate
+            # collector pass must contain exactly that one call with the same symbol and shape.
+            rec_win = None
+            rec_geo_ok, same_ordinal = True, n_hw == 1 and win in hw_wins
+        elif rec_windows is not None:
             rec_win = rec_windows.get(gpu)
             rec_geo = _launch_geometry(rec_data, rec_pid, rec_win)
-            rec_geo_ok = rec_geo is None or rec_geo == want
+            rec_geo_ok = (rec_geo is not None and rec_geo == want) if (
+                getattr(rec_data, "launch_geometry", None) is not None
+            ) else rec_geo is None or rec_geo == want
             same_ordinal = (
                 rec_win is not None and rec_win in rec_wins and win in hw_wins
                 and hw_wins.index(win) == rec_wins.index(rec_win)
@@ -1514,6 +1525,9 @@ class _Call:
         vendor = vendor_of(platform)
         backend = getattr(vendor, "runonce_backend", None)
         traced, why = capture.available(platform, HardwareMode.OFF)
+        if traced and getattr(preflight, "runtime_injection", False):
+            traced = False
+            why = "runtime injection keeps device driver callbacks exclusive"
         if not traced:
             self.notices.append(f"no collector trace ({why}): overhead on the call basis")
         hardware_why = None
@@ -1547,7 +1561,7 @@ class _Call:
             inst, spec, count_plan, "run2-count", platform, False, original=False,
             **self._inst_env(frontend, plan, inst, spec, counting),
         )
-        self._keep_evidence("run2-count", vendor, inst, run2[0], counting)
+        self._keep_evidence("run2-count", vendor, inst, run2[0], counting, COUNT_CALLS)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
         inject.write(plan, inst, final)
         (self.artifacts / DIFF).write_text(inject.diff(self.source, inst, plan))
@@ -1565,7 +1579,7 @@ class _Call:
             inst, spec, inst_timed, "run3-inst", platform, traced, original=False,
             **self._inst_env(frontend, plan, inst, spec, final),
         )
-        self._keep_evidence("run3-inst", vendor, inst, run3[0], final)
+        self._keep_evidence("run3-inst", vendor, inst, run3[0], final, WARMUP + TIMED)
         inst_timed = RunPlan(
             calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size,
             backend=backend,
@@ -1574,7 +1588,7 @@ class _Call:
             inst, spec, inst_timed, "run4-inst", platform, traced, original=False,
             **self._inst_env(frontend, plan, inst, spec, final),
         )
-        self._keep_evidence("run4-inst", vendor, inst, run4[0], final)
+        self._keep_evidence("run4-inst", vendor, inst, run4[0], final, WARMUP + TIMED)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
             calls=RECORD_CALL,
@@ -1594,13 +1608,16 @@ class _Call:
         else:
             marked_calls, recorded_offset = 1, None
         mode = self.hardware if hardware_why is None else HardwareMode.OFF
+        # Driver-level runtime injection and collector callbacks cannot share one process.
+        # Hardware is measured by the decoupled original pass below instead.
+        record_mode = HardwareMode.OFF if getattr(frontend, "runtime_injection", False) else mode
         try:
             run6 = self._run(
-                inst, spec, record, "run6-record", platform, traced, original=False, mode=mode,
-                **self._inst_env(frontend, plan, inst, spec, final),
+                inst, spec, record, "run6-record", platform, traced, original=False,
+                mode=record_mode, **self._inst_env(frontend, plan, inst, spec, final),
             )
         except Rejected as failed:
-            if mode == HardwareMode.OFF:
+            if record_mode == HardwareMode.OFF:
                 raise
             hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
             self.hardware_measured = {k: v for p in failed.problems for k, v in p.measured.items()}
@@ -1611,7 +1628,7 @@ class _Call:
                 )
             except Rejected as retry_failed:
                 raise _fallback_failure("run6-record", failed, retry_failed) from retry_failed
-        self._keep_evidence("run6-record", vendor, inst, run6[0], final)
+        self._keep_evidence("run6-record", vendor, inst, run6[0], final, RECORD_CALL)
         self._bind_runtime_evidence()
 
         vendor = vendor_of(platform)
@@ -1701,14 +1718,14 @@ class _Call:
                         "run6-record-lowfreq", failed, retry_failed
                     ) from retry_failed
             if getattr(frontend, "runtime_injection", False):
-                self._keep_evidence("run6-record", vendor, inst, run6[0], final)
+                self._keep_evidence("run6-record", vendor, inst, run6[0], final, RECORD_CALL)
                 self._bind_runtime_evidence()
                 files = frontend.find_binaries(inst, _home(inst), probe.kernel)
                 evidence = self.runtime_evidence["run6-record"]
                 found[1] = vendor.read_binaries(files, evidence=evidence)
                 if spec.binary is not None:
                     found[1] = _declared_binary(found[1], spec.binary, inst, "instrumented")
-                observed_inst = _observed_mangled(run6[1]) or observed_inst
+                observed_inst = _observed_mangled(run6[1]) if run6[1] is not None else observed_inst
                 kernel = checks.compiled_kernel(found[0], found[1], plan, platform,
                     observed_inst=observed_inst, observed_orig=observed_orig)
             timelines, recorded_windows, hardware_rows = self._decode_recording_run(
@@ -1930,14 +1947,8 @@ class _Call:
         )
         summary["runtime_injection"] = bool(getattr(frontend, "runtime_injection", False))
         if self.runtime_manifests:
-            keys = ("plan_digest", "func_digest", "tool_so_sha256", "sm")
             summary["runtime_manifests"] = self.runtime_manifests
-            summary["runtime_evidence"] = {
-                "identity": dict(zip(keys, self.runtime_evidence["run6-record"].identity,
-                                     strict=True)),
-                "runs": sorted(self.runtime_evidence),
-                "resources": [r for ev in self.runtime_evidence.values() for r in ev.resources],
-            }
+            summary["runtime_evidence"] = self._runtime_evidence_summary()
         (self.artifacts / SUMMARY).write_text(json.dumps(summary, indent=1))
         if problems:
             nexts = [r.next for r in results if not r.passed and r.next]
@@ -2276,8 +2287,11 @@ class _Call:
         self.runtime_env = env
         return {"extra_env": env}
 
-    def _keep_evidence(self, name: str, vendor, copy: Path, processes, consts=None) -> None:
-        """Verify post-instrumentation evidence and the committed launch's device owner."""
+    def _keep_evidence(
+        self, name: str, vendor, copy: Path, processes, consts=None,
+        expected_calls: int | None = None,
+    ) -> None:
+        """Verify post-instrumentation evidence and every requested call's commit."""
         if not self.runtime_env:  # build-time probes hand no runtime identity to verify
             return
         targets = tuple(
@@ -2292,6 +2306,28 @@ class _Call:
                 "so structure and occupancy cannot be judged",
                 measured={"run": name}, action=Action.NONE, who="user")],
                 "Tell the user the runtime injector's evidence is unavailable for this run.")
+        expected = expected_calls or {
+            "run2-count": COUNT_CALLS, "run3-inst": WARMUP + TIMED,
+            "run4-inst": WARMUP + TIMED, "run6-record": RECORD_CALL,
+        }.get(name)
+        launch = getattr(consts, "launch", None)
+        missing = []
+        for m in evidence.manifests if expected is not None else ():
+            f = m.fields
+            if (launch is None or int(f["launch_ordinal"]) != launch + 1
+                    or int(f["clear_seq"]) != expected
+                    or f["committed_clear_seqs"] != list(range(1, expected + 1))):
+                missing.append({"manifest": m.name, "launch_ordinal": f["launch_ordinal"],
+                                "clear_seq": f["clear_seq"],
+                                "committed_clear_seqs": f["committed_clear_seqs"]})
+        if missing:
+            raise Rejected([Problem(
+                check=Check.STRUCTURE,
+                what=f"{name}: not every requested target launch committed in clear order",
+                measured={"run": name, "expected_ordinal": (
+                    launch + 1 if launch is not None else None), "expected_calls": expected,
+                    "evidence": missing}, action=Action.NONE, who="user")],
+                "Tell the user a requested target launch was not instrumented and committed.")
         if name in ("run2-count", "run6-record"):
             owners = {(m.pid, _norm_uuid(m.gpu_uuid)): int(m.fields["launch_token"])
                       for m in evidence.manifests}
@@ -2354,6 +2390,28 @@ class _Call:
                 })
         self.runtime_manifests = refs
 
+    def _runtime_evidence_summary(self) -> dict[str, Any]:
+        keys = ("plan_digest", "func_digest", "tool_so_sha256", "sm")
+        resources = [r for ev in self.runtime_evidence.values() for r in ev.resources]
+        post_binary_observable = all(r["binary_observed"] for r in resources)
+        if not post_binary_observable:
+            notice = (
+                "runtime injector did not expose post-instrumentation bytecode or stack "
+                "attributes; binary-level post-patch structure and spill are unobservable "
+                "statically and perturbation is gated by timing overhead and decoupled "
+                "hardware capture"
+            )
+            if notice not in self.notices:
+                self.notices.append(notice)
+        return {
+            "identity": dict(zip(
+                keys, self.runtime_evidence["run6-record"].identity, strict=True,
+            )),
+            "runs": sorted(self.runtime_evidence),
+            "resources": resources,
+            "post_binary_observable": post_binary_observable,
+        }
+
     def _decoupled_hardware(
         self, spec, platform, orig, run1, run6, timelines, mangled, probe, *,
         traced, marked_calls, recorded_offset, mode, recorded_windows,
@@ -2365,7 +2423,9 @@ class _Call:
         vendor = vendor_of(platform)
         hw_plan = RunPlan(
             calls=max(SAVED), save_outputs=SAVED,
-            mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
+            # Without a recording-run trace, mark exactly its one recorded call.
+            mark_calls=((max(1, RECORD_CALL - 1), RECORD_CALL) if traced
+                        else (RECORD_CALL, RECORD_CALL)),
             backend=getattr(vendor, "runonce_backend", None),
         )
         hw = self._run(

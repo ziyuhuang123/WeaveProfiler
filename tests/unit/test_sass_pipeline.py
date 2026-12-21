@@ -94,6 +94,20 @@ def test_p0_4_identical_identity_across_runs_is_kept_with_its_verified_hash(tmp_
         assert (ref["pid"], ref["gpu_uuid"]) == (PID, UUID)
 
 
+def test_post_binary_observability_is_aggregate_and_honestly_disclosed(tmp_path: Path) -> None:
+    call = _bind_all(
+        tmp_path, stale={"run6-record": {"inst_binary_observed": False}},
+    )
+    summary = call._runtime_evidence_summary()
+    assert summary["post_binary_observable"] is False
+    assert [r["binary_observed"] for r in summary["resources"]] == [True, True, True, False]
+    assert call.notices == [
+        "runtime injector did not expose post-instrumentation bytecode or stack attributes; "
+        "binary-level post-patch structure and spill are unobservable statically and "
+        "perturbation is gated by timing overhead and decoupled hardware capture"
+    ]
+
+
 @pytest.mark.parametrize(
     ("run", "over"),
     [
@@ -216,7 +230,10 @@ def test_p0_4_a_manifest_dropped_with_its_own_line_is_still_named(tmp_path) -> N
     assert answer.code == ExitCode.STOP
 
 
-@pytest.mark.parametrize("kind", ["empty", "missing-run", "pid", "gpu_uuid", "sha256"])
+@pytest.mark.parametrize("kind", [
+    "empty", "missing-run", "pid", "gpu_uuid", "sha256", "duplicate-device",
+    "reused-file", "shared-run-id",
+])
 def test_seal_runtime_evidence_must_be_complete_and_identical(tmp_path: Path, kind: str) -> None:
     def mutate(files: dict, refs: list[dict]) -> None:
         if kind == "empty":
@@ -227,12 +244,40 @@ def test_seal_runtime_evidence_must_be_complete_and_identical(tmp_path: Path, ki
             refs[0]["pid"] += 1
         elif kind == "gpu_uuid":
             refs[0]["gpu_uuid"] = UUID_B
+        elif kind == "duplicate-device":
+            refs.append(refs[0])
+        elif kind == "reused-file":
+            refs[1]["name"] = refs[0]["name"]
+        elif kind == "shared-run-id":
+            old = refs[1]["name"]
+            fields = json.loads(files.pop(old))
+            fields["run_id"] = RUNS[0]
+            new = old.replace(f".{RUNS[1]}.", f".{RUNS[0]}.")
+            files[new] = json.dumps(fields)
+            refs[1]["name"] = new
+            refs[1]["sha256"] = sha256(files[new].encode())
         else:
             refs[0]["sha256"] = "sha256:" + "0" * 64
 
     out, src, _ = _sealed_with_manifests(tmp_path, mutate=mutate, write_seal=False)
     reason = seal.seal(out, src)
     assert reason and not (out / artifacts.SEAL).exists()
+
+
+def test_p0_r3_4_all_none_or_wrongly_typed_identity_is_never_equal(tmp_path: Path) -> None:
+    out, src, _ = _sealed_with_manifests(tmp_path, write_seal=False)
+    path = out / artifacts.SUMMARY
+    summary = json.loads(path.read_text())
+    summary["runtime_evidence"]["identity"] = dict.fromkeys(
+        ("plan_digest", "func_digest", "tool_so_sha256", "sm")
+    )
+    path.write_text(json.dumps(summary))
+    assert seal.seal(out, src)
+    summary["runtime_evidence"]["identity"] = {
+        "plan_digest": PD, "func_digest": "d" * 64, "tool_so_sha256": TOOL, "sm": True,
+    }
+    path.write_text(json.dumps(summary))
+    assert seal.seal(out, src)
 
 
 def test_seal_verify_rejects_a_tampered_runtime_ref_even_when_summary_is_unchanged(
@@ -265,13 +310,16 @@ def test_p0_n4_records_must_have_the_committed_launch_owner(tmp_path: Path, name
     call.runtime_env = {"run": "identity"}
     plan_dir = tmp_path / "inst"
     plan_dir.mkdir()
-    evidence = _evidence(plan_dir, RUN)
+    expected = pipeline.COUNT_CALLS if name == "run2-count" else pipeline.RECORD_CALL
+    evidence = _evidence(
+        plan_dir, RUN, clear_seq=expected, committed_clear_seqs=list(range(1, expected + 1))
+    )
     token = int(evidence.manifests[0].fields["launch_token"])
     vendor = SimpleNamespace(runtime_evidence=lambda expect: evidence)
     directory = tmp_path / "proc"
     directory.mkdir()
     proc = SimpleNamespace(result={"pid": PID, "device": {"uuid": UUID}}, directory=directory)
-    consts = SimpleNamespace(segment_log2=0, n_segments=1)
+    consts = SimpleNamespace(segment_log2=0, n_segments=1, launch=0)
 
     def write_owner(owner: int) -> None:
         raw = np.zeros(records.buffer_bytes(0, 1), dtype=np.uint8)
@@ -321,6 +369,28 @@ def test_p0_5_an_incomplete_manifest_is_refused_not_guessed(tmp_path) -> None:
     assert "inst_regs" in refused.problems[0].measured["missing"]
 
 
+def test_p0_r3_3_requested_ordinal_and_every_call_commit_are_mandatory(tmp_path: Path) -> None:
+    call = _call(tmp_path)
+    call.runtime_env = {"run": "identity"}
+    plan_dir = tmp_path / "inst"
+    plan_dir.mkdir()
+    proc = SimpleNamespace(result={"pid": PID, "device": {"uuid": UUID}})
+    consts = SimpleNamespace(launch=0)
+    cases = ({}, {"launch_ordinal": 2}, {"clear_seq": 2},
+             {"committed_clear_seqs": [1, 2]}, {"committed_clear_seqs": [1, 2, 2]})
+    for over in cases:
+        fields = {"clear_seq": 3, "committed_clear_seqs": [1, 2, 3]} | over
+        evidence = _evidence(plan_dir, RUN, **fields)
+        vendor = SimpleNamespace(runtime_evidence=lambda expect, ev=evidence: ev)
+        bound = lambda v=vendor: call._keep_evidence(  # noqa: E731
+            "run3-inst", v, plan_dir, {"0": proc}, consts, 3
+        )
+        if over:
+            _stop(bound)
+        else:
+            bound()
+
+
 # --- P0-6: one-to-one device identity and bitwise output equivalence of the hardware pass ---
 
 
@@ -362,6 +432,8 @@ def test_p0_6_the_collector_mapping_is_also_strictly_one_to_one() -> None:
     _stop(lambda: pipeline._decoupled_indices(procs, timelines, stray))
     sampled = SimpleNamespace(uuids={3: "u0", 7: "u1"}, samples={3: [1], 7: [1]})
     assert pipeline._decoupled_indices(procs, timelines, sampled) == {"0": 3, "1": 7}
+    partial = SimpleNamespace(uuids={3: "u0", 7: "u1"}, samples={3: [1]})
+    _stop(lambda: pipeline._decoupled_indices(procs, timelines, partial))
 
 
 def _out_proc(base: Path, uuid: str, outputs: dict[int, bytes]) -> SimpleNamespace:
@@ -478,6 +550,34 @@ def test_p0_6_equal_launch_counts_do_not_hide_a_different_ordinal(monkeypatch) -
         *runs, {"0": tl}, {"0": wins[1]}, MANGLED, rec_windows={"0": wins[0]},
     )
     assert different and different[0].measured["same_ordinal"] is False
+
+
+def test_p0_6_a_present_recording_geometry_table_may_not_fall_back_to_none(monkeypatch) -> None:
+    monkeypatch.setattr(pipeline.capture, "profiled_windows", lambda *a: [(0, 100)])
+    rec = SimpleNamespace(launch_geometry=np.zeros(0, nv.GEOMETRY))
+    hw = SimpleNamespace(launch_geometry=_geometry((1, 1, 1), (64, 1, 1), 0))
+    tl = SimpleNamespace(grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=0)
+    problems = pipeline._decoupled_identity(
+        ({"0": _proc("u0")}, rec), ({"0": _proc("u0")}, hw),
+        {"0": tl}, {"0": (0, 100)}, MANGLED, rec_windows={"0": (0, 100)},
+    )
+    assert problems and problems[0].measured["same_ordinal"] is True
+
+
+def test_p0_6_an_untraced_recording_requires_one_exact_hardware_launch(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline.capture, "profiled_windows", lambda data, m, pid: data.windows
+    )
+    hw = SimpleNamespace(
+        launch_geometry=_geometry((1, 1, 1), (64, 1, 1), 0), windows=[(0, 100)]
+    )
+    tl = SimpleNamespace(grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=0)
+    args = (({"0": _proc("u0")}, None), ({"0": _proc("u0")}, hw),
+            {"0": tl}, {"0": (0, 100)}, MANGLED)
+    assert pipeline._decoupled_identity(*args, rec_windows={}) == []
+    hw.windows.append((100, 200))
+    problems = pipeline._decoupled_identity(*args, rec_windows={})
+    assert problems and problems[0].measured["launches"] == {"record": 1, "hardware": 2}
 
 
 # --- P1-1: decoupled alignment keeps the joint tolerance, never "ok", never stretches -------
@@ -635,6 +735,8 @@ def test_p0_n3_the_retry_rebuilds_instances_before_decoding_and_sealing() -> Non
     assert bind < rebuild < decode_at
     assert "found[1] = vendor.read_binaries(files, evidence=" in retry
     assert "kernel = checks.compiled_kernel(found[0], found[1]" in retry
+    assert "_observed_mangled(run6[1]) if run6[1] is not None else observed_inst" in retry
+    assert "_observed_mangled(run6[1]) or observed_inst" not in retry
 
 
 def test_p0_n3_two_manifests_of_one_identity_are_different_instrumented_kernels(
@@ -684,6 +786,9 @@ def test_p0_4_evidence_diff_covers_devices_sites_and_recorded_code(tmp_path: Pat
     runs["run4-inst"] = RuntimeEvidence(
         plan_dir, (VerifiedManifest("m", "sha256:" + "0" * 64, PID, UUID_B, fields),))
     assert evidence_diff(runs, recorded) == {"run4-inst": ["devices"]}
+    one = _evidence(plan_dir, "run4-inst").manifests[0]
+    runs["run4-inst"] = RuntimeEvidence(plan_dir, (one, one))
+    assert evidence_diff(runs, recorded) == {"run4-inst": ["duplicate_device"]}
 
 
 def test_p0_4_a_cross_run_site_disagreement_stops_the_call(tmp_path: Path) -> None:
