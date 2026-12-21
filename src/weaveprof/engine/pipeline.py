@@ -44,14 +44,17 @@ from typing import Any
 
 import numpy as np
 
-from weaveprof import capture, checks, decode, inject, runner, seal
-from weaveprof.checks._output import output_with_recorded
-from weaveprof.checks._stack import spill_summary
-from weaveprof.export import Selection, figure, select, trace
-from weaveprof.formats import paths, records
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats import run as run_format
-from weaveprof.formats.artifacts import (
+from weaveprof.backends import detect as detect_platform
+from weaveprof.backends import vendor_of
+from weaveprof.backends.base import Platform
+from weaveprof.engine import capture, checks, decode, inject, runner, seal
+from weaveprof.engine.checks._output import output_with_recorded
+from weaveprof.engine.checks._stack import spill_summary
+from weaveprof.engine.export import Selection, figure, select, trace
+from weaveprof.engine.formats import paths, records
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats import run as run_format
+from weaveprof.engine.formats.artifacts import (
     DIFF,
     FEEDBACK,
     FIGURE,
@@ -63,18 +66,21 @@ from weaveprof.formats.artifacts import (
     TRACE,
     records_name,
 )
-from weaveprof.formats.feedback import Feedback, Problem, Rejected, read_input, read_json
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.result import ProfileResult
-from weaveprof.formats.run import RunSpec
-from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
-from weaveprof.frontends import for_sources
-from weaveprof.frontends import get as frontend_of
-from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, RecorderConstants, SiteKind
-from weaveprof.model import CaptureData, Instance, RunPlan, Timeline, cu_display_rows
-from weaveprof.platforms import detect as detect_platform
-from weaveprof.platforms import vendor_of
-from weaveprof.platforms.base import Platform
+from weaveprof.engine.formats.feedback import Feedback, Problem, Rejected, read_input, read_json
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.result import ProfileResult
+from weaveprof.engine.formats.run import RunSpec
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.engine.frontends import for_sources
+from weaveprof.engine.frontends import get as frontend_of
+from weaveprof.engine.frontends.base import (
+    InjectionPlan,
+    Mark,
+    ProbeSite,
+    RecorderConstants,
+    SiteKind,
+)
+from weaveprof.engine.model import CaptureData, Instance, RunPlan, Timeline, cu_display_rows
 
 WARMUP, TIMED = 3, 16
 SAVED = (4, 5)
