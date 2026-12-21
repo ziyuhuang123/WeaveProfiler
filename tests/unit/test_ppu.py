@@ -21,13 +21,11 @@ import pytest
 from tests.unit.test_decode import PLAN, make
 from tests.unit.test_pipeline import call  # noqa: F401 - the offline profile fixture
 from tests.unit.test_ppu_platform import _Done, _gpu, _kern_row, _kernel_db
-from weaveprof import decode, pipeline, platforms
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import ExitCode, HardwareMode
-from weaveprof.platforms import load
-from weaveprof.platforms.base import TimerCalibration, TimerDomain
-from weaveprof.platforms.nvidia import _uuid
-from weaveprof.platforms.ppu import (
+from weaveprof import backends as platforms
+from weaveprof.backends import load
+from weaveprof.backends.base import TimerCalibration, TimerDomain
+from weaveprof.backends.nvidia.backend import _uuid
+from weaveprof.backends.ppu.backend import (
     _CALIBRATION_PROBE,
     _CALIBRATION_ROUNDS,
     Ppu,
@@ -36,6 +34,9 @@ from weaveprof.platforms.ppu import (
     _dispatch_offset,
     _pingpong_offset,
 )
+from weaveprof.engine import decode, pipeline
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.vocab import ExitCode, HardwareMode
 
 # --- P0: one card's offsets are not another card's -----------------------------
 
@@ -104,7 +105,7 @@ def _probe_answers(offsets: dict[str, int]):
 
 def _two_card_probe(monkeypatch, answers, devices=((2, UUID_A), (3, UUID_B)), fail=()):
     """Stub the listing, the compiler and one probe run per visible device."""
-    from weaveprof.platforms import ppu as ppu_module
+    from weaveprof.backends.ppu import backend as ppu_module
 
     asked = []
 
@@ -276,7 +277,7 @@ def _two_card_call(call, monkeypatch, by_uuid, gap=100):  # noqa: F811 - the imp
     """The offline fixture, but two GPUs of two timer domains whose real cross-domain
     offsets differ (GPU 0: +100 ticks, GPU 1: 0), and a vendor that measured both.
     `gap` is the real ns between domain 0's entry and domain 1's."""
-    from weaveprof.platforms import nvidia
+    from weaveprof.backends.nvidia import backend as nvidia
 
     source, inputs, out, _ = call
     (inputs / "run_once.py").write_text(
@@ -379,7 +380,7 @@ def test_a_gpu_missing_from_the_calibration_stops_the_call(call, monkeypatch):  
 def test_the_post_hoc_export_uses_each_gpus_own_calibration(call, monkeypatch):  # noqa: F811 - the imported profile fixture
     """P0: `export_trace --gpu N` looks the calibration up by that GPU's UUID; removing
     that card's entry refuses the export instead of borrowing the other card's."""
-    from weaveprof.export import Selection
+    from weaveprof.engine.export import Selection
 
     source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards())
     assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
@@ -411,7 +412,7 @@ def test_the_post_hoc_export_uses_each_gpus_own_calibration(call, monkeypatch): 
 def test_a_legacy_single_card_measurement_cannot_answer_for_two_gpus(call, monkeypatch):  # noqa: F811 - the imported profile fixture
     """P0: a backend that returns one measurement without naming its card (the old
     single-card shape) cannot be attributed to either of two GPUs, so the call stops."""
-    from weaveprof.platforms import nvidia
+    from weaveprof.backends.nvidia import backend as nvidia
 
     source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards())
     monkeypatch.setattr(
@@ -442,7 +443,7 @@ def test_a_legacy_single_card_measurement_cannot_answer_for_two_gpus(call, monke
 def test_a_broken_per_uuid_calibration_entry_refuses_the_export(call, monkeypatch, corrupt, match):  # noqa: F811 - the imported profile fixture
     """The per-card record is validated like any other decode input: a fractional tick,
     an incomplete map, a negative bound or a missing source refuses the post-hoc trace."""
-    from weaveprof.export import Selection
+    from weaveprof.engine.export import Selection
 
     source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards())
     assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
@@ -459,7 +460,7 @@ def test_a_broken_per_uuid_calibration_entry_refuses_the_export(call, monkeypatc
 def test_env_offsets_that_disagree_with_the_gpus_own_card_refuse_the_export(call, monkeypatch):  # noqa: F811 - the imported profile fixture
     """The legacy env view and the per-card record must say the same thing about the card
     they are read for: an artifact that disagrees with itself is not decoded."""
-    from weaveprof.export import Selection
+    from weaveprof.engine.export import Selection
 
     source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards())
     assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
@@ -475,7 +476,7 @@ def test_env_offsets_that_disagree_with_the_gpus_own_card_refuse_the_export(call
 def test_a_legacy_broadcast_offset_cannot_answer_for_several_gpus(call, monkeypatch):  # noqa: F811 - the imported profile fixture
     """P0: an artifact with one broadcast offset and no per-UUID record cannot say which
     card it was measured on, so it is refused for a multi-GPU call."""
-    from weaveprof.export import Selection
+    from weaveprof.engine.export import Selection
 
     source, inputs, out, _ = _two_card_call(call, monkeypatch, _cards())
     assert pipeline.profile(source, inputs, HardwareMode.OFF, out).code == ExitCode.PASS
@@ -714,7 +715,7 @@ def _pid_collection(tmp_path, monkeypatch, pid):
     _kernel_db(raw / "collect-x.sqlite", [(pid << 24, 2, 1000, 1100)])
     (raw / "collect-x.asysrep").write_bytes(b"")
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._stats_csv",
+        "weaveprof.backends.ppu.backend._stats_csv",
         lambda _report, stem, _rule: [
             {"Device ID": "2", "Start (ns)": "0",
              "Name": curve.metrics[0], "Value": "42.0"}
@@ -907,8 +908,8 @@ def test_the_longest_back_edge_immediate_stays_negative():
 def test_the_vendor_base_answers_uncalibrated_by_default():
     """P2-1: a vendor whose devices have one wall timer inherits the default None; the
     method is not an abstract burden every backend must implement."""
-    from weaveprof.platforms.base import Vendor
-    from weaveprof.platforms.nvidia import Nvidia
+    from weaveprof.backends.base import Vendor
+    from weaveprof.backends.nvidia.backend import Nvidia
 
     assert Nvidia().calibrate_timer_domains(load("h20"), {}) is None
     assert Vendor.calibrate_timer_domains(Nvidia(), load("h20")) is None

@@ -10,14 +10,20 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof import frontends, inject, pipeline, platforms, seal
-from weaveprof.formats import probe as probe_format
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
-from weaveprof.frontends.base import RecorderConstants, SiteKind
-from weaveprof.frontends.cuda_cpp import CudaCpp
-from weaveprof.frontends.sass_binary import PLAN_FILE, SassBinary, _matches_symbol, _parse_sass
-from weaveprof.platforms.base import Detection
+from weaveprof import backends as platforms
+from weaveprof.backends.base import Detection
+from weaveprof.engine import frontends, inject, pipeline, seal
+from weaveprof.engine.formats import probe as probe_format
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.engine.frontends.base import RecorderConstants, SiteKind
+from weaveprof.engine.frontends.cuda_cpp import CudaCpp
+from weaveprof.engine.frontends.sass_binary import (
+    PLAN_FILE,
+    SassBinary,
+    _matches_symbol,
+    _parse_sass,
+)
 
 SAMPLE_SASS = """\
 Fatbin elf code:

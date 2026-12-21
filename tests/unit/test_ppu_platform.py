@@ -10,10 +10,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.platforms import VENDORS, detect, load, tools
-from weaveprof.platforms.base import Gpu, HardwareCurve
-from weaveprof.platforms.ppu import (
+from weaveprof.backends import VENDORS, detect, load, tools
+from weaveprof.backends.base import Gpu, HardwareCurve
+from weaveprof.backends.ppu.backend import (
     Ppu,
     _dispatch_offset,
     _functions,
@@ -22,6 +21,7 @@ from weaveprof.platforms.ppu import (
     _resources,
     _tags,
 )
+from weaveprof.engine.formats.vocab import HardwareMode
 
 # Real `asys stats -r ppu_metric_trace --format csv` fragments recorded on device 1
 # (ZW-M890P, driver 2.2.0-r4b602, asys 2.1.2), physical device 1, 10 kHz requested.
@@ -83,7 +83,7 @@ def test_a_zw_m890p_listing_is_claimed_by_the_ppu_vendor(monkeypatch):
 def test_another_vendors_listing_falls_through(monkeypatch):
     monkeypatch.setattr(Ppu, "gpus", lambda self: [])
     monkeypatch.setattr(
-        "weaveprof.platforms.nvidia.Nvidia.gpus",
+        "weaveprof.backends.nvidia.backend.Nvidia.gpus",
         lambda self: [_gpu("NVIDIA H20")],
     )
     found = detect()
@@ -148,7 +148,7 @@ def test_the_collector_tool_is_named_after_the_executable_found(monkeypatch):
     """The collector lookup falls back to the other vendor's executable: the tool reported
     must be the one that was found, not this vendor's name for it."""
     for path, name in (("/usr/bin/asys", "asys"), ("/usr/bin/nsys", "nsys")):
-        monkeypatch.setattr("weaveprof.platforms.ppu._collector", lambda p=path: p)
+        monkeypatch.setattr("weaveprof.backends.ppu.backend._collector", lambda p=path: p)
         listed = {t.role: t for t in Ppu().tools()}
         assert listed["collector"].name == name
         assert listed["collector"].path == path
@@ -191,7 +191,7 @@ def test_resources_are_read_per_function():
 
 
 def _ops(body, addresses, labels=None):
-    from weaveprof.platforms.ppu import _code, _mnemonic
+    from weaveprof.backends.ppu.backend import _code, _mnemonic
 
     mnemonics = [_mnemonic(text.split("\t", 1)[0]) for text in body]
     return _code(body, addresses, mnemonics, labels)
@@ -244,7 +244,7 @@ def test_nested_loops_mark_both_bodies():
 
 
 def test_an_absolute_target_annotation_and_a_resolved_label_are_back_edges():
-    from weaveprof.platforms.ppu import _branch_labels
+    from weaveprof.backends.ppu.backend import _branch_labels
 
     body = [
         "s.nop",  # 0x00
@@ -283,7 +283,7 @@ def test_the_binary_reader_wires_branch_labels_into_the_loop_flags(tmp_path, mon
     def fake_ask(command, timeout=60, env=None):
         return _Done(isa_text if "--dump-isa" in command else RESOURCES)
 
-    monkeypatch.setattr("weaveprof.platforms.ppu._ask", fake_ask)
+    monkeypatch.setattr("weaveprof.backends.ppu.backend._ask", fake_ask)
     binary = tmp_path / "k.o"
     binary.write_bytes(b"")
     (instance,) = Ppu().read_binaries([binary])
@@ -291,7 +291,7 @@ def test_the_binary_reader_wires_branch_labels_into_the_loop_flags(tmp_path, mon
 
 
 def test_the_collector_asks_for_device_metrics_on_every_collection(tmp_path, monkeypatch):
-    monkeypatch.setattr("weaveprof.platforms.ppu._collector", lambda: "/usr/bin/asys")
+    monkeypatch.setattr("weaveprof.backends.ppu.backend._collector", lambda: "/usr/bin/asys")
     monkeypatch.setattr(
         Ppu, "hardware_devices", lambda self, env: [(2, "GPU-1194d31d-0622-072c-0000-000000000000")]
     )
@@ -354,7 +354,7 @@ def _real_capture(tmp_path, monkeypatch, metric_file, device=1, pid=347322):
     report.write_bytes(b"")
     kernel_rows = [_kern_row(device, pid, times[0]), _kern_row(device, pid, times[-1])]
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._stats_csv",
+        "weaveprof.backends.ppu.backend._stats_csv",
         lambda _report, stem, _rule: rows if stem == "metrics" else kernel_rows,
     )
     return report, database, times
@@ -379,9 +379,9 @@ def _device_metrics():
 def test_check_the_same_counter_list_that_is_collected(monkeypatch, output, valid):
     platform = load("zw_m890p")
     calls = []
-    monkeypatch.setattr("weaveprof.platforms.ppu._collector", lambda: "asys")
+    monkeypatch.setattr("weaveprof.backends.ppu.backend._collector", lambda: "asys")
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._ask", lambda cmd: calls.append(cmd) or _Done(output)
+        "weaveprof.backends.ppu.backend._ask", lambda cmd: calls.append(cmd) or _Done(output)
     )
     assert Ppu().check_metric_set(platform)["supported"] is valid
     expected = ",".join(c.metrics[0] for c in platform.curves)
@@ -397,7 +397,7 @@ def test_pm_counters_use_native_percent_and_require_the_whole_group(tmp_path, mo
         for curve, value in zip(platform.curves, (99.0, 43.5, 1.23, 0.04), strict=True)
     ]
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._stats_csv",
+        "weaveprof.backends.ppu.backend._stats_csv",
         lambda _report, stem, _rule: rows if stem == "metrics" else [_kern_row(2, 987, 500)],
     )
     args = (tmp_path / "collect-x.asysrep", database, platform, [(2, "GPU-a")], 10000)
@@ -481,7 +481,7 @@ def test_the_kernel_report_device_column_is_read_under_either_spelling(tmp_path,
              "Kernel Start (ns)": "500"},
         ]
         monkeypatch.setattr(
-            "weaveprof.platforms.ppu._stats_csv",
+            "weaveprof.backends.ppu.backend._stats_csv",
             lambda _report, stem, _rule, rows=kernel_rows: (
                 metric_rows if stem == "metrics" else rows
             ),
@@ -507,10 +507,10 @@ def _clock_hardware(tmp_path, monkeypatch, value_column, unit, raw):
     if unit is not None:
         row["Unit"] = unit
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._stats_csv",
+        "weaveprof.backends.ppu.backend._stats_csv",
         lambda _report, stem, _rule: [row] if stem == "metrics" else [_kern_row(2, 347322, 0)],
     )
-    monkeypatch.setattr("weaveprof.platforms.ppu._dispatch_offset", lambda *_args: 0)
+    monkeypatch.setattr("weaveprof.backends.ppu.backend._dispatch_offset", lambda *_args: 0)
     return _hardware(report, database, _device_metrics(), [(2, "GPU-a")], 10000)
 
 
@@ -574,7 +574,7 @@ def test_the_dispatch_offset_refuses_unmatched_or_inconsistent_events(
     report = tmp_path / "collect-x.asysrep"
     report.write_bytes(b"")
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._stats_csv",
+        "weaveprof.backends.ppu.backend._stats_csv",
         lambda _report, stem, _rule: [{"Device ID": "2", "Start (ns)": "0",
                                        "Name": "device__state_compute_utilization", "Value": "1"}]
         if stem == "metrics" else kernel_rows,
@@ -606,7 +606,7 @@ def test_the_dispatch_offset_matches_each_process_and_device_separately(tmp_path
         for d in (0, 1)
     ]
     monkeypatch.setattr(
-        "weaveprof.platforms.ppu._stats_csv",
+        "weaveprof.backends.ppu.backend._stats_csv",
         lambda _report, stem, _rule: metric_rows if stem == "metrics" else kernel_rows,
     )
     hardware = _hardware(report, database, _device_metrics(), [(0, "GPU-a"), (1, "GPU-b")], 10000)
@@ -665,7 +665,7 @@ def test_an_unseen_physical_device_is_isolated_not_collided_onto_ordinal_zero(
     scoped = vendor.read(tmp_path, load("zw_m890p"), "2")
     assert scoped.kernels["device"].tolist() == [0, -1]
     # Launch attribution on the run's ordinal sees only the visible device's launch.
-    from weaveprof import capture
+    from weaveprof.engine import capture
 
     assert capture.process_durations(scoped, "_Z10tiled_gemmPK6__halfS1_Pfiii", 347322, device=0) \
         .tolist() == [100]
@@ -690,7 +690,7 @@ def _handshake_rounds(offset: int = 5000, n: int = 16):
 
 
 def test_the_pingpong_estimator_intersects_every_rounds_feasible_interval():
-    from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS, _pingpong_offset
+    from weaveprof.backends.ppu.backend import _CALIBRATION_ROUNDS, _pingpong_offset
 
     assert _CALIBRATION_ROUNDS == 16
     offset, uncertainty = _pingpong_offset(_handshake_rounds(), 866_666_667)
@@ -716,7 +716,7 @@ def test_the_pingpong_estimator_intersects_every_rounds_feasible_interval():
     ],
 )
 def test_unordered_or_contradictory_handshakes_are_refused_not_averaged(rounds):
-    from weaveprof.platforms.ppu import _pingpong_offset
+    from weaveprof.backends.ppu.backend import _pingpong_offset
 
     assert _pingpong_offset(rounds, 1_000_000_000) is None
 
@@ -725,7 +725,7 @@ def test_a_legal_offset_outside_the_raw_readings_is_calibrated_not_refused():
     """P1-1: `a=1000, t=1105, b=1010` is causal for d=100 (1000 <= 1105-100 <= 1010) even
     though t lies outside [a, b]: comparing the two uncalibrated clocks directly would
     demand a zero offset and refuse every real one."""
-    from weaveprof.platforms.ppu import _pingpong_offset
+    from weaveprof.backends.ppu.backend import _pingpong_offset
 
     assert _pingpong_offset([(1000, 1105, 1010)], 1_000_000_000) == (100, 5)
     # A negative offset is equally legal: domain 1's timer reads behind domain 0's.
@@ -735,7 +735,7 @@ def test_a_legal_offset_outside_the_raw_readings_is_calibrated_not_refused():
 def test_rounds_that_contradict_each_other_are_refused_not_min_rtt_picked():
     """P1-1: round 1 allows d in [-1,9] and round 2 only [-11,1]. The minimum-RTT round
     would pick 4, which round 2 forbids; the intersection [-1,1] is the honest answer."""
-    from weaveprof.platforms.ppu import _pingpong_offset
+    from weaveprof.backends.ppu.backend import _pingpong_offset
 
     round1, round2 = (0, 9, 10), (0, 1, 12)
     assert (round1[1] - round1[2], round1[1] - round1[0]) == (-1, 9)
@@ -749,7 +749,7 @@ def test_rounds_that_contradict_each_other_are_refused_not_min_rtt_picked():
 
 def _calibration_mocks(monkeypatch, stdout: str, gpus=True, devices=True):
     """Stub the listing, compiler lookup and tool answers of a calibration attempt."""
-    from weaveprof.platforms import ppu as ppu_module
+    from weaveprof.backends.ppu import backend as ppu_module
 
     asked = []
 
@@ -773,7 +773,7 @@ def _calibration_mocks(monkeypatch, stdout: str, gpus=True, devices=True):
 
 
 def test_calibration_measures_the_offset_on_the_device_and_pins_the_probe(monkeypatch):
-    from weaveprof.platforms.ppu import _CALIBRATION_ROUNDS
+    from weaveprof.backends.ppu.backend import _CALIBRATION_ROUNDS
 
     # The stubbed device is (2, "GPU-a"); the probe self-reports that card's normalized UUID.
     lines = ["UUID a", "SM 3 23"] + [
@@ -807,8 +807,8 @@ def test_calibration_follows_the_callers_visible_card_when_run_json_declares_no_
     keyed them under card 0's UUID, so a run on card 1 found no calibration for its own
     card and its cross-domain timeline was refused.
     """
-    from weaveprof.platforms import nvidia as nvidia_module
-    from weaveprof.platforms import ppu as ppu_module
+    from weaveprof.backends.nvidia import backend as nvidia_module
+    from weaveprof.backends.ppu import backend as ppu_module
 
     cards = {
         0: "GPU-00000000-0000-0000-0000-000000000000",
@@ -855,7 +855,7 @@ def test_calibration_that_cannot_complete_returns_uncalibrated(monkeypatch, scen
     """P0-1: no multi-domain device, no probe, bad readings, or an unproven card identity
     -> None, so the gate refuses a unified timeline instead of the backend guessing an
     offset or attributing a measurement to the wrong card."""
-    from weaveprof.platforms import ppu as ppu_module
+    from weaveprof.backends.ppu import backend as ppu_module
 
     good = "\n".join(
         ["UUID a", "SM 3 23"] + [f"ROUND {a} {t} {b}" for a, t, b in _handshake_rounds()]

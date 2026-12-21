@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 
 from tests.unit.test_decode import PLAN, PROBE, make, two_warps
-from weaveprof import decode
-from weaveprof.export import Selection, select, trace
+from weaveprof.engine import decode
+from weaveprof.engine.export import Selection, select, trace
 
 # --- a reader of our own -------------------------------------------------------------
 
@@ -425,7 +425,7 @@ def test_pregrouped_export_scales_to_148_sms_by_16_warps_and_handles_unsorted_ro
     issues_arr["segment"] = np.arange(n_sms - 1, -1, -1) * warps_per_cta  # unsorted
     issues_arr["time"] = 15.0
 
-    from weaveprof.model import Timeline
+    from weaveprof.engine.model import Timeline
 
     tl = Timeline(
         warps_per_cta=warps_per_cta,
