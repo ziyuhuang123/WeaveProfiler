@@ -14,7 +14,7 @@ from weaveprof.engine.formats.probe import ProbeSpec
 from weaveprof.engine.formats.records import TAG_CLOSE, TAG_END, TAG_OPEN
 from weaveprof.engine.formats.vocab import Action, Check
 from weaveprof.engine.frontends import base as fb
-from weaveprof.engine.frontends.sass_binary import _cfg, _nvbit
+from weaveprof.engine.frontends.sass_binary import _cfg, _nvbit, _skeleton
 
 CONSTANTS_ENV, PLAN_ENV, PLAN_FILE = _nvbit.CONSTANTS_ENV, _nvbit.PLAN_ENV, _nvbit.PLAN_FILE
 _FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)\s*$")
@@ -267,6 +267,12 @@ class SassBinary:
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
         return [p for p in (sorted(copy_dir.rglob("*.sass")) if copy_dir.is_dir() else ())
                 if p.is_file() and not p.is_symlink() and kernel in p.read_text("utf-8", "replace")]
+
+    def inspect(
+        self, source_dir: Path, rel_files: list[str], kernel: str | None = None
+    ) -> dict:
+        """Extract offline CFG, loop-depth, and safe-region skeleton for disassembly files."""
+        return _skeleton.extract_skeleton(source_dir, rel_files, _parse_sass, kernel=kernel)
 
 
 def _plan_identity(plan: fb.InjectionPlan) -> tuple[str, str, int, str]:

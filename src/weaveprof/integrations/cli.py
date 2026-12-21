@@ -89,6 +89,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     cmd.set_defaults(run=_plan)
 
+    cmd = commands.add_parser(
+        "inspect",
+        help="extract an offline loop/branch skeleton and pre-verified probe candidates",
+    )
+    cmd.add_argument("source_dir", type=Path, help="the kernel's source; read only")
+    cmd.add_argument("--file", dest="files", action="append", help="relative file(s) to inspect")
+    cmd.add_argument("--kernel", help="optional function name filter")
+    cmd.set_defaults(run=_inspect)
+
     cmd = commands.add_parser("doctor", help="report facts about this machine, as one JSON line")
     cmd.set_defaults(run=_doctor)
 
@@ -178,6 +187,25 @@ def _plan(args: argparse.Namespace) -> int:
     return ExitCode.PASS
 
 
+def _inspect(args: argparse.Namespace) -> int:
+    """Extract an offline structural skeleton and pre-verified probe candidates."""
+    try:
+        answer = pipeline.inspect_sources(
+            args.source_dir, rel_files=args.files, kernel=args.kernel
+        )
+    except Rejected as refused:
+        code = (
+            ExitCode.STOP
+            if any(problem.who == "user" for problem in refused.problems)
+            else ExitCode.AGENT_CAN_FIX
+        )
+        feedback = Feedback(code=code, problems=refused.problems, next=refused.next)
+        print(feedback.model_dump_json(by_alias=True))
+        return code
+    print(json.dumps(answer, separators=(",", ":")))
+    return ExitCode.PASS
+
+
 def _doctor(args: argparse.Namespace) -> int:
     print(doctor.line(doctor.doctor()))
     return ExitCode.PASS
@@ -246,6 +274,25 @@ def _trace(args: argparse.Namespace) -> int:
         print(refused.next, file=sys.stderr)
         return ExitCode.STOP
     print(f"{answer['path']}  {answer['bytes']} bytes")
+    print(json.dumps(answer, separators=(",", ":")))
+    return ExitCode.PASS
+
+
+def _inspect(args: argparse.Namespace) -> int:
+    """Extract an offline structural skeleton and pre-verified probe candidates."""
+    try:
+        answer = pipeline.inspect_sources(
+            args.source_dir, rel_files=args.files, kernel=args.kernel
+        )
+    except Rejected as refused:
+        code = (
+            ExitCode.STOP
+            if any(problem.who == "user" for problem in refused.problems)
+            else ExitCode.AGENT_CAN_FIX
+        )
+        feedback = Feedback(code=code, problems=refused.problems, next=refused.next)
+        print(feedback.model_dump_json(by_alias=True))
+        return code
     print(json.dumps(answer, separators=(",", ":")))
     return ExitCode.PASS
 
