@@ -1,7 +1,6 @@
 """Unit tests for Correctness CI and Performance CI gating (`weaveprof gate`)."""
 
 import json
-from pathlib import Path
 from typing import Any
 
 from weaveprof.engine import checks, pipeline

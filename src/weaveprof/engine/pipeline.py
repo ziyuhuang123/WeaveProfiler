@@ -55,7 +55,6 @@ from weaveprof.engine.formats import paths, records
 from weaveprof.engine.formats import policy as policy_format
 from weaveprof.engine.formats import probe as probe_format
 from weaveprof.engine.formats import run as run_format
-from weaveprof.engine.formats.policy import GateResult
 from weaveprof.engine.formats.artifacts import (
     DIFF,
     FEEDBACK,
@@ -69,6 +68,7 @@ from weaveprof.engine.formats.artifacts import (
     records_name,
 )
 from weaveprof.engine.formats.feedback import Feedback, Problem, Rejected, read_input, read_json
+from weaveprof.engine.formats.policy import GateResult
 from weaveprof.engine.formats.probe import ProbeSpec
 from weaveprof.engine.formats.result import ProfileResult
 from weaveprof.engine.formats.run import RunSpec
