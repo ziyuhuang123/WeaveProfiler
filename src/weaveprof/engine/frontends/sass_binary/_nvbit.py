@@ -66,17 +66,35 @@ def target_sm(arch: str | None, env: Mapping[str, str]) -> str:
                 NVBIT_ENV)
 
 
+def _host_cxx() -> str | None:
+    found = shutil.which("g++") or shutil.which("c++")
+    return str(Path(found).resolve()) if found else None
+
+
+def _raw_plan_digest(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError as err:
+        raise _prob(f"cannot read the exact injection plan bytes: {path}", PLAN_ENV) from err
+    rows = raw.split(b"\n")
+    if rows[-1] == b"":
+        rows.pop()
+    if not raw or b"\r" in raw or any(not row for row in rows):
+        raise _prob("the injection plan contains a CR byte or an empty line", PLAN_ENV)
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _cache_key(src: str, sm: str, core: Path, flags: tuple[str, ...]) -> str:
     """Hash the complete toolchain identity and every recursively included header."""
     digest = hashlib.sha256()
     digest.update(src.encode("utf-8"))
+    digest.update(b"\0-DWP_NVBIT_DEVICE\0")
     digest.update(f"\0{sm}\0{flags!r}\0{_HOST_FLAGS!r}\0{_LINK_FLAGS!r}\0{_LINK_LIBS!r}\0".encode())
     for path in (core / "libnvbit.a", *sorted(core.rglob("*.h"))):
         digest.update(path.relative_to(core).as_posix().encode("utf-8"))
         digest.update(path.read_bytes() if path.is_file() else b"missing")
-    for name in ("nvcc", "c++", "g++"):
-        found = shutil.which(name)
-        if not found or (name == "g++" and shutil.which("c++")):
+    for found in (shutil.which("nvcc"), _host_cxx()):
+        if not found:
             continue
         resolved = str(Path(found).resolve())
         digest.update(resolved.encode("utf-8"))
@@ -110,11 +128,15 @@ def build(
         host_o, so_tmp = cache / f"host_{tag}.o", cache / f"wp_nvbit_{tag}.so"
         try:
             src_p.write_text(src, encoding="utf-8")
+            cxx = _host_cxx()
+            ccbin = ["-ccbin", cxx] if cxx else []
             for cmd in (
-                ["nvcc", "-c", "-DWP_NVBIT_DEVICE", *flags, str(src_p), "-o", str(inj_o)],
-                ["nvcc", "-c", *_HOST_FLAGS, gc, f"-I{core}", str(src_p), "-o", str(host_o)],
-                ["nvcc", *_LINK_FLAGS, gc, str(inj_o), str(host_o), f"-L{core}", *_LINK_LIBS,
-                 "-o", str(so_tmp)],
+                ["nvcc", "-c", "-DWP_NVBIT_DEVICE", *ccbin, *flags,
+                 str(src_p), "-o", str(inj_o)],
+                ["nvcc", "-c", *ccbin, *_HOST_FLAGS, gc, f"-I{core}",
+                 str(src_p), "-o", str(host_o)],
+                ["nvcc", *ccbin, *_LINK_FLAGS, gc, str(inj_o), str(host_o),
+                 f"-L{core}", *_LINK_LIBS, "-o", str(so_tmp)],
             ):
                 try:
                     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -146,9 +168,12 @@ def runtime_env(
     nvbit_raw = (env.get(NVBIT_ENV) or os.environ.get(NVBIT_ENV) or "").strip()
     if not nvbit_raw:
         raise _prob(f"{NVBIT_ENV} is required to profile .sass inputs", NVBIT_ENV)
+    plan_digest, func_digest, sm, _ = identity
+    if _raw_plan_digest(copy_dir / PLAN_FILE) != plan_digest:
+        raise _prob("the injection plan bytes differ from the trusted plan identity", PLAN_ENV,
+                    Check.STRUCTURE)
     so, sha = build(Path(nvbit_raw), copy_dir, arch, env)
     run_id = secrets.token_hex(8)
-    plan_digest, func_digest, sm, _ = identity
     c = constants
     packed = f"{int(c.counting)},{c.n_segments},{c.launch},{c.segment_log2},{c.warps_per_cta}"
     return {

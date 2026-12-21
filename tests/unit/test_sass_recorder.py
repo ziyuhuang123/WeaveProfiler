@@ -20,7 +20,7 @@ SOURCE = Path(runtime_pkg.__file__).parent / "wp_nvbit_tool.cu"
 TEXT = SOURCE.read_text(encoding="utf-8")
 DEVICE = TEXT.split("#else  // host half")[0]
 HOST = TEXT.split("#else  // host half")[1]
-REFUSE_INSTALL = "if (!install(ctx, f, dev, name)) { revoke(ctx, f); return; }"
+REFUSE_INSTALL = "if (!install(ctx, f, dev, name, stream)) { revoke(ctx, f); return; }"
 REVOKE = "nvbit_enable_instrumented(ctx, f, false)"
 
 
@@ -91,16 +91,20 @@ def test_p0_2_the_launch_ordinal_is_central_on_the_host_and_mutex_protected():
     opened segment 1, splicing one timeline out of two dispatches."""
     assert "std::map<FuncKey, uint64_t> g_ord;" in HOST
     assert "pending.next_ord = g_ord[{ctx, f}] + 1ull;" in HOST
-    assert "g_ord[{ctx, f}] = pending.next_ord;" in HOST
+    assert "g_ord[key] = pending.next_ord;" in HOST
     assert "++g_ord" not in HOST
     assert "std::lock_guard<std::mutex> lk(g_mu);" in HOST
-    assert "nvbit_set_at_launch(ctx, f, pending.token, stream);" in HOST
-    assert "nvbit_add_call_arg_launch_val64" in HOST
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    assert "nvbit_set_at_launch" not in HOST
+    assert "nvbit_add_call_arg_launch_val64" not in HOST
+    assert event.index("CUresult token_rc = cuMemsetD32Async") < event.index(
+        "g_launch_pending = pending;"
+    )
     # The device never selects on its own per-segment count.
     assert "seen != target_launch" not in DEVICE
     assert "h[2] = seen + 1u" not in DEVICE
     assert "wp_sat_add(h + 2, 1u" in DEVICE  # h[2] is only a launches-seen tally
-    assert "if (token == 0ull || !wp_claim(n_seg, cfg, token)) return;" in DEVICE
+    assert "if (token == 0ull || !wp_claim(n_seg, cfg, token)) goto done;" in DEVICE
 
 
 def test_p0_2_a_foreign_launch_cannot_write_into_an_open_segment():
@@ -161,7 +165,8 @@ def test_p0_3_exact_arch_and_every_site_and_exit_are_checked_before_enabling():
 def test_p0_3_a_plan_without_metadata_or_a_foreign_digest_never_reaches_the_device():
     init = HOST.split("void nvbit_at_init()")[1].split("void nvbit_at_cuda_event")[0]
     assert "meta && !g_func.empty() && g_n_ins > 0" in init
-    assert "plan.update(ln + \"\\n\");" in init
+    assert "Sha256 plan; plan.update(raw);" in init
+    assert "raw.find('\\r')" in init and "if (ln.empty()) { bad = true; continue; }" in init
     assert 'g_func_digest == env("WP_SASS_FUNC_DIGEST")' in init
     assert 'std::to_string(g_sm) == env("WP_SASS_EXPECTED_SM")' in init
     assert "g_plan_digest == want" in init
@@ -196,6 +201,7 @@ def test_p0_5_no_instruction_is_ever_synthesized_from_a_resource_delta():
     assert "+ sb" not in HOST and "max(1," not in HOST and "Op(" not in HOST
     assert '\\"inst_binary_observed\\":' in HOST
     assert "post.size() != pre_n || inst_fd != g_func_digest" in HOST
+    assert all("WP" + tag not in TEXT for tag in ("DBG", "DIAG", "TRACE"))
     assert '\\"inst_func_digest\\":" << json_str(inst_fd)' in HOST
     assert '\\"inserted_open\\":" << inserted_open' in HOST
     assert '\\"inserted_close\\":" << inserted_close' in HOST
@@ -204,8 +210,9 @@ def test_p0_5_no_instruction_is_ever_synthesized_from_a_resource_delta():
 
 def test_p1_2_the_lowest_active_lane_records_and_predicated_sites_are_guarded():
     assert "__activemask()" in DEVICE
-    assert "if (wp_lane() != (uint32_t)(__ffs((int)active) - 1)) return;" in DEVICE
-    assert "atomicExch(reinterpret_cast<uint32_t*>(live_ptr) + seg, active);" in DEVICE
+    assert "if (wp_lane() == leader) {" in DEVICE
+    assert "__syncwarp(active);" in DEVICE
+    assert "atomicExch(live + seg, active);" in DEVICE
     assert "if (lane != 0u) return" not in DEVICE
     install = HOST.split("bool install(")[1]
     assert install.count("nvbit_add_call_arg_guard_pred_val(ins)") == 2  # guarded probe + EXIT
@@ -303,7 +310,7 @@ def test_p1_5_g_done_is_registered_only_after_a_full_install_and_is_invalidated(
     assert event.index("if (!install(") < event.index("g_done[ctx].insert(f);")
     assert "API_CUDA_cuCtxDestroy_v2" in event
     assert "API_CUDA_cuModuleUnload" in event and "API_CUDA_cuLibraryUnload" in event
-    assert "g_done.erase(ctx);" in event
+    assert "erase_context(ctx);" in event and "erase_func(key);" in event
 
 
 def test_p1_5_the_host_ordinals_restart_when_the_helper_clears_the_buffer():
@@ -342,7 +349,8 @@ def test_p0_1_every_launch_rechecks_the_allocation_even_when_already_installed()
     assert "revoke(ctx, f); return;" in branch
     assert "nvbit_enable_instrumented(ctx, f, false)" in HOST.split("void revoke(")[1]
     assert "g_done[ctx].erase(f);" in HOST.split("void revoke(")[1]
-    assert event.index("} else if (!alloc_ok(dev))") < event.index("pending.next_ord")
+    alloc = event.index("} else if (!alloc_ok(dev))")
+    assert alloc < event.index("CUresult token_rc = cuMemsetD32Async", alloc)
 
 
 def test_p0_2_ordinals_reset_only_after_a_successful_memset_and_owner_is_read_atomically():
@@ -370,20 +378,24 @@ def test_p1_4_the_segment_index_and_the_probe_slot_bound_are_explicit():
     assert "wp_sat_add(h + 1, 1u" not in probe.split("uint64_t cyc")[0].split("if (co)")[0]
 
 
-def test_p1_5_unload_invalidates_the_contexts_install_state_and_ordinals():
-    """Audit P1-5: a reused CUfunction handle after module/library unload must re-verify."""
+def test_p1_5_context_destroy_invalidates_all_state_but_module_unload_is_scoped():
+    """A reused CUfunction handle must re-verify without resetting unrelated functions."""
     event = HOST.split("void nvbit_at_cuda_event(")[1]
-    unload = event.split("API_CUDA_cuCtxDestroy_v2")[1].split("\n    }")[0]
-    assert "is_exit && status != nullptr && *status == CUDA_SUCCESS" in unload
-    assert "reset_ordinals(ctx); g_done.erase(ctx); g_clear_seq.erase(ctx);" in unload
-    assert "cuMemFree(lit->second); g_live.erase(lit);" in event
+    assert "is_exit && status != nullptr && *status == CUDA_SUCCESS" in event
+    assert "if (cbid == API_CUDA_cuCtxDestroy_v2) { erase_context(ctx); return; }" in event
+    cleanup = HOST.split("void erase_context(")[1].split("void revoke(")[0]
+    assert "reset_ordinals(ctx);" in cleanup
+    assert "g_done.erase(ctx); g_clear_seq.erase(ctx);" in cleanup
+    assert "cuMemFree(lit->second);" in cleanup and "g_live.erase(ctx);" in cleanup
+    unload = event.split("const bool by_module")[1].split("return;")[0]
+    assert "kv.second == unloaded : kv.second == nullptr" in unload
+    assert "g_clear_seq.erase" not in unload and "g_done.erase(ctx)" not in unload
 
 
 def test_p1_5_teardown_preserves_committed_manifests():
-    event = HOST.split("void nvbit_at_cuda_event(")[1]
-    unload = event.split("API_CUDA_cuCtxDestroy_v2")[1].split("\n    }")[0]
-    assert "if (!it->second.committed) unlink(it->second.dst.c_str());" in unload
-    assert "it = g_pending.erase(it);" in unload
+    cleanup = HOST.split("void erase_context(")[1].split("void revoke(")[0]
+    assert "if (!it->second.committed) unlink(it->second.dst.c_str());" in cleanup
+    assert "it = g_pending.erase(it);" in cleanup
 
 
 def test_p0_1_alloc_descriptor_clear_sequence_precedes_zero_and_unlink_precedes_unmap(
@@ -439,3 +451,65 @@ def test_p0_1_alloc_descriptor_clear_sequence_precedes_zero_and_unlink_precedes_
         ("zero", 1), ("zero", 2),
     ]
     assert ("unmap", False) in events and not path.exists()
+
+
+def test_p0_r3_1_concurrent_entries_taint_the_function_before_any_ordinal_decision():
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    entry = event.split("if (!is_exit) {")[1].split("g_launch_pending = pending;")[0]
+    assert "std::set<FuncKey> g_inflight, g_tainted;" in HOST
+    assert "if (g_inflight.count(key) || g_tainted.count(key)) {" in entry
+    assert "g_tainted.insert(key); revoke(ctx, f); return;" in entry
+    assert entry.index("g_inflight.insert(key);") < entry.index("if (!install(")
+    assert "g_inflight.erase(key);" in event
+    assert "if (g_tainted.count(key)) { revoke(ctx, f); return; }" in event
+    assert event.index("g_inflight.erase(key);") < event.index("g_ord[key] = pending.next_ord;")
+
+
+def test_p0_r3_2_zero_revokes_every_manifest_but_keeps_commit_history():
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    zero = event.split("API_CUDA_cuMemsetD8_v2 ||")[1].split("if (!g_valid)")[0]
+    assert "for (const auto& dst : g_ctx_dsts[ctx]) unlink(dst.c_str());" in zero
+    assert "entry.second.committed = false;" in zero
+    assert "g_commit_seqs.erase" not in zero and "g_clear_seq.erase" not in zero
+    assert "g_ctx_dsts[ctx].insert(dst);" in HOST and "cuFuncGetModule(&mod, f)" in HOST
+
+
+def test_p0_r3_3_commit_history_is_ordered_unique_and_serialized():
+    commit = HOST.split("bool commit(")[1].split("\n}")[0]
+    assert "if (!seqs.empty() && seq <= seqs.back()) return false;" in commit
+    assert '\\"clear_seq\\":" << seq' in commit
+    assert '\\"committed_clear_seqs\\":" << history.str()' in commit
+    assert commit.index("std::rename") < commit.index("seqs.push_back(seq);")
+
+
+def test_p0_3_constant_false_branches_have_no_target_and_open_synchronizes_all_lanes():
+    assert "ins->isPredNeg() && ins->getPredNum() == 7) return -1;" in HOST
+    opened = DEVICE.split("void wp_sass_open(")[1].split("\n}")[0]
+    assert "return;" not in opened
+    assert opened.index("atomicOr(h, WP_STATE_OPEN);") < opened.index("__syncwarp(active);")
+
+
+def test_p0_r4_launch_tokens_use_one_coherent_per_context_device_state_buffer():
+    assert (
+        "return (uint64_t)atomicAdd(reinterpret_cast<unsigned long long*>(state_ptr), 0ull);"
+        in DEVICE
+    )
+    for fn in ("wp_sass_open", "wp_sass_probe", "wp_sass_close"):
+        body = DEVICE.split(f"void {fn}(")[1].split("\n}")[0]
+        assert "const uint64_t token = wp_read_token(state_ptr);" in body
+    for fn in ("wp_sass_open", "wp_sass_close"):
+        body = DEVICE.split(f"void {fn}(")[1].split("\n}")[0]
+        assert "reinterpret_cast<uint32_t*>(state_ptr + 8ull)" in body
+    install = HOST.split("bool install(")[1].split("void reset_ordinals")[0]
+    assert "(2ull + (uint64_t)g_nseg) * sizeof(uint32_t)" in install
+    assert "cuMemsetD8Async(live, 0, bytes, stream)" in install
+    assert install.count("nvbit_add_call_arg_const_val64") == 3
+    event = HOST.split("void nvbit_at_cuda_event(")[1]
+    assert "std::map<CUcontext, CUstream> g_last_stream;" in HOST
+    assert "std::map<CUcontext, bool> g_has_stream;" in HOST
+    assert "g_last_stream[ctx] != stream && cuCtxSynchronize()" in event
+    assert "cuMemsetD32Async(g_live[ctx], (uint32_t)pending.token, 1, stream)" in event
+    assert "cuMemsetD32Async(g_live[ctx] + 4, (uint32_t)(pending.token >> 32), 1, stream)" in event
+    assert "cuMemcpyHtoDAsync" not in event
+    cleanup = HOST.split("void erase_context(")[1].split("void revoke(")[0]
+    assert "g_last_stream.erase(ctx); g_has_stream.erase(ctx);" in cleanup
