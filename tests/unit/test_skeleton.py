@@ -76,7 +76,7 @@ def test_sass_skeleton_finds_warp_dispatch_loops_and_cfg_safe_candidates(tmp_pat
 
     # Escaping-exit block (0x00c0..0x00f0 with @P2 EXIT) must NOT be suggested as one span.
     lines_map = {
-        "c0": next(i + 1 for i, l in enumerate(SAMPLE_SASS.splitlines()) if "/*00c0*/" in l),
-        "f0": next(i + 1 for i, l in enumerate(SAMPLE_SASS.splitlines()) if "/*00f0*/" in l),
+        "c0": next(i + 1 for i, row in enumerate(SAMPLE_SASS.splitlines()) if "/*00c0*/" in row),
+        "f0": next(i + 1 for i, row in enumerate(SAMPLE_SASS.splitlines()) if "/*00f0*/" in row),
     }
     assert all(c["lines"] != [lines_map["c0"], lines_map["f0"]] for c in fn["candidate_regions"])
