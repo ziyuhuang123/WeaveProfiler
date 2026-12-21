@@ -276,6 +276,27 @@ std::string counts_json(const std::vector<Instr*>& v, int* stl, int* ldl) {
     for (const auto& kv : m) { if (k++) o += ","; o += json_str(kv.first) + ":" + std::to_string(kv.second); }
     return o + "}";
 }
+// The exposed instruction sequence itself, in order, and the spans its backward branches
+// cover, by index. The host reads these for structure and spill attribution: a local-memory
+// byte delta is reported as bytes and never turned into an instruction count.
+std::string mnemonics_json(const std::vector<Instr*>& v) {
+    std::string o = "[";
+    for (size_t i = 0; i < v.size(); ++i) { if (i) o += ","; o += json_str(v[i]->getOpcodeShort()); }
+    return o + "]";
+}
+std::string loops_json(const std::vector<Instr*>& v) {
+    std::map<uint32_t, size_t> at;
+    for (size_t i = 0; i < v.size(); ++i) at[v[i]->getOffset()] = i;
+    std::string o = "["; size_t k = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        long long t = branch_target(v[i]);
+        auto hit = t < 0 ? at.end() : at.find((uint32_t)t);
+        if (hit == at.end() || hit->second > i) continue;
+        if (k++) o += ",";
+        o += "[" + std::to_string(hit->second) + "," + std::to_string(i) + "]";
+    }
+    return o + "]";
+}
 void add_consts(Instr* ins) { for (uint32_t v : {g_nseg, g_cfg}) nvbit_add_call_arg_const_val32(ins, v); }
 // Identity checks, then installation, then the manifest. False unless the plan matches.
 bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name) {
@@ -342,6 +363,7 @@ bool install(CUcontext ctx, CUfunction f, CUdevice dev, const std::string& name)
        << ",\"inst_regs\":" << iregs << ",\"inst_shared\":" << ishared << ",\"inst_local\":" << ilocal << ",\"local_bytes_delta\":" << (ilocal-olocal)
        << ",\"orig_stl\":" << ostl << ",\"inst_stl\":" << istl << ",\"orig_ldl\":" << oldl << ",\"inst_ldl\":" << ildl
        << ",\"inst_binary_observed\":" << (observed ? "true" : "false") << ",\"orig_counts\":" << oc << ",\"inst_counts\":" << ic
+       << ",\"inst_mnemonics\":" << mnemonics_json(post) << ",\"inst_loop_spans\":" << loops_json(post)
        << ",\"installed_sites\":[";
     for (size_t i = 0; i < sites.size(); ++i) { if (i) os << ","; os << sites[i]; }
     os << "],\"installed_tags\":["; size_t k = 0;

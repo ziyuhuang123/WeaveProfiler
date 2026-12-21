@@ -11,6 +11,8 @@ or choosing GPUs (read from `CUDA_VISIBLE_DEVICES` inside the run).
 
 import contextlib
 import ctypes
+import hashlib
+import json
 import math
 import os
 import pwd
@@ -35,9 +37,12 @@ from weaveprof.backends.base import (
     HardwareCurve,
     Platform,
     PowerSampler,
+    RuntimeEvidence,
+    RuntimeExpectation,
     Tool,
     UnitLimits,
     Vendor,
+    VerifiedManifest,
 )
 from weaveprof.engine.formats.feedback import Problem, Rejected
 from weaveprof.engine.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
@@ -632,20 +637,64 @@ class Nvidia(Vendor):
     def program_version(self, program: str) -> str | None:
         return _version(program)
 
-    def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
-        """Read SASS, register/shared-memory usage, instructions, and probe tags via `cuobjdump`."""
-        found = []
+    def runtime_evidence(self, expect: RuntimeExpectation) -> RuntimeEvidence | None:
+        """Load and verify one run's per-device manifests, scoped by (run_id, pid, gpu_uuid)."""
+        return _load_runtime(expect)
+
+    def read_binaries(
+        self, files: Sequence[Path], *, evidence: RuntimeEvidence | None = None
+    ) -> tuple[Instance, ...]:
+        """Read SASS, register/shared-memory usage, instructions, and probe tags.
+
+        A compiled file is read with `cuobjdump`; a disassembled-text build (`.sass`) is read
+        as it stands. When the copy also holds an injection plan, the instrumented instance
+        comes from `evidence` - what the injector really installed and measured - and never
+        from the build-time text it started from. Reading such a copy without evidence is
+        refused: structure and occupancy must not judge a binary nobody saw.
+        """
+        found: list[Instance] = []
         for file in files:
-            sass = _cuobjdump("-sass", file)
+            text = file.suffix == ".sass"
+            if text and (not file.is_file() or file.is_symlink()):
+                continue
+            sass = file.read_text("utf-8", "replace") if text else _cuobjdump("-sass", file)
             if sass is None:
                 continue
-            resources = _resources(_cuobjdump("-res-usage", file) or "")
+            resources = _resources(sass if text else (_cuobjdump("-res-usage", file) or ""))
+            plan_dir = _plan_dir(file) if text else None
+            if plan_dir is not None and (
+                evidence is None or not evidence.manifests or evidence.plan_dir != plan_dir
+            ):
+                raise _runtime_refusal(
+                    "the instrumented copy holds an injection plan but no verified "
+                    "post-instrumentation evidence was loaded for it",
+                    {"plan_dir": str(plan_dir)},
+                )
             for arch, name, body, addresses in _functions(sass):
                 usage = _lookup_resources(resources, arch, name)
                 if usage is None:
+                    if text:
+                        raise Rejected(
+                            [Problem(
+                                check=Check.INPUT,
+                                what=f"{file.name} lists no REG/SHARED usage for {name}; "
+                                "disassemble with `cuobjdump -sass -res-usage` so the "
+                                "original build's resources are stated, not guessed",
+                                action=Action.NONE, who="user",
+                            )],
+                            "Ask the user for a disassembly that carries resource usage.",
+                        )
                     raise ValueError(f"{file}: cuobjdump -res-usage does not list {name}")
                 registers, shared = usage
                 mnemonics = _mnemonics(body)
+                installed = (
+                    _installed_instance(file, arch, name, body, registers, shared, evidence)
+                    if plan_dir is not None
+                    else None
+                )
+                if installed is not None:
+                    found.append(installed)
+                    continue
                 found.append(
                     Instance(
                         file,
@@ -654,11 +703,298 @@ class Nvidia(Vendor):
                         registers,
                         shared,
                         dict(Counter(mnemonics)),
-                        _tags(body),
+                        frozenset() if text else _tags(body),
                         _code(body, addresses, mnemonics),
                     )
                 )
         return tuple(found)
+
+
+# The runtime injector's contract: the plan it read, the manifest it wrote, and the identity
+# the engine handed the run. Spelled here as this vendor's own names; a test holds them equal
+# to the frontend's and the target-process helper's, the way `records.bin` is held equal.
+PLAN_FILE = ".wp_sass_plan.tsv"
+RUNTIME_PREFIX = ".wp_sass_runtime."
+RUN_ID_ENV = "WP_SASS_RUN_ID"
+PLAN_DIGEST_ENV = "WP_SASS_PLAN_DIGEST"
+TOOL_SHA_ENV = "WP_SASS_TOOL_SHA256"
+_RUNTIME_INTS = (
+    "pid", "sm", "orig_instrs", "inst_instrs", "first_pc", "last_pc",
+    "orig_regs", "inst_regs", "orig_shared", "inst_shared", "orig_local", "inst_local",
+    "local_bytes_delta", "orig_stl", "inst_stl", "orig_ldl", "inst_ldl",
+)
+_RUNTIME_STRS = ("run_id", "gpu_uuid", "function", "plan_digest", "func_digest", "tool_so_sha256")
+_RUNTIME_LISTS = ("orig_counts", "inst_counts", "inst_mnemonics", "inst_loop_spans",
+                  "installed_sites", "installed_tags")
+
+
+def _runtime_refusal(
+    what: str, measured: dict[str, Any], chk: Check = Check.ENVIRONMENT
+) -> Rejected:
+    return Rejected(
+        [Problem(check=chk, what=what, action=Action.NONE, who="user", measured=measured)],
+        "Tell the user the runtime injector left no verifiable post-instrumentation evidence: "
+        "structure and occupancy cannot judge an unknown resource state, and it is not a pass.",
+    )
+
+
+def _plan_dir(file: Path) -> Path | None:
+    """The copy root an injection plan sits in, at most two levels above a nested source."""
+    for folder in (file.parent, file.parent.parent):
+        if (folder / PLAN_FILE).is_file():
+            return folder
+    return None
+
+
+def _plan_meta(plan_dir: Path) -> tuple[str, int, str, str] | None:
+    """`(function, sm, func_digest, plan_digest)` from the plan's metadata line."""
+    try:
+        head = (plan_dir / PLAN_FILE).read_text("utf-8").splitlines()[0].split("\t")
+    except (OSError, IndexError):
+        return None
+    if len(head) != 9 or head[0] != "#meta":
+        return None
+    try:
+        return head[2], int(head[8]), head[6], head[7]
+    except ValueError:
+        return None
+
+
+def _plan_sites(plan_dir: Path) -> list[dict[str, Any]]:
+    """The sites the plan declares, in the manifest's shape: exactly these must be installed.
+
+    A probe the plan never declared, a declared one missing, or one moved to another PC or
+    ipoint is not the planned kernel."""
+    rows: list[dict[str, Any]] = []
+    for ln in (plan_dir / PLAN_FILE).read_text("utf-8").splitlines():
+        if not ln or ln.startswith("#"):
+            continue
+        f = ln.split("\t")
+        try:
+            if len(f) != 5:
+                raise ValueError(ln)
+            rows.append({"pc": int(f[1], 16), "after": f[2] == "1", "tag": int(f[3], 16),
+                         "guarded": f[4] == "1"})
+        except ValueError as err:
+            raise _runtime_refusal(
+                "the injection plan carries a malformed site row", {"row": ln}) from err
+    return rows
+
+
+def _arch_number(arch: str | None) -> int:
+    m = re.match(r"^sm_(\d+)", arch or "")
+    return int(m.group(1)) if m else -1
+
+
+def _load_runtime(expect: RuntimeExpectation) -> RuntimeEvidence:
+    """One run's manifests, each scoped by (run_id, pid, gpu_uuid) and matched to the plan.
+
+    A file left by another run, process or device is never read: the name is built from this
+    run's own identity, and every field the injector wrote is matched against what the engine
+    handed the run and against the plan in the copy it read.
+    """
+    env = expect.run_env
+    run_id = str(env.get(RUN_ID_ENV) or "")
+    want_plan = str(env.get(PLAN_DIGEST_ENV) or "")
+    want_tool = str(env.get(TOOL_SHA_ENV) or "")
+    meta = _plan_meta(expect.plan_dir)
+    if not run_id or not want_plan or not want_tool or meta is None or not expect.targets:
+        raise _runtime_refusal(
+            "the run was handed no complete runtime identity: a run id, a plan digest, a tool "
+            "hash, an injection plan and at least one process are all required to scope evidence",
+            {"plan_dir": str(expect.plan_dir), "run_id": run_id, "targets": len(expect.targets)},
+        )
+    function, sm, func_digest, plan_digest = meta
+    if plan_digest != want_plan:
+        raise _runtime_refusal(
+            "the plan in the instrumented copy is not the plan this run was handed",
+            {"expected": want_plan, "found": plan_digest},
+        )
+    planned = sorted((s["pc"], s["after"], s["tag"], s["guarded"])
+                     for s in _plan_sites(expect.plan_dir))
+    manifests = []
+    for pid, uuid in expect.targets:
+        name = f"{RUNTIME_PREFIX}{run_id}.{pid}.{uuid}.json"
+        want = {
+            "run_id": run_id, "pid": pid, "gpu_uuid": uuid, "function": function, "sm": sm,
+            "plan_digest": plan_digest, "func_digest": func_digest, "tool_so_sha256": want_tool,
+        }
+        one = _verified_manifest(expect.plan_dir / name, name, want)
+        got = sorted((s["pc"], s["after"], s["tag"], s["guarded"])
+                     for s in one.fields["installed_sites"])
+        if got != planned:
+            raise _runtime_refusal(
+                f"{name} installed sites that are not exactly the plan's sites",
+                {"manifest": name, "installed": got, "planned": planned}, Check.STRUCTURE)
+        manifests.append(one)
+    return RuntimeEvidence(expect.plan_dir, tuple(manifests))
+
+
+def _verified_manifest(path: Path, name: str, want: Mapping[str, Any]) -> VerifiedManifest:
+    if path.is_symlink() or not path.is_file():
+        raise _runtime_refusal(
+            f"the runtime injector wrote no manifest for this run's process: {name}",
+            {"manifest": name},
+        )
+    raw = path.read_bytes()
+    try:
+        fields = json.loads(raw)
+    except ValueError:
+        fields = None
+    if not isinstance(fields, dict):
+        raise _runtime_refusal(f"{name} is not a readable JSON object", {"manifest": name})
+    missing = sorted(
+        k for k in (*_RUNTIME_STRS, *_RUNTIME_INTS, *_RUNTIME_LISTS, "inst_binary_observed")
+        if k not in fields
+    )
+    if missing:
+        raise _runtime_refusal(
+            f"{name} omits required post-instrumentation evidence",
+            {"manifest": name, "missing": missing},
+        )
+    bad = sorted(
+        k for k in _RUNTIME_INTS
+        if not isinstance(fields[k], int) or isinstance(fields[k], bool)
+    ) + sorted(k for k in _RUNTIME_STRS if not isinstance(fields[k], str) or not fields[k])
+    if bad:
+        raise _runtime_refusal(
+            f"{name} carries fields of the wrong type or empty", {"manifest": name, "fields": bad}
+        )
+    wrong = {k: {"expected": v, "found": fields[k]} for k, v in want.items() if fields[k] != v}
+    if wrong:
+        raise _runtime_refusal(
+            f"{name} belongs to another run, process, device, plan or binary",
+            {"manifest": name, "mismatch": wrong},
+        )
+    _check_counts(name, fields)
+    return VerifiedManifest(
+        name, "sha256:" + hashlib.sha256(raw).hexdigest(),
+        int(fields["pid"]), str(fields["gpu_uuid"]), fields,
+    )
+
+
+def _check_counts(name: str, f: Mapping[str, Any]) -> None:
+    """The evidence must agree with itself before any of it is used.
+
+    Every number here is one the injector wrote. A local-memory byte delta is checked as a
+    byte difference and reported as bytes; it is never turned into an instruction count.
+    """
+    n, o = int(f["inst_instrs"]), int(f["orig_instrs"])
+    counts_ok = all(
+        isinstance(f[k], dict)
+        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in f[k].values())
+        for k in ("orig_counts", "inst_counts")
+    )
+    spans, sites, tags = f["inst_loop_spans"], f["installed_sites"], f["installed_tags"]
+    spans_ok = isinstance(spans, list) and all(
+        isinstance(s, list) and len(s) == 2 and all(isinstance(i, int) for i in s)
+        and 0 <= s[0] <= s[1] < n
+        for s in spans
+    )
+    sites_ok = isinstance(sites, list) and all(
+        isinstance(s, dict) and {"pc", "after", "tag", "guarded"} <= set(s)
+        and isinstance(s["pc"], int) and isinstance(s["tag"], int)
+        and isinstance(s["after"], bool) and isinstance(s["guarded"], bool)
+        for s in sites
+    )
+    tags_ok = isinstance(tags, list) and all(isinstance(t, int) for t in tags)
+    checks = {
+        "positive_instruction_counts": n > 0 and o > 0,
+        "mnemonics_cover_every_instruction": (
+            isinstance(f["inst_mnemonics"], list) and len(f["inst_mnemonics"]) == n
+            and all(isinstance(m, str) and m for m in f["inst_mnemonics"])
+        ),
+        "counts_are_nonnegative_integers": counts_ok,
+        "histogram_is_exactly_the_instruction_sequence": (
+            counts_ok and isinstance(f["inst_mnemonics"], list)
+            and dict(Counter(f["inst_mnemonics"])) == f["inst_counts"]
+        ),
+        "counts_sum_to_instruction_totals": (
+            counts_ok and sum(f["inst_counts"].values()) == n
+            and sum(f["orig_counts"].values()) == o
+        ),
+        "stack_counts_match_the_histogram": (
+            counts_ok and all(
+                f["inst_counts"].get(k.upper(), 0) == f[f"inst_{k}"]
+                and f["orig_counts"].get(k.upper(), 0) == f[f"orig_{k}"]
+                for k in ("stl", "ldl")
+            )
+        ),
+        "local_bytes_delta_is_the_byte_difference": (
+            f["local_bytes_delta"] == f["inst_local"] - f["orig_local"]
+        ),
+        "loop_spans_index_the_instruction_sequence": spans_ok,
+        "installed_sites_are_well_formed": sites_ok,
+        "installed_tags_cover_every_site_and_both_anchors": (
+            tags_ok and sites_ok and {s["tag"] for s in sites} | {TAG_OPEN, TAG_CLOSE} <= set(tags)
+        ),
+        "the_post_instrumentation_binary_was_observed": f["inst_binary_observed"] is True,
+    }
+    failed = sorted(k for k, ok in checks.items() if not ok)
+    if failed:
+        raise _runtime_refusal(
+            f"{name} does not agree with itself, so it cannot prove what was installed",
+            {"manifest": name, "failed": failed}, Check.STRUCTURE,
+        )
+
+
+def _one_view(evidence: RuntimeEvidence) -> Mapping[str, Any]:
+    """The instrumented view every device of this run agreed on, or a refusal.
+
+    Two devices installing different code or different resources leave no one instrumented
+    kernel to judge; picking either would measure a kernel the other never ran.
+    """
+    keys = (
+        "orig_instrs", "inst_instrs", "orig_regs", "inst_regs", "orig_shared", "inst_shared",
+        "orig_local", "inst_local", "orig_counts", "inst_counts", "inst_mnemonics",
+        "inst_loop_spans", "installed_tags", "inst_binary_observed",
+    )
+    first = evidence.manifests[0].fields
+    for one in evidence.manifests[1:]:
+        diff = [k for k in keys if one.fields[k] != first[k]]
+        if diff:
+            raise _runtime_refusal(
+                "the devices of this run installed different instrumented code or resources",
+                {"disagreeing": diff, "devices": [m.gpu_uuid for m in evidence.manifests]},
+                Check.STRUCTURE,
+            )
+    return first
+
+
+def _installed_instance(
+    file: Path, arch: str | None, name: str, body: list[str], registers: int, shared: int,
+    evidence: RuntimeEvidence,
+) -> Instance | None:
+    """The instrumented instance of the function the injector reported, or None.
+
+    None for the text's other architectures: they hold no probes and never ran, so they keep
+    the build-time reading. For the one that ran, every number comes from the manifest, and
+    the text is used only to prove it is the original binary the injector started from.
+    """
+    first = evidence.manifests[0].fields
+    if name != first["function"] or _arch_number(arch) != int(first["sm"]):
+        return None
+    view = _one_view(evidence)
+    if int(view["orig_instrs"]) != len(body) or (
+        int(view["orig_regs"]), int(view["orig_shared"])
+    ) != (registers, shared):
+        raise _runtime_refusal(
+            f"{file.name}: the disassembled text is not the original binary the injector "
+            "verified, so it cannot stand in for the original build",
+            {"text_instructions": len(body), "manifest_instructions": view["orig_instrs"],
+             "text_registers": registers, "manifest_registers": view["orig_regs"],
+             "text_shared": shared, "manifest_shared": view["orig_shared"]},
+            Check.STRUCTURE,
+        )
+    spans = view["inst_loop_spans"]
+    code = tuple(
+        Op(mnemonic=m, in_loop=any(lo <= i <= hi for lo, hi in spans), probe=None)
+        for i, m in enumerate(view["inst_mnemonics"])
+    )
+    return Instance(
+        file, name, arch, int(view["inst_regs"]), int(view["inst_shared"]),
+        dict(view["inst_counts"]), frozenset(view["installed_tags"]), code,
+    )
 
 
 # SASS disassembly patterns for probe stores, anchors, loops, and resource usage.
