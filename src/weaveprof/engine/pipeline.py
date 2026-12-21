@@ -577,6 +577,47 @@ def _no_trace(what: str, then: str) -> Rejected:
     return Rejected([problem], then)
 
 
+def inspect_sources(
+    source_dir: Path,
+    *,
+    rel_files: Sequence[str] | None = None,
+    kernel: str | None = None,
+) -> dict[str, Any]:
+    """Extract an offline structural skeleton and pre-verified probe candidates."""
+    src = Path(source_dir)
+    if not src.is_dir():
+        raise _stop(Check.INPUT, f"source directory does not exist: {src}")
+    if rel_files:
+        chosen = list(rel_files)
+        for rel in chosen:
+            if not (src / rel).is_file():
+                raise _stop(Check.INPUT, f"source file not found: {src / rel}")
+    else:
+        supported = {
+            sfx for fe in _all_frontends() if hasattr(fe, "inspect") for sfx in fe.suffixes
+        }
+        chosen = sorted(
+            p.relative_to(src).as_posix()
+            for p in src.rglob("*")
+            if p.is_file() and not p.is_symlink() and p.suffix in supported
+        )
+        if not chosen:
+            raise _stop(Check.INPUT, f"no inspectable kernel files found under {src}")
+    fe = for_sources(chosen)
+    if not hasattr(fe, "inspect"):
+        raise _stop(
+            Check.INPUT,
+            f"offline skeleton inspection is not yet implemented for frontend {fe.name!r}",
+        )
+    return fe.inspect(src, chosen, kernel=kernel)
+
+
+def _all_frontends() -> tuple[Any, ...]:
+    from weaveprof.engine.frontends import FRONTENDS
+
+    return FRONTENDS
+
+
 def gate(
     out_dir: Path,
     source_dir: Path,
