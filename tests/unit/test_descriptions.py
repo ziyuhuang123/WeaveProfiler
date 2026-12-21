@@ -944,3 +944,11 @@ def test_every_vendor_answers_collector_environment_with_an_empty_default():
     args = (HardwareMode.DIRECT, False, {}, Path("/tmp/raw"), None)
     assert Vendor.collector_environment(None, *args) == {}
     assert nvidia.Nvidia().collector_environment(*args, output_dir=Path("/tmp/out")) == {}
+
+def test_model_names_are_stable_and_unique_across_vendor_directories():
+    assert {"mi308x", "zw_m890p", "h20", "b200", "b300"} <= set(platforms.known())
+    for name in platforms.known():
+        model = platforms.load(name)
+        assert platforms.vendor_of(model).name == model.vendor
+    with pytest.raises(ValueError, match="no device description"):
+        platforms.load("amd/mi308x")
