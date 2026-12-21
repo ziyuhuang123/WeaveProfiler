@@ -10,10 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof import cli, hosts, install, platforms
-from weaveprof.hosts.base import NAME, SKILL
-from weaveprof.install import _files, _hosts
-from weaveprof.platforms.base import Detection, Gpu
+from weaveprof import backends as platforms
+from weaveprof.backends.base import Detection, Gpu
+from weaveprof.integrations import cli, hosts, install
+from weaveprof.integrations.hosts.base import NAME, SKILL
+from weaveprof.integrations.install import _files, _hosts
 
 SDK_HERE = importlib.util.find_spec("mcp") is not None
 
@@ -376,7 +377,7 @@ def test_a_machine_with_nothing_to_register_is_told_that_and_not_to_install_thin
         ("mcp.types", False),
         ("pydantic", False),
         ("weaveprof", True),
-        ("weaveprof.formats", True),
+        ("weaveprof.engine.formats", True),
         ("weaveprof.integrations.mcp_server", True),
         (None, True),
     ],
@@ -387,7 +388,7 @@ def test_whose_module_failed_decides_whose_problem_it_is(name, ours):
 
 def test_the_engine_s_own_breakage_is_not_handed_to_the_person(monkeypatch):
     def broken(name):
-        raise ImportError("as if one of ours were broken", name="weaveprof.formats")
+        raise ImportError("as if one of ours were broken", name="weaveprof.engine.formats")
 
     monkeypatch.setattr(_hosts.importlib, "import_module", broken)
     with pytest.raises(ImportError, match="as if one of ours"):
@@ -398,7 +399,7 @@ def test_installing_does_not_pull_the_server_s_packages_into_the_import_chain(tm
     driver = tmp_path / "what_importing_install_loads.py"
     driver.write_text(
         "import sys\n"
-        "import weaveprof.install  # noqa: F401\n"
+        "import weaveprof.integrations.install  # noqa: F401\n"
         "print('mcp' in sys.modules, 'weaveprof.integrations.mcp_server' in sys.modules)\n",
         encoding="utf-8",
     )

@@ -11,11 +11,11 @@ import numpy as np
 import pytest
 
 from tests.unit.test_decode import PLAN, PROBE, two_warps
-from weaveprof import capture, decode, pipeline, seal
-from weaveprof.export import Selection, figure
-from weaveprof.formats import artifacts
-from weaveprof.formats.seal import Status
-from weaveprof.model import CaptureData, PowerData
+from weaveprof.engine import capture, decode, pipeline, seal
+from weaveprof.engine.export import Selection, figure
+from weaveprof.engine.formats import artifacts
+from weaveprof.engine.formats.seal import Status
+from weaveprof.engine.model import CaptureData, PowerData
 
 
 def _hw_with_clock(span_ns: int, n: int = 12) -> np.ndarray:

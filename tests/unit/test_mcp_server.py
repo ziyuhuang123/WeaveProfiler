@@ -7,16 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof import cli, doctor, pipeline, seal
-from weaveprof.export import Selection
-from weaveprof.formats.result import ProfileResult
-from weaveprof.formats.seal import Status, VerifyResult
-from weaveprof.formats.vocab import ExitCode, HardwareMode
+from weaveprof.engine import doctor, pipeline, seal
+from weaveprof.engine.export import Selection
+from weaveprof.engine.formats.result import ProfileResult
+from weaveprof.engine.formats.seal import Status, VerifyResult
+from weaveprof.engine.formats.vocab import ExitCode, HardwareMode
+from weaveprof.integrations import cli
 
 mcp = pytest.importorskip("mcp", reason="the MCP SDK is only needed by `weaveprof mcp`")
 Client = mcp.Client
 
-from weaveprof import mcp_server  # noqa: E402 - needs the skip above
+from weaveprof.integrations import mcp_server  # noqa: E402 - needs the skip above
 
 
 def asked(coroutine):
