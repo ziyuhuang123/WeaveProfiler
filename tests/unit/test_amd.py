@@ -822,3 +822,14 @@ def test_per_dispatch_aggregates_carry_their_exact_dispatch_identity():
     assert table["dispatch_id"].tolist() == [1, 2]
     assert table["correlation_id"].tolist() == [7, 8]
     assert table["tensor_active_pct"][0] > table["tensor_active_pct"][1]
+
+
+def test_has_cap_perfmon_accepts_cap_sys_admin_or_cap_perfmon(tmp_path, monkeypatch):
+    status = tmp_path / "status"
+    monkeypatch.setattr(amd, "PROC_STATUS", status)
+    status.write_text("Name:\tpython\nCapEff:\t0000001cfdbdffff\n", encoding="ascii")
+    assert amd._has_cap_perfmon() is True
+    status.write_text("Name:\tpython\nCapEff:\t0000004000000000\n", encoding="ascii")
+    assert amd._has_cap_perfmon() is True
+    status.write_text("Name:\tpython\nCapEff:\t0000000000000000\n", encoding="ascii")
+    assert amd._has_cap_perfmon() is False
