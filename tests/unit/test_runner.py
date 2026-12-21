@@ -257,7 +257,7 @@ def test_the_program_gets_the_allow_list_not_the_login_environment(copy, monkeyp
     assert "SECRET_API_KEY = None" in text and "CUDA_X = visible" in text
     assert f"HOME = {copy.parent / 'home-orig'}" in text
     assert "engine not importable" in text
-    assert f"helper at {copy.parent / 'helper' / 'weaveprof' / 'runonce'}" in text
+    assert f"helper at {copy.parent / 'helper' / 'weaveprof'}" in text
     assert outcome.exit_code == 0 and outcome.started
 
 
@@ -328,14 +328,13 @@ def test_the_helper_directory_holds_only_the_helper(copy):
     files = sorted(str(p.relative_to(helper)) for p in helper.rglob("*") if p.is_file())
     assert files == [
         "weaveprof/__init__.py",
-        "weaveprof/runonce/__init__.py",
-        "weaveprof/runonce/wp_runonce.c",
-        "weaveprof/runonce/wp_runonce_hip.c",
+        "weaveprof/backends/runtimes/cuda/wp_runonce.c",
+        "weaveprof/backends/runtimes/hip/wp_runonce_hip.c",
+        "weaveprof/runonce.py",
     ]
-    assert (
-        Path(helper, "weaveprof", "runonce", "wp_runonce.c").read_bytes()
-        == (Path(runner.weaveprof.__file__).parent / "runonce" / "wp_runonce.c").read_bytes()
-    )
+    installed = Path(runner.weaveprof.__file__).parent.parent
+    for name in files:
+        assert (helper / name).read_bytes() == (installed / name).read_bytes()
 
 
 # --- environment isolation, process cleanup, and secret masking -----------------

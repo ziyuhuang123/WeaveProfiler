@@ -133,7 +133,7 @@ def test_the_helper_library_and_the_engine_spell_the_records_file_the_same():
     weaveprof, which the test below pins. So the agreement is checked here instead, and
     this is the test that fails if either side is renamed alone.
     """
-    source = (ROOT / "runonce" / "__init__.py").read_text()
+    source = (ROOT / "runonce.py").read_text()
     assert f'"{artifacts.RECORDS}"' in source, (
         f"the helper library no longer writes {artifacts.RECORDS}; the engine reads that "
         "name from its run directory and cannot ask it for the name"
@@ -141,7 +141,7 @@ def test_the_helper_library_and_the_engine_spell_the_records_file_the_same():
 
 
 def test_helper_library_uses_only_the_standard_library():
-    tree = ast.parse((ROOT / "runonce" / "__init__.py").read_text())
+    tree = ast.parse((ROOT / "runonce.py").read_text())
     modules = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
