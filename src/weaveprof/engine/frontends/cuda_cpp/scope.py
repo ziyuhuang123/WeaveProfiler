@@ -28,12 +28,12 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.probe import FILE_NAME, FileLine, ProbeSpec
-from weaveprof.formats.vocab import Action, Check
-from weaveprof.frontends.base import ProbeSite, ScopeSite
-from weaveprof.frontends.cuda_cpp.local import Illegal, Spot, check, point
-from weaveprof.frontends.cuda_cpp.tree import (
+from weaveprof.engine.formats.feedback import Problem, Rejected
+from weaveprof.engine.formats.probe import FILE_NAME, FileLine, ProbeSpec
+from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.frontends.base import ProbeSite, ScopeSite
+from weaveprof.engine.frontends.cuda_cpp.local import Illegal, Spot, check, point
+from weaveprof.engine.frontends.cuda_cpp.tree import (
     BLOCKS,
     Source,
     lost_structure,

@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from weaveprof.formats.probe import ProbeSpec
-from weaveprof.formats.vocab import StrEnum
+from weaveprof.engine.formats.probe import ProbeSpec
+from weaveprof.engine.formats.vocab import StrEnum
 
 
 class SiteKind(StrEnum):
