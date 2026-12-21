@@ -228,7 +228,7 @@ def extract_skeleton(
     functions: list[dict[str, Any]] = []
     for rel in sorted(rel_files):
         raw = (source_dir / rel).read_bytes()
-        sources[rel] = hashlib.sha256(raw).hexdigest()
+        sources[rel] = f"sha256:{hashlib.sha256(raw).hexdigest()}"
         for fn in parse_fn(rel, raw.decode("utf-8", "replace")):
             if kernel is None or fn.name == kernel or kernel in fn.name:
                 functions.append(extract_function_skeleton(fn))

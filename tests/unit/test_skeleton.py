@@ -58,7 +58,6 @@ def test_sass_skeleton_finds_warp_dispatch_loops_and_cfg_safe_candidates(tmp_pat
     for idx, cand in enumerate(fn["candidate_regions"]):
         spec = ProbeSpec.model_validate(
             {
-                "schema": 1,
                 "kernel": "ws_gemm_demo",
                 "sources": data["sources"],
                 "regions": [
