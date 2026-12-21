@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from weaveprof.formats import records
-from weaveprof.frontends.cuda_cpp import CudaCpp
-from weaveprof.platforms import nvidia
-from weaveprof.platforms.nvidia import Nvidia
+from weaveprof.backends.nvidia import backend as nvidia
+from weaveprof.backends.nvidia.backend import Nvidia
+from weaveprof.engine.formats import records
+from weaveprof.engine.frontends.cuda_cpp import CudaCpp
 
 # Two functions in a fat binary for sm_90a: a reference kernel, and the probed one
 # with two probes (lines as cuobjdump -sass prints them on H20, addresses kept).
@@ -196,7 +196,7 @@ def test_the_compiled_files_that_name_the_kernel_are_found(tmp_path):
 
 
 def test_a_name_across_two_reads_is_found(tmp_path, monkeypatch):
-    from weaveprof.frontends import cuda_cpp
+    from weaveprof.engine.frontends import cuda_cpp
 
     monkeypatch.setattr(cuda_cpp, "_CHUNK", 8)
     (tmp_path / "prog").write_bytes(b"\x7fELF" + b"ab_Z6matmulPf")  # the name spans the edge
@@ -285,7 +285,8 @@ def test_nvidia_hardware_isolates_metric_ids_by_type_id_and_uses_nan_mask(tmp_pa
 
     import numpy as np
 
-    from weaveprof import decode, platforms
+    from weaveprof import backends as platforms
+    from weaveprof.engine import decode
 
     db_path = tmp_path / "metrics.sqlite"
     gpu4, gpu6, other_type = 0x104, 0x106, 0x204

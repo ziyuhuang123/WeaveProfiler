@@ -14,14 +14,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from weaveprof import capture, runner
-from weaveprof.formats.feedback import Rejected
-from weaveprof.formats.run import RunSpec
-from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, HardwareData, RunPlan
-from weaveprof.platforms import load
-from weaveprof.platforms import nvidia as nvidia_module
-from weaveprof.platforms.nvidia import KERNEL, Nvidia
+from weaveprof.backends import load
+from weaveprof.backends.nvidia import backend as nvidia_module
+from weaveprof.backends.nvidia.backend import KERNEL, Nvidia
+from weaveprof.engine import capture, runner
+from weaveprof.engine.formats.feedback import Rejected
+from weaveprof.engine.formats.run import RunSpec
+from weaveprof.engine.formats.vocab import HardwareMode
+from weaveprof.engine.model import CaptureData, HardwareData, RunPlan
 
 H20 = load("h20")
 
@@ -112,9 +112,9 @@ def test_an_engine_whose_dependencies_sit_beside_it_carries_nothing(monkeypatch)
     beside = _module("beside", Path(root) / "beside" / "__init__.py")
     assert capture._import_roots({"beside": beside}, root, (sys.prefix, sys.base_prefix)) == []
     monkeypatch.setattr(capture, "_import_roots", lambda *unused: [])
-    assert capture._prologue("from weaveprof import capture; capture._main()") == (
+    assert capture._prologue("from weaveprof.engine import capture; capture._main()") == (
         f"import sys; sys.path.insert(0, {capture._ENGINE_ROOT!r}); "
-        "from weaveprof import capture; capture._main()"
+        "from weaveprof.engine import capture; capture._main()"
     )
 
 
@@ -1933,9 +1933,10 @@ def test_check_metric_set_parses_nsys_help_formats_whole_word_and_handles_errors
 
 def test_vendor_neutral_platform_defaults_and_backward_compatible_labels():
     from tests.unit.test_decode import PLAN, PROBE, two_warps
-    from weaveprof import decode, export, platforms
-    from weaveprof.export import Selection, figure
-    from weaveprof.model import RunPlan
+    from weaveprof import backends as platforms
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection, figure
+    from weaveprof.engine.model import RunPlan
 
     h20 = platforms.load("h20")
     assert (h20.unit_name, h20.lane_group_name, h20.hardware_resolution) == (
@@ -1957,9 +1958,9 @@ def test_vendor_neutral_platform_defaults_and_backward_compatible_labels():
 def test_custom_unit_lane_labels_reach_layout_and_figure(tmp_path):
     pytest.importorskip("matplotlib")
     from tests.unit.test_decode import PLAN, PROBE, two_warps
-    from weaveprof import decode, export
-    from weaveprof.export import Selection, figure
-    from weaveprof.platforms.base import HardwareCurve
+    from weaveprof.backends.base import HardwareCurve
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection, figure
 
     timeline = decode.timeline_of(two_warps(), 2, PLAN)
     shown = export.select([timeline], Selection(None, None))
@@ -2007,7 +2008,7 @@ def _per_dispatch_samples(rows):
 
 def test_align_hardware_per_dispatch_binds_one_exact_dispatch_identity():
     from tests.unit.test_decode import PLAN, two_warps
-    from weaveprof import decode
+    from weaveprof.engine import decode
 
     timeline = decode.timeline_of(two_warps(), 2, PLAN)
     # Adjacent dispatches [0,200] at 90% and [200,400] at 10%: a right-closed membership
@@ -2050,7 +2051,7 @@ def test_align_hardware_per_dispatch_binds_one_exact_dispatch_identity():
 
 def test_per_dispatch_region_hardware_is_unavailable_not_the_dispatch_mean():
     from tests.unit.test_decode import PLAN, two_warps
-    from weaveprof import decode
+    from weaveprof.engine import decode
 
     timeline = decode.timeline_of(two_warps(), 2, PLAN)
     aligned = np.zeros(2, [("time", "<i8"), ("tensor_active_pct", "<f8")])
@@ -2066,9 +2067,9 @@ def test_per_dispatch_region_hardware_is_unavailable_not_the_dispatch_mean():
 def test_figure_draws_per_dispatch_as_annotated_constant_band_without_khz(tmp_path):
     pytest.importorskip("matplotlib")
     from tests.unit.test_decode import PLAN, PROBE, two_warps
-    from weaveprof import decode, export
-    from weaveprof.export import Selection, figure
-    from weaveprof.platforms.base import HardwareCurve
+    from weaveprof.backends.base import HardwareCurve
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection, figure
 
     timeline = decode.timeline_of(two_warps(), 2, PLAN)
     shown = export.select([timeline], Selection(None, None))
@@ -2115,10 +2116,10 @@ def test_figure_draws_per_dispatch_as_annotated_constant_band_without_khz(tmp_pa
 def test_measured_resolution_outranks_the_platform_default_in_the_figure(tmp_path):
     pytest.importorskip("matplotlib")
     from tests.unit.test_decode import PLAN, PROBE, two_warps
-    from weaveprof import decode, export
-    from weaveprof.export import Selection, figure
-    from weaveprof.model import CaptureData, HardwareData
-    from weaveprof.platforms.base import HardwareCurve
+    from weaveprof.backends.base import HardwareCurve
+    from weaveprof.engine import decode, export
+    from weaveprof.engine.export import Selection, figure
+    from weaveprof.engine.model import CaptureData, HardwareData
 
     timeline = decode.timeline_of(two_warps(), 2, PLAN)
     shown = export.select([timeline], Selection(None, None))

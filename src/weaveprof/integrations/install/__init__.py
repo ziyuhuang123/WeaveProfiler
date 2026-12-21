@@ -21,7 +21,7 @@ import os
 import sys
 from pathlib import Path
 
-from weaveprof import backends as platforms
+from weaveprof import backends
 from weaveprof.engine import seal
 from weaveprof.integrations import hosts
 from weaveprof.integrations.hosts.base import Host
@@ -67,7 +67,7 @@ def _register(agent: str, system: bool, report: list[str]) -> None:
         raise Refused(SYSTEM)
     host = _host(agent)
     report += _hosts.skill(host, SKILL_SOURCE)
-    if platforms.detect().gpus:
+    if backends.detect().gpus:
         report += _hosts.mcp(host, _program())
     else:
         report.append(NO_DEVICE)

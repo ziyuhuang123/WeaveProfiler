@@ -17,13 +17,12 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn
 
-from weaveprof import install
 from weaveprof.engine import doctor, pipeline, seal
 from weaveprof.engine.export import Selection
 from weaveprof.engine.formats import paths
 from weaveprof.engine.formats.feedback import Feedback, Rejected
 from weaveprof.engine.formats.vocab import ExitCode, HardwareMode
-from weaveprof.integrations import hosts
+from weaveprof.integrations import hosts, install
 
 
 def main(argv: Sequence[str] | None = None) -> int:
