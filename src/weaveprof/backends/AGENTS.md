@@ -1,12 +1,12 @@
-# Platforms (`src/weaveprof/platforms/`)
+# Hardware backends (`src/weaveprof/backends/`)
 
-This package belongs to the **L4 Descriptions** layer. It defines the pure-data `Platform` schema and `Vendor` protocol (`base.py`), built-in GPU SKU presets (`b200.json`, `b300.json`, `h20.json`), and vendor implementations (`nvidia.py`).
+This package belongs to the **L4 Descriptions** layer. It defines the pure-data `Platform` schema and `Vendor` protocol (`base.py`), per-vendor model files and implementations in `nvidia/`, `amd/` and `ppu/`. Shared device code under `runtimes/` belongs to L5.
 
-`tests/unit/test_layering.py::test_no_device_or_frontend_names_above_the_descriptions` enforces zero vendor, device, and frontend names across L1–L3 (`CAPABILITIES | ORCHESTRATION | ACCESS`) **plus `model.py`** (even though `model` sits in L4). L5 In-Kernel (`recorders`, `runonce`) is intentionally outside that gate because it holds device-side code. Keep vendor/collector specifics inside `platforms/` and never let them enter `model.py` or L1–L3.
+`tests/unit/test_layering.py::test_no_device_or_frontend_names_above_the_descriptions` enforces zero vendor, device, and frontend names across L1–L3 (`CAPABILITIES | ORCHESTRATION | ACCESS`) **plus `model.py`** (even though `model` sits in L4). L5 In-Kernel (`runtimes`, `runonce`) is intentionally outside that gate because it holds device-side code. Keep vendor/collector specifics inside `backends/` and never let them enter `model.py` or L1–L3.
 
 ## Platform Detection & Precedence
 
-`platforms.detect()` never elevates privileges. Resolution order:
+`backends.detect()` never elevates privileges. Resolution order:
 
 1. **External override (`WEAVEPROF_PLATFORM_FILE`)**: `load_file(path)` validates the JSON against `Platform` and checks `vendor_of(platform)`; `OSError` and validation `ValueError` return `platform=None` with an explanation in `why`. Its explicit `compute_units` is kept verbatim and never overwritten by the driver.
 2. **Built-in SKU presets**: `Vendor.platform_name(gpus, descriptions)` matches whole words of GPU model names reported by the vendor listing. Ambiguous multi-matches are refused rather than guessed.
@@ -30,7 +30,7 @@ This package belongs to the **L4 Descriptions** layer. It defines the pure-data 
 
 - `Vendor.override_compute_units(platform, gpus)` queries live physical SM count via read-only `libcuda.so.1` (`cuDeviceGetAttribute(..., _CU_ATTR_MULTIPROCESSOR_COUNT=16)`) without creating a CUDA context.
 - For both built-in JSON matches and generic fallbacks, a positive driver SM count overrides static `compute_units`; when the driver is unavailable, static `compute_units` remains the default.
-- `platforms.detect()` guards the call via `getattr(vendor, "override_compute_units", None)` so minimal test doubles stay compatible.
+- `backends.detect()` guards the call via `getattr(vendor, "override_compute_units", None)` so minimal test doubles stay compatible.
 
 ## Hardware PMU Sampling Defaults
 
@@ -41,8 +41,8 @@ This package belongs to the **L4 Descriptions** layer. It defines the pure-data 
 
 ## Extending Platforms or Vendors
 
-- **New GPU SKU**: Add `src/weaveprof/platforms/<sku>.json` matching `Platform`, including `curves[].label` and `curves[].short` so `export/figure.py` renders readable legends without vendor knowledge.
-- **New vendor backend**: Implement `Vendor` (`base.py`) in `src/weaveprof/platforms/<vendor>.py` and register it in `VENDORS` (`__init__.py`), keeping all vendor terms out of `model.py` and L1–L3.
+- **New GPU SKU**: Add `src/weaveprof/backends/<vendor>/<sku>.json` matching `Platform`, including `curves[].label` and `curves[].short` so `export/figure.py` renders readable legends without vendor knowledge.
+- **New vendor backend**: Implement `Vendor` (`base.py`) in `src/weaveprof/backends/<vendor>/backend.py` and register it in `VENDORS` (`__init__.py`), keeping all vendor terms out of `model.py` and L1–L3.
 
 ## Verification
 

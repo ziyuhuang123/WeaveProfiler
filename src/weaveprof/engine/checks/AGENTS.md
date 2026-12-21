@@ -1,10 +1,10 @@
-# Checks (`src/weaveprof/checks/`)
+# Checks (`src/weaveprof/engine/checks/`)
 
 L3 Capability package deciding whether a profiling run is scientifically trustworthy. `__init__.py` exports the five blocking gates in `CHECKS`, binary selection (`compiled_kernel`), launch validation (`launches_per_call`), non-blocking register-spill attribution (`stack_flags`), and shared evidence types (`Evidence`, `Process`, `Run`, `CheckResult`).
 
 ## Layering & Isolation Rules
 
-- **Strict L3 boundary**: modules in `checks/` may import ONLY from `weaveprof.checks.*` and L4 Descriptions (`formats/`, `model.py`, `frontends/base.py`, `platforms/base.py`).
+- **Strict L3 boundary**: modules in `checks/` may import ONLY from `weaveprof.engine.checks.*` and L4 Descriptions (`formats/`, `model.py`, `frontends/base.py`, `backends/base.py`).
 - NEVER import sibling L3 capabilities (`inject`, `runner`, `capture`, `decode`, `export`, `seal`), L1/L2, or L5.
 - **Zero vendor/tool leakage**: NEVER embed hardware vendor, GPU SKU, vendor-tool, or kernel-language strings in `checks/*.py` (`test_layering.py`). Target properties arrive solely via `Evidence.platform` (`warp_size`, `unit`, `main_instructions`, `sync_instructions`, `stack_instructions`).
 

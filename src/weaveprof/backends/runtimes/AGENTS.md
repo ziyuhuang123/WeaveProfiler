@@ -1,11 +1,11 @@
-# Recorders (`src/weaveprof/recorders/`)
+# Recorders (`src/weaveprof/backends/runtimes/`)
 
-This package belongs to the **L5 In-Kernel** layer. It holds header-only device recording code pasted into instrumented kernel files (`cuda_cpp/wp_recorder.cuh` and loader `cuda_cpp/__init__.py`).
+This package belongs to the **L5 In-Kernel** layer. It holds header-only device recording code pasted into instrumented kernel files (`cuda/wp_recorder.cuh` and loader `cuda/__init__.py`).
 
 ## Layer & Dependency Invariants
 
 - **Pure header-only CUDA C++**: `wp_recorder.cuh` depends solely on `<cstdint>` and inline PTX, with zero external device runtime libraries.
-- **Zero upward imports**: Modules under `recorders/` must never import from `weaveprof` (enforced by `tests/unit/test_layering.py::test_in_kernel_layer_imports_nothing_of_weaveprof`). `cuda_cpp.text(...)` accepts plain keyword arguments matching `RecorderConstants` fields.
+- **Zero upward imports**: Modules under `backends/runtimes/` must never import from `weaveprof` (enforced by `tests/unit/test_layering.py::test_in_kernel_layer_imports_nothing_of_weaveprof`). `cuda.text(...)` accepts plain keyword arguments matching `RecorderConstants` fields.
 - **Safe multi-TU inclusion**: Include guard `WP_RECORDER_CUH` keeps repeated header pasting across translation units idempotent.
 
 ## Fixed Virtual Address & Cursor State
@@ -18,7 +18,7 @@ This package belongs to the **L5 In-Kernel** layer. It holds header-only device 
 
 ## 16-Byte Binary Record ABI
 
-Shared across `wp_recorder.cuh`, `runonce/wp_runonce.c`, `formats/records.py`, and `decode/`:
+Shared across `wp_recorder.cuh`, `backends/runtimes/cuda/wp_runonce.c`, `formats/records.py`, and `decode/`:
 
 | Region | Layout | Write Path & Semantics |
 | --- | --- | --- |
