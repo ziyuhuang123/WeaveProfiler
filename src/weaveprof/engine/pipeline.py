@@ -52,6 +52,7 @@ from weaveprof.engine.checks._output import output_with_recorded
 from weaveprof.engine.checks._stack import spill_summary
 from weaveprof.engine.export import Selection, figure, select, trace
 from weaveprof.engine.formats import paths, records
+from weaveprof.engine.formats import policy as policy_format
 from weaveprof.engine.formats import probe as probe_format
 from weaveprof.engine.formats import run as run_format
 from weaveprof.engine.formats.artifacts import (
@@ -67,6 +68,7 @@ from weaveprof.engine.formats.artifacts import (
     records_name,
 )
 from weaveprof.engine.formats.feedback import Feedback, Problem, Rejected, read_input, read_json
+from weaveprof.engine.formats.policy import GateResult
 from weaveprof.engine.formats.probe import ProbeSpec
 from weaveprof.engine.formats.result import ProfileResult
 from weaveprof.engine.formats.run import RunSpec
@@ -573,6 +575,57 @@ def _vocabulary(summary: Any, out_dir: Path) -> InjectionPlan:
 def _no_trace(what: str, then: str) -> Rejected:
     problem = Problem(check=Check.ENVIRONMENT, what=what, action=Action.NONE, who="user")
     return Rejected([problem], then)
+
+
+def gate(
+    out_dir: Path,
+    source_dir: Path,
+    *,
+    baseline_dir: Path | None = None,
+    baseline_source_dir: Path | None = None,
+    policy_path: Path | None = None,
+    markdown_path: Path | None = None,
+) -> GateResult:
+    """Evaluate Correctness CI and Performance CI gates against sealed artifacts."""
+    cand_dir, src_dir = Path(out_dir), Path(source_dir)
+    if not cand_dir.is_dir():
+        raise _stop(Check.INPUT, f"artifact directory does not exist: {cand_dir}")
+    if not src_dir.is_dir():
+        raise _stop(Check.INPUT, f"source directory does not exist: {src_dir}")
+    base_dir = Path(baseline_dir) if baseline_dir is not None else None
+    if base_dir is not None and not base_dir.is_dir():
+        raise _stop(Check.INPUT, f"baseline artifact directory does not exist: {base_dir}")
+    protected = [cand_dir, *([base_dir] if base_dir is not None else [])]
+    if markdown_path is not None and _path_inside_any(Path(markdown_path), protected):
+        raise _stop(
+            Check.INPUT,
+            f"markdown path ({markdown_path}) must not point inside a sealed artifact directory",
+        )
+    policy = policy_format.load(Path(policy_path) if policy_path is not None else None)
+    cand_summary = read_json(cand_dir / SUMMARY)
+    try:
+        cand_verify = seal.verify(cand_dir, src_dir)
+    except Rejected:
+        cand_verify = None
+    base_summary = read_json(base_dir / SUMMARY) if base_dir is not None else None
+    base_src = Path(baseline_source_dir) if baseline_source_dir is not None else None
+    base_verify = None
+    if base_dir is not None:
+        try:
+            base_verify = seal.verify(base_dir, base_src)
+        except Rejected:
+            base_verify = None
+    result = checks.evaluate_gate(
+        cand_summary, cand_verify, policy,
+        baseline=base_summary, baseline_verify=base_verify,
+        baseline_checked_sources=(base_src is not None),
+    )
+    if markdown_path is not None:
+        md_target = Path(markdown_path)
+        md_target.parent.mkdir(parents=True, exist_ok=True)
+        md_target.write_text(checks.render_markdown(result), encoding="utf-8")
+        result = result.model_copy(update={"markdown_path": str(md_target)})
+    return result
 
 
 def clean() -> tuple[int, str | None]:
