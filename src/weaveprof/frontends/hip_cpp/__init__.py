@@ -7,8 +7,8 @@ instrumented copy using the macros of the HIP C++ recorder.
 Not responsible for: the recorder itself (recorders), building or running.
 """
 
+from weaveprof.backends.runtimes import hip as recorder
 from weaveprof.frontends.cuda_cpp import CudaCpp
-from weaveprof.recorders import hip_cpp as recorder
 
 
 class HipCpp(CudaCpp):

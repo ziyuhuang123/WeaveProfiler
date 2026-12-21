@@ -15,13 +15,13 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
+from weaveprof.backends.runtimes import cuda as recorder
 from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import InjectionPlan, RecorderConstants
 from weaveprof.frontends.cuda_cpp import instrument, local, scope
 from weaveprof.frontends.cuda_cpp.tree import parse_files
-from weaveprof.recorders import cuda_cpp as recorder
 
 
 class CudaCpp:

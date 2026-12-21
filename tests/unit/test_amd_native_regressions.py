@@ -12,7 +12,7 @@ from weaveprof.formats import records
 ROOT = Path(__file__).resolve().parents[2]
 DCS_SOURCE = ROOT / "src/weaveprof/backends/amd/wp_rocm_dcs.cpp"
 RUNONCE_SOURCE = ROOT / "src/weaveprof/backends/runtimes/hip/wp_runonce_hip.c"
-RECORDER_SOURCE = ROOT / "src/weaveprof/recorders/hip_cpp/wp_recorder_hip.hpp"
+RECORDER_SOURCE = ROOT / "src/weaveprof/backends/runtimes/hip/wp_recorder_hip.hpp"
 CC = shutil.which("cc") or shutil.which("gcc")
 CXX = shutil.which("c++") or shutil.which("g++")
 
