@@ -43,6 +43,8 @@ def _summary(
     main_orig: int = 6,
     main_inst: int = 6,
     loop_spills: int = 0,
+    phase_count: int = 1000,
+    phase_role: str = "compute",
     gpu_windows: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     windows = gpu_windows or [[0.0, orig_us]]
@@ -54,7 +56,13 @@ def _summary(
                 "kernel_window_us": win,
                 "groups": [{"name": "compute", "warps": "0-7", "waiting_pct": wait_pct}],
                 "phases": [
-                    {"name": "wait", "role": "compute", "waiting": True, "self_pct": wait_pct}
+                    {
+                        "name": "wait",
+                        "role": phase_role,
+                        "waiting": True,
+                        "self_pct": wait_pct,
+                        "count": phase_count,
+                    }
                 ],
                 "sm": {"busy_pct": {"min": sm_min, "median": 98.0, "max": sm_max}},
                 "hardware": {
@@ -158,7 +166,7 @@ def test_performance_ci_catches_hidden_wait_tail_and_multigpu_skew():
     assert {"in_kernel_wait", "sm_balance", "multi_gpu_skew"} <= set(res.failed_checks)
 
 
-def test_thermal_power_throttle_prevents_false_positive_under_warn_policy():
+def test_thermal_power_throttle_triggers_retest_by_default_and_honors_policies():
     base = _summary(orig_us=2400.0, eff_compute=75.0, clock_mhz=1905.0)
     # Identical code throttled by 1100W board power cap (1905 -> 1146 MHz).
     cand = _summary(
@@ -168,8 +176,18 @@ def test_thermal_power_throttle_prevents_false_positive_under_warn_policy():
         power_peak_w=1120.0,
         power_limit_w=1100.0,
     )
-    warn_res = checks.evaluate_gate(cand, _ok_verify(), policy_format.CiPolicy(), baseline=base)
-    assert warn_res.throttle_suspected is True
+    # Default policy ("retest") must NOT blindly pass under throttle.
+    retest_res = checks.evaluate_gate(cand, _ok_verify(), policy_format.CiPolicy(), baseline=base)
+    assert retest_res.throttle_suspected is True
+    assert retest_res.decision == "retest"
+    assert retest_res.code == ExitCode.STOP and retest_res.passed is False
+    assert "RETEST REQUIRED" in checks.render_markdown(retest_res)
+
+    warn_policy = policy_format.CiPolicy(
+        performance=policy_format.PerformancePolicy(throttle_policy="warn")
+    )
+    warn_res = checks.evaluate_gate(cand, _ok_verify(), warn_policy, baseline=base)
+    assert warn_res.decision == "pass"
     assert warn_res.code == ExitCode.PASS and warn_res.passed is True
     assert any("latency_regression" in w for w in warn_res.warnings)
 
@@ -177,9 +195,21 @@ def test_thermal_power_throttle_prevents_false_positive_under_warn_policy():
         performance=policy_format.PerformancePolicy(throttle_policy="fail")
     )
     fail_res = checks.evaluate_gate(cand, _ok_verify(), strict, baseline=base)
-    assert fail_res.throttle_suspected is True
-    assert fail_res.code == ExitCode.STOP
+    assert fail_res.decision == "block" and fail_res.code == ExitCode.STOP
     assert "latency_regression" in fail_res.failed_checks
+
+
+def test_cross_revision_probe_correspondence_catches_silent_semantic_shift():
+    # Two individually admissible profiles A(P0) & A(P1) where candidate's named
+    # "wait" region silently drifted to cover only half the loop iterations (count 1000->500),
+    # making wait_pct look 50% better (-6 pp fake speedup!). D3 must refuse comparison.
+    base = _summary(orig_us=2400.0, wait_pct=12.0, phase_count=1000)
+    cand = _summary(orig_us=2400.0, wait_pct=6.0, phase_count=500)
+    res = checks.evaluate_gate(cand, _ok_verify(), policy_format.CiPolicy(), baseline=base)
+    assert res.decision == "inconclusive"
+    assert res.code == ExitCode.STOP and res.passed is False
+    assert "wait" in res.incomparable_regions
+    assert "INCONCLUSIVE" in checks.render_markdown(res)
 
 
 def test_cli_gate_writes_markdown_and_blocks_inside_artifact_dir(tmp_path, monkeypatch, capsys):
