@@ -374,3 +374,20 @@ def test_p0_r4_cupti_dynamic_shared_memory_precedes_execution_configuration(
     assert geometry is not None
     assert geometry["shared"].tolist() == [0]
     assert geometry["block_x"].tolist() == [64]
+
+
+def test_sm90_reserved_1024b_static_shared_matches_runtime_attribute(tmp_path: Path) -> None:
+    copy, env = _copy(tmp_path, orig_shared=4224, inst_shared=4224)
+    (copy / "kernel.sass").write_text(
+        SASS.replace("SHARED:0", "SHARED:5248"), encoding="utf-8"
+    )
+    evidence = nv.Nvidia().runtime_evidence(_expect(copy, env))
+    assert evidence is not None
+    inst = nv.Nvidia().compiled_kernels(copy, runtime=evidence)
+    assert len(inst) == 1 and inst[0].shared == 4224
+
+    # Other mismatches (e.g. +2048 B) must still be refused.
+    (copy / "kernel.sass").write_text(
+        SASS.replace("SHARED:0", "SHARED:6272"), encoding="utf-8"
+    )
+    _refused(lambda: nv.Nvidia().compiled_kernels(copy, runtime=evidence), Check.STRUCTURE)

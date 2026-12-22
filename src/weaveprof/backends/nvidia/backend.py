@@ -1025,9 +1025,18 @@ def _installed_instance(
     if name != first["function"] or _arch_number(arch) != int(first["sm"]):
         return None
     view = _one_view(evidence)
-    if int(view["orig_instrs"]) != len(body) or (
-        int(view["orig_regs"]), int(view["orig_shared"])
-    ) != (registers, shared):
+    orig_shared = int(view["orig_shared"])
+    sm_num = _arch_number(arch) or 0
+    # On sm_80+, cuobjdump -res-usage SHARED includes CUDA's 1024 B reserved block SMEM
+    # when static shared memory is used, whereas the runtime attribute reports user bytes.
+    shared_ok = shared == orig_shared or (
+        sm_num >= 80 and orig_shared > 0 and shared == orig_shared + 1024
+    )
+    if (
+        int(view["orig_instrs"]) != len(body)
+        or int(view["orig_regs"]) != registers
+        or not shared_ok
+    ):
         raise _runtime_refusal(
             f"{file.name}: the disassembled text is not the original binary the injector "
             "verified, so it cannot stand in for the original build",
