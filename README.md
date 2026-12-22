@@ -39,11 +39,11 @@
 
 | 设备 | 探针输入 | 硬件采集 |
 | --- | --- | --- |
-| NVIDIA H20、B200、B300 | CUDA C++ | Nsight Systems |
-| 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 的 CU 活跃度、FP32、DRAM 读写计数器 |
-| AMD MI308X | HIP C++（`.hip`） | rocprofv3 和 DCS，区分计数器时间窗与整次发射统计 |
+| NVIDIA H20、B200、B300（SM80–SM103） | CUDA C++、闭源 `.sass`（NVBit） | Nsight Systems（最高 200 kHz）+ NVML 板级功耗 |
+| AMD MI308X（`gfx942`） | HIP C++（`.hip`） | `rocprofv3` + 11 kHz DCS 动态硬件曲线（自动检测 `CAP_PERFMON`/`CAP_SYS_ADMIN`）+ `hwmon` 功耗 |
+| 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 的 CU 活跃度、Tensor/FP32、DRAM 读写计数器 + `ppu-smi` 功耗 |
 
-先运行 `weaveprof doctor` 检查设备和工具。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐与绘图。`.sass` 支持离线规划。无法核验插桩后二进制的运行不会生成已签封报告。
+先运行 `weaveprof doctor` 检查设备和工具；对闭源 `.sass` 可先用 `weaveprof inspect` 离线提取控制流骨架与合法候选区。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐、绘图与签封；跨版本性能回归核验可运行 `weaveprof gate` 检查封签、探针对应关系与降频状态（输出 `pass` / `block` / `retest` / `inconclusive`）。无法核验插桩后二进制的运行不会生成已签封报告。
 
 同一后端的新型号可参照 [MI308X](src/weaveprof/backends/amd/mi308x.json) 和 [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) 添加配置，先用 `WEAVEPROF_PLATFORM_FILE` 指定本地 JSON 验证。新厂商需实现 [Vendor 接口](src/weaveprof/backends/base.py) 并在 [VENDORS](src/weaveprof/backends/__init__.py) 注册。如果源语言或设备记录方式变化，再扩展 `engine/frontends/`、`backends/runtimes/` 或 `runonce.py`。
 
@@ -74,6 +74,26 @@
 ![CUTLASS 4.x Blackwell FP16 GEMM overview](docs/assets/example_cutlass.png)
 
 > `NVIDIA Blackwell SM100 (152 SMs)` · `device_kernel — 195.2 µs` · 106,092 条事件 · 核开销 **`+7.62%`** · 0 溢出。**Panel B** 显示 144/152 个 SM 活跃（清晰露出 8 个空闲 SM 的白色空带）与 14 轮规则主循环波次；**Panel C**（SM 8 · CTA 8）完整呈现 8 条 Warp 的专业化分工（`mma`、`sched`、`main_load`、`idle`、`epilogue` 8-subtile 存储及绿色异步发射针与在途深度）；硬件汇总：**Tensor Active 峰值 85.0% / 均值 71.4%**、**DRAM 带宽峰值 60.0% / 均值 24.8%**、**SM 活跃均值 91.5%**。
+
+### 多卡 5 层钻取 & 跨厂商（AMD / PPU）真机实测
+
+**示例 5：4× NVIDIA B300 SM103 MoE Sharded GEMM（5 面板严格自顶向下：全 4 卡偏斜 → 主卡 200.3 kHz 曲线 → 148 SM → 单 SM → 微秒放大）**
+
+![4x B300 SM103 multi-GPU 5-panel overview](docs/assets/example_b300_multigpu.png)
+
+> `4× NVIDIA B300 (SM103 · 148 SMs)` · `moe_sharded_gemm — 2,404.8 µs` · 2,129,920 条事件 · 200.3 kHz 实采硬件曲线。**Panel A** 同轴对比 4 张卡的跨卡偏斜（`1.33×`，最快 `2,404.8 µs` vs 最慢 `3,189.9 µs`，`Δ 785.1 µs`）；**Panel B** 展示 GPU 0 硬件曲线、SM 实时主频（均值 `1,905 MHz`，达 Boost 94%）与板级功耗（`228 W / 1,100 W`）；**Panel C–E** 逐层下钻至全 148 SM、SM 12 串行链与 32 轮稳态微秒放大窗。
+
+**示例 6：AMD MI308X HIP MFMA GEMM（10.8 kHz 真动态 DCS 硬件曲线 + 实时 CU 主频与功耗）**
+
+![AMD MI308X 10.8 kHz DCS overview](docs/assets/example_amd_mi308x.png)
+
+> `AMD MI308X (gfx942 · 80 Physical CUs)` · `gemm_mfma — 4,226.5 µs` · 532,480 条事件 · 10.8 kHz 实时 DCS 硬件曲线（35 采样点）。硬件汇总：**MFMA Active 峰值 62.8% / 均值 55.9%**、**Effective MFMA 均值 42.2%**、**DRAM 带宽峰值 101.3% / 均值 21.5%**、**Active CUs 均值 96.3%**、**CU 主频均值 1,394 MHz（75% Boost）**、**板级功耗均值 225 W / 650 W**。
+
+**示例 7：平头哥 ZW-M890P 异步 GEMM（9.1 kHz Asight 硬件曲线 + 39 物理 SM 全景）**
+
+![T-Head ZW-M890P overview](docs/assets/example_ppu_zwm890p.png)
+
+> `T-Head ZW-M890P (ppu1.5 · 39 Physical SMs)` · `gemm_async — 4,287.1 µs` · 258,048 条事件 · 9.1 kHz 实采硬件曲线。硬件汇总：**Tensor Active 峰值 28.7% / 均值 26.1%**、**Active CU 均值 97.1%**、**DRAM 读峰值 19.0% / 均值 13.6%**、**板级功耗 220 W / 950 W**。
 
 **30 秒读懂 4 个面板：**
 - **Panel A（顶部硬件曲线 + 底部汇总卡片）**：同一时间窗口内，显卡到底忙不忙（Tensor 计算、HBM/DRAM 显存带宽、活跃 SM 占比，多卡含 NVLink TX/RX；多卡默认仅采主卡 GPU 0 满频曲线），底部硬件汇总卡片直接给出峰值与均值。

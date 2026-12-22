@@ -76,66 +76,87 @@ Key isolation invariants:
 
 ## In-Kernel Recorder & 3-Build / 6-Run Pipeline
 
-1. **AST Instrumentation (`frontends/cuda_cpp/`, `inject.py`)**: Parses kernel
-   source with `tree-sitter-cpp` without preprocessing or compiler flags, checks
-   statement/block legality, and injects low-overhead single-register probes
-   into a temporary working copy of the source tree.
-2. **Fixed-Address Buffer (`runonce.py`, `backends/runtimes/cuda/`)**: Maps a private
-   record buffer at a fixed virtual address before launch so the kernel signature
-   never changes. Probes record 16-byte `(clock, tag, aux)` entries without
-   introducing warp-wide collective synchronizations.
+1. **Source AST & Closed-Source SASS Frontends (`frontends/`, `inject.py`)**:
+   - `cuda_cpp` and `hip_cpp` parse source with `tree-sitter-cpp` without
+     preprocessing or compiler flags, check statement/block legality, and inject
+     low-overhead single-register probes into an isolated copy of `source_dir`.
+   - `sass_binary` analyzes disassembled `.sass` with a two-state CFG pairing
+     proof (including predicated `EXIT`/`RET` and trailing branch fall-off),
+     hashes the raw-byte `.wp_sass_plan.tsv` plan, and compiles the NVBit
+     runtime tool (`wp_nvbit_tool.cu`) when `WEAVEPROF_NVBIT_DIR` is set.
+2. **Fixed-Address VMM Buffer (`runonce.py`, `backends/runtimes/`)**: Maps a
+   private record buffer at fixed virtual address `WP_BASE` before launch so
+   kernel signatures never change, binding physical ownership via VMM buffer ID,
+   allocation handle, and monotonic `clear_seq` (unlinking before `unmap`).
+   Probes write 16-byte `(clock, tag, aux)` entries without warp-wide
+   synchronization; the 40-byte buffer tail (`10 × u32`) records launch
+   geometry (`grid`, `block`, `dynamic_shared`), `FLAG_MIXED_LAUNCH`, and a
+   64-bit `launch_owner` token.
 3. **Validation Pipeline (`pipeline.py`, `checks/`)**:
    - Builds original + counting-instrumented copy -> times original (Run 1) and
      measures per-warp record counts (Run 2).
    - Rebuilds final instrumented copy with exact buffer sizing -> times final
      copy twice (Runs 3–4), re-times original for drift/repeatability (Run 5),
-     and collects records + optional hardware counters (Run 6).
+     and collects records + optional hardware counters and board power (Run 6).
+     For runtime-injected `.sass` runs, Run 6 decouples software recording
+     (`run6-record` under NVBit) and uninstrumented hardware/power sampling
+     (`run6-hw` under `nsys` + NVML), cross-checking device UUID bijection,
+     launch counts/geometry, bitwise output equivalence, and joint duration
+     tolerance (confidence capped at `low`).
    - Enforces five scientific checks: **output equivalence**, **record
-     completeness**, **instrumentation overhead**, **main instruction
-     structure**, and **SM occupancy**, plus non-blocking **register spill
-     flagging**.
+     completeness** (including `launch_owner == launch_token`), **instrumentation
+     overhead** (`<= ±10%`, baseline drift `<= ±5%`), **main instruction
+     structure / binary evidence** (with honest `post_binary_observable: false`
+     disclosure under NVBit), and **SM/CU occupancy + hardware sanity**, plus
+     non-blocking **register spill flagging**.
 4. **Outputs (`decode/`, `export/`, `seal.py`)**:
    - Vectorized NumPy decoding of millions of records (`summary.json`) with
      shared warp role resolution (`probe.warp_roles` > `regions[].role` >
      inferred fallback).
-   - Publication-grade 4-panel static visualization (`overview.png`, 260 DPI):
-     - **Panel A**: High-frequency hardware utilization curves with external top
-       legend, `y=100` reference line, magenta zoom band, and bottom 2-row
-       Hardware Summary Card (`peak` / `mean`).
-     - **Panel B**: Vectorized RGB all-SM phase waterfall with sub-pixel short
-       wait suppression, idle SM whitespace, and magenta zoom link band.
-     - **Panel C**: Representative SM/CTA full-duration warp timeline with
-       `W00 · role` labels, async in-flight depth bars, adaptive-LOD green `▼`
-       issue markers, per-warp summary column, and magenta dashed zoom box.
-     - **Panel D**: Deterministic local zoom window (up to 32 iterations in a
-       steady-state/peak window or a high-wait/active CTA window) linked across
-       Panels A–C, omitted automatically for sparse kernels that are already
-       resolved at full scale.
+   - Publication-grade static visualization (`overview.png`, 260 DPI):
+     - **Single-GPU 4-panel top-down `(A)-(D)`**: **Panel A** aligned hardware
+       utilization curves + live SM/CU clock (MHz) + effective utilization +
+       board-power trace + bottom Hardware Summary Card; **Panel B** all-SM/CU
+       concurrency and dominant-stage waterfall; **Panel C** representative
+       physical core's full-life CTA/warp timeline with async depth bars and
+       issue pins; **Panel D** deterministic micro-zoom linked across Panels
+       A–C (omitted automatically when Panel C is already legible).
+     - **Multi-GPU 5-panel top-down `(A)-(E)`**: prepends **Panel A** showing
+       all GPUs on a shared timeline (cross-GPU stagger, skew ratio, fastest and
+       slowest devices), followed by the representative GPU's hardware/clock/
+       power (**Panel B**), all-SM waterfall (**Panel C**), representative SM
+       warps (**Panel D**), and micro-zoom (**Panel E**).
    - Native protobuf Perfetto trace (`trace.perfetto-trace.gz`) covering all SMs
      up to a 5M-slice budget with role-annotated warp tracks
      (`CTA <cta> · W<w> (<role>)`), plus on-demand SM/CTA re-export from
      `records.bin`.
-   - Read-only verifiable HMAC-SHA256 `seal.json` binding artifacts and source
-     hashes.
+   - Read-only verifiable HMAC-SHA256 `seal.json` binding artifacts, source
+     hashes, and (for runtime-injected runs) four independent canonical
+     `runtime_manifests/<run>.<prefix>.<run_id>.<pid>.<uuid>.json` records with
+     four distinct `run_id`s across Runs 2, 3, 4, and 6.
 
-## GPU Platform Generalization & PMU Sampling Controls
+## Multi-Vendor Platform Generalization & PMU Sampling Controls
 
-`backends/` combines generic NVIDIA architecture profiles (SM80 Ampere, SM89
-Ada, SM90 Hopper, SM100–103 Blackwell) with runtime SM-count discovery via CUDA
-driver attributes (`cuDeviceGetAttribute`). Calibrated SKU presets (`H20`,
-`B200`, `B300`) override architecture defaults where vendor counters require
-scaling or custom sampling rates, and `WEAVEPROF_PLATFORM_FILE` lets users
-supply custom SKU JSON files without modifying the package (driver SM overrides
-do not replace an explicit `WEAVEPROF_PLATFORM_FILE`).
+`backends/` pairs vendor-specific collectors with calibrated SKU JSON profiles:
+- **NVIDIA (`backends/nvidia/`)**: generic SM80/SM89/SM90/SM100–103 profiles
+  with dynamic SM-count discovery via `cuDeviceGetAttribute`, plus calibrated
+  presets (`H20`, `B200`, `B300`, all defaulting to 200 kHz `nsys` sampling and
+  NVML board-power capture up to 180,000 rows; generic fallback defaults to
+  100 kHz). Supports both CUDA C++ AST and closed-source `.sass` NVBit runs.
+- **AMD (`backends/amd/`)**: `MI308X` (`gfx942`, 80 CUs) with HIP C++ AST
+  instrumentation, 11 kHz DCS (`wp_rocm_dcs.cpp`, checking Linux `CAP_PERFMON`
+  and safely falling back to 6-PMC `rocprofv3` when unprivileged), and `hwmon`
+  board-power capture up to 180,000 rows.
+- **PPU (`backends/ppu/`)**: `ZW-M890P` (39 compute units) reusing the CUDA
+  recorder with multi-domain timer calibration, `asight`/`asys` hardware
+  counters, and `ppu-smi` board power.
 
-NVIDIA PMU sampling defaults to high frequency on single-GPU runs (200 kHz on
-H20, 100 kHz on B200/B300 and generic profiles) and auto-budgets across devices
-on multi-GPU runs. A single retry at the platform's secondary frequency
-(built-in preset 20 kHz) triggers only when hardware sampling is enabled, no
-prior hardware error occurred, at least one GPU reports a retryable uncollected
-reason, and the original frequency is known and strictly above a positive
-secondary frequency. Users can explicitly tune sampling via
-`WEAVEPROF_HW_FREQ_HZ` (frequency override in Hz) and
-`WEAVEPROF_HW_DEVICES=first|all` (default `first` samples only the primary GPU
-at full single-GPU rate; `all` samples every visible GPU with device-budgeted
-frequency).
+`WEAVEPROF_PLATFORM_FILE` loads a custom SKU JSON without modifying the package
+(driver SM overrides do not replace an explicit `WEAVEPROF_PLATFORM_FILE`). On
+NVIDIA multi-GPU runs, sampling auto-budgets across devices unless
+`WEAVEPROF_HW_DEVICES=first` (default, samples only the primary GPU at full
+single-GPU rate). A single retry at the platform's secondary frequency (e.g.,
+20 kHz on NVIDIA) triggers only on retryable uncollected hardware reasons when
+no prior hardware error occurred and the original rate strictly exceeds the
+secondary rate. Users can explicitly tune sampling via `WEAVEPROF_HW_FREQ_HZ`
+and `WEAVEPROF_HW_DEVICES=first|all`.

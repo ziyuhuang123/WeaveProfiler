@@ -2,14 +2,15 @@
 
 > Looking for the fastest way to get started? Give your AI coding agent a single
 > prompt — see [README.md](../README.md) (中文) or [README_EN.md](../README_EN.md) (English).
-> This guide covers manual installation, all 8 CLI commands, the three input files,
+> This guide covers manual installation, all 10 CLI commands, the three input files,
 > exit codes, environment variables, and local developer testing.
 
 ## 1. Manual Installation
 
-WeaveProfiler supports **Python 3.10–3.14** and requires an NVIDIA GPU with CUDA
-build tools (`nvcc`, `cuobjdump`) and optionally Nsight Systems (`nsys`) on the
-profiling host.
+WeaveProfiler supports **Python 3.10–3.14** on Linux across:
+- **NVIDIA GPUs** (`H20`, `B200`, `B300`, and generic SM80–SM103): CUDA toolchain (`nvcc`, `cuobjdump`), optional Nsight Systems (`nsys`) + NVML board power, and optional NVBit (`WEAVEPROF_NVBIT_DIR`) for closed-source `.sass` runtime profiling.
+- **AMD GPUs** (`MI308X` / `gfx942`): ROCm toolchain (`hipcc`, `llvm-objdump`), optional `rocprofv3` / DCS (`CAP_PERFMON` or `CAP_SYS_ADMIN` auto-detected with safe PMC fallback) + `hwmon` board power.
+- **PPU GPUs** (`ZW-M890P`): CUDA-compatible toolchain, optional `asight`/`asys` hardware counters + `ppu-smi` board power.
 
 ```bash
 # Recommended: install CLI + MCP server via uv
@@ -76,12 +77,14 @@ weaveprof trace <out> --sm 0,1 --gpu 0 --out ./sm01.perfetto-trace.gz
 > writing `seal.json` fails, `profile` still exits with `code=0` and marks the
 > result `not sealed` — run `weaveprof verify` afterward to confirm seal state.
 
-## 3. Complete CLI Reference (8 Commands)
+## 3. Complete CLI Reference (10 Commands)
 
 | Command | Description |
 |---|---|
 | `weaveprof profile <source_dir> <input_dir> --hardware off\|direct\|sudo [--out <dir>]` | Run full isolated profiling pipeline; last stdout line is compact JSON |
-| `weaveprof plan <source_dir> <input_dir> [--diff]` | Read-only ~1 s offline check of `probe.json` (and `run.json` when present) plus AST probe sites; `--diff` writes only inside an isolated temporary directory strictly outside `<source_dir>` and `<input_dir>` |
+| `weaveprof plan <source_dir> <input_dir> [--diff]` | Read-only ~1 s offline check of `probe.json` (and `run.json` when present) plus AST/CFG probe sites; `--diff` writes only inside an isolated temporary directory strictly outside `<source_dir>` and `<input_dir>` |
+| `weaveprof inspect <source_dir> [--file <rel>] [--kernel <name>]` | Extract an offline `.sass` loop/branch skeleton and CFG-safe closed probe candidates with risk tags before writing `probe.json` |
+| `weaveprof gate <out_dir> <source_dir> [--baseline <dir>] [--policy <file>] [--markdown <file>]` | Validate tamper-evident seals, check cross-revision probe correspondence and throttle state, and emit a structured regression verdict (`pass` / `block` / `retest` / `inconclusive`) |
 | `weaveprof doctor` | Print single-line JSON of detected GPUs, `compute_units`, `metric_set`, tools, and disk space (zero `sudo`, never edits repo/artifact files) |
 | `weaveprof verify <out_dir> <source_dir>` | Read-only check that an artifact directory and its sources still match `seal.json` |
 | `weaveprof trace <out_dir> (--sm <list> \| --cta <list>) [--gpu 0] [--out <file>]` | Re-export a Perfetto trace from `records.bin` for specific SMs or CTAs (must write outside `<out_dir>`) |
@@ -147,6 +150,8 @@ python -c "from pathlib import Path; from weaveprof import runonce; print(runonc
 | `WEAVEPROF_HOME` | `~/.weaveprof` | Relocate locks, `runs/`, `seal.key`, and `drawing-cache/` (respects an already-set `MPLCONFIGDIR`; useful when `$HOME` has tight inode quotas or multiple single-GPU jobs run concurrently on one host) |
 | `WEAVEPROF_PLATFORM_FILE` | Built-in detection | Load a custom GPU platform description JSON (calibrated counter scaling and sampling rates) without modifying the package. Dynamic SM-count queries via CUDA driver attributes apply to built-in/generic matches and do **not** override an explicit `WEAVEPROF_PLATFORM_FILE` |
 | `WEAVEPROF_NSYS` | `PATH` lookup | Override the Nsight Systems (`nsys`) collector executable path |
+| `WEAVEPROF_NVBIT_DIR` | Unset (offline `.sass` plan only) | Path to an unpacked NVIDIA NVBit SDK directory (containing `core/`); enables closed-source `.sass` runtime instrumentation, decoupled Run-6 hardware capture, and 4-run independent sealing |
+| `WEAVEPROF_MARK_TIMEOUT_S` | `120` (max `600`) | Override the multi-process synchronization/mark handshake timeout during target runs |
 
 ## 6. Local Development & Testing
 

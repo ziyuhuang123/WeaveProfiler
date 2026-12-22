@@ -39,11 +39,11 @@ You do not need to memorize CLI flags or hand-craft configuration files first. S
 
 | Device | Probe input | Hardware collection |
 | --- | --- | --- |
-| NVIDIA H20, B200, B300 | CUDA C++ | Nsight Systems |
-| T-Head ZW-M890P | CUDA C++ compatible source | Asight counters for active CUs, FP32, DRAM reads and writes |
-| AMD MI308X | HIP C++ (`.hip`) | rocprofv3 and DCS, with time series distinguished from dispatch aggregates |
+| NVIDIA H20, B200, B300 (SM80–SM103) | CUDA C++, closed-source `.sass` (NVBit) | Nsight Systems (up to 200 kHz) + NVML board power |
+| AMD MI308X (`gfx942`) | HIP C++ (`.hip`) | `rocprofv3` + 11 kHz live DCS curves (`CAP_PERFMON`/`CAP_SYS_ADMIN` auto-detected) + `hwmon` power |
+| T-Head ZW-M890P | CUDA C++ compatible source | Asight counters for active CUs, Tensor/FP32, DRAM reads/writes + `ppu-smi` power |
 
-Run `weaveprof doctor` to check devices and tools. The model describes probes in `probe.json`. The project supplies build and run commands in `run.json`. Preview changes with `weaveprof plan --diff`. The engine instruments an isolated copy, runs six passes, checks outputs, aligns samples and renders the report. The `.sass` frontend supports offline planning. A run without a verifiable instrumented binary cannot produce a sealed report.
+Run `weaveprof doctor` to check devices and tools; for closed-source `.sass` binaries, run `weaveprof inspect` first to extract an offline CFG skeleton and pre-verified probe candidates. The model describes probes in `probe.json`, and the project supplies build and run commands in `run.json`. Preview changes with `weaveprof plan --diff`, then run `weaveprof profile` in an isolated copy to instrument, execute six alternating passes, verify outputs, align hardware samples, render figures, and seal artifacts. For cross-revision regression checks, run `weaveprof gate` to verify seals, cross-revision probe correspondence, and throttle state (`pass` / `block` / `retest` / `inconclusive`). A run without a verifiable instrumented binary cannot produce a sealed report.
 
 To add a model to an existing backend, start with the [MI308X](src/weaveprof/backends/amd/mi308x.json) or [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) description and test your JSON via `WEAVEPROF_PLATFORM_FILE`. For a new vendor, implement [Vendor](src/weaveprof/backends/base.py) and register it in [VENDORS](src/weaveprof/backends/__init__.py). Extend `engine/frontends/`, `backends/runtimes/` or `runonce.py` when the source language or recording mechanism requires it.
 
@@ -74,6 +74,26 @@ All four figures below were produced directly by WeaveProfiler on real GPUs (sin
 ![CUTLASS 4.x Blackwell FP16 GEMM overview](docs/assets/example_cutlass.png)
 
 > `NVIDIA Blackwell SM100 (152 SMs)` · `device_kernel — 195.2 µs` · 106,092 events · kernel overhead **`+7.62%`** · 0 spills. **Panel B** shows 144 of 152 active SMs (clearly exposing the 8-SM idle white band) across 14 regular mainloop waves; **Panel C** (SM 8 · CTA 8) displays 8 specialized warps (`mma`, `sched`, `main_load`, `idle`, and `epilogue` 8-subtile stores with green async issue pins and in-flight depth). Hardware summary: **Tensor Active peak 85.0% / mean 71.4%**, **DRAM BW peak 60.0% / mean 24.8%**, **SM Active mean 91.5%**.
+
+### Multi-GPU 5-Panel Drill-Down & Cross-Vendor (AMD / PPU) Captures
+
+**Example 5: 4× NVIDIA B300 SM103 MoE Sharded GEMM (5-panel top-down drill-down: 4-GPU skew → GPU 0 200.3 kHz curves → 148 SMs → SM 12 → micro-zoom)**
+
+![4x B300 SM103 multi-GPU 5-panel overview](docs/assets/example_b300_multigpu.png)
+
+> `4× NVIDIA B300 (SM103 · 148 SMs)` · `moe_sharded_gemm — 2,404.8 µs` · 2,129,920 events · 200.3 kHz observed hardware curves. **Panel A** compares all 4 GPUs on one axis (`1.33×` skew, `2,404.8 µs` min vs `3,189.9 µs` max, `Δ 785.1 µs`); **Panel B** aligns GPU 0 utilization curves, SM clock (`1,905 MHz` mean, 94% of boost), and board power (`228 W / 1,100 W`); **Panels C–E** drill down cleanly from 148 SMs to SM 12 and a 32-iteration steady-state micro-zoom.
+
+**Example 6: AMD MI308X HIP MFMA GEMM (10.8 kHz live DCS dynamic curves + live CU clock and board power)**
+
+![AMD MI308X 10.8 kHz DCS overview](docs/assets/example_amd_mi308x.png)
+
+> `AMD MI308X (gfx942 · 80 Physical CUs)` · `gemm_mfma — 4,226.5 µs` · 532,480 events · 10.8 kHz observed live DCS curves (35 kernel samples). Hardware summary: **MFMA Active peak 62.8% / mean 55.9%**, **Effective MFMA mean 42.2%**, **DRAM BW peak 101.3% / mean 21.5%**, **Active CUs mean 96.3%**, **CU Clock mean 1,394 MHz (75% of boost)**, and **Board Power mean 225 W / 650 W**.
+
+**Example 7: T-Head ZW-M890P Async GEMM (9.1 kHz Asight hardware curves + all 39 physical SMs)**
+
+![T-Head ZW-M890P overview](docs/assets/example_ppu_zwm890p.png)
+
+> `T-Head ZW-M890P (ppu1.5 · 39 Physical SMs)` · `gemm_async — 4,287.1 µs` · 258,048 events · 9.1 kHz observed hardware curves. Hardware summary: **Tensor Active peak 28.7% / mean 26.1%**, **Active CU mean 97.1%**, **DRAM read peak 19.0% / mean 13.6%**, and **Board Power 220 W / 950 W**.
 
 **How to read the 4 panels in 30 seconds:**
 - **Panel A (Top hardware curves + bottom summary card)**: Shows how busy the GPU hardware actually is over the exact same window (Tensor compute, HBM/DRAM memory bandwidth, active SMs, plus NVLink TX/RX on multi-GPU — sampled on primary GPU 0 at full rate by default), summarized in the peak/mean Hardware Summary card at the bottom.
