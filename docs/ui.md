@@ -129,7 +129,8 @@ wp.run(lambda: launch_kernel(A, B, C), outputs={"C": C})
 - `sudo`：仅在用户显式授权时使用；非 root 下执行 `sudo -n <nsys> profile --run-as=<user> ...` 并通过 `0600` 临时环境文件恢复被测程序环境，被测程序仍以普通用户身份运行。可通过 `WEAVEPROF_NSYS` 覆盖 `nsys` 路径。
 
 硬件 PMU 采样与目录控制环境变量：
-- `WEAVEPROF_HW_FREQ_HZ`：显式覆写硬件 PMU 采样频率（Hz）。未覆写时单卡默认高频（如 H20 200 kHz、B200/B300/通用模板 100 kHz），多卡按卡数自动预算采样频率；仅当硬件采集启用、无前置硬件错误、存在可重试未采集原因且原频率已知并严格高于正数次级频率（内置预设 20 kHz）时，自动降频至次级频率重试一次。
+- `WEAVEPROF_HW_FREQ_HZ`：显式覆写硬件 PMU 采样频率（Hz）。未覆写时单卡默认高频（H20 / B200 / B300 预设 200 kHz、NVIDIA 通用模板 100 kHz、AMD MI308X 11 kHz DCS、PPU ZW-M890P 10 kHz），多卡按卡数自动预算采样频率；仅当硬件采集启用、无前置硬件错误、存在可重试未采集原因且原频率已知并严格高于正数次级频率（NVIDIA 内置预设 20 kHz）时，自动降频至次级频率重试一次。
+- `WEAVEPROF_NVBIT_DIR`：指向解压后的 NVIDIA NVBit SDK 目录（含 `core/`），用于闭源 `.sass` 运行态插桩、解耦双轨采集（`run6-record` + `run6-hw`）与 4 轮独立签封。
 - `WEAVEPROF_HW_DEVICES`：取值 `first`（默认）或 `all`。多卡默认仅采主卡以保持单卡满速高频，仅在主卡匹配到指标时将其余卡在 `summary.json` 的 `hardware` 中标记 `skipped_first: true`；显式设为 `all` 才采集全部可见卡并按卡数折算采样频率。
 - `WEAVEPROF_HOME`：重定向默认 `~/.weaveprof` 根目录（锁文件、运行目录 `runs/`、封签密钥 `seal.key` 与绘图字体缓存 `drawing-cache/`，尊重已设置的 `MPLCONFIGDIR`），用于在 `$HOME` 分区 inode 紧张或同机多单卡并发时解耦路径。
 
@@ -163,8 +164,8 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 <out_dir>/
   summary.json             数值摘要与校验事实（小文件）
   feedback.json            失败或脱敏提示时的结构化反馈（小文件）
-  overview.png             出版级 4 面板时间线与硬件曲线图（260 DPI，小文件）
-  seal.json                仅通过时写入的 HMAC-SHA256 封签（小文件）
+  overview.png             出版级时间线与硬件曲线图（单卡 4 层 A–D / 多卡 5 层 A–E，260 DPI，小文件）
+  seal.json                仅通过时写入的 HMAC-SHA256 封签（运行态插桩同时绑定 4 份 runtime_manifests/，小文件）
   injected.diff            插桩前后源码统一差异（小文件）
   input/                   本次使用的输入副本
   logs/                    编译与运行日志末尾 200 行
@@ -181,11 +182,9 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 - `checks` 包含 5 项科学门禁：`output`、`records`、`overhead`、`structure`、`occupancy`。
 - `flags` 汇总寄存器溢出等非阻断告警；`ProfileResult.flagged` 透出 `len(flags)`。
 - `files.trace_covers` 记录默认 Perfetto 文件覆盖的 slice 数量与 SM 列表。
-- `overview.png`（260 DPI 出版级 4 面板布局）：
-  - **Panel A**：外置上方图例的高频硬件利用率曲线（含 `y=100` 参考线、核尾竖线与洋红联动带）及底部 2 行 **Hardware Summary Card**（`peak` / `mean`）；
-  - **Panel B**：全 SM 向量化 RGB 彩色阶段瀑布图（含极短 wait 抑制、空闲 SM 留白与洋红联动带）；
-  - **Panel C**：代表性 SM/CTA 的全时长 Warp 视图，带 `W00 · role` 角色标签、异步在途深度条、自适应 LOD 绿 `▼` 发射针、右侧统计列与洋红虚线选框；
-  - **Panel D**：确定性局部放大窗（最多 32 轮稳态/峰值窗，或多 CTA 核的高 wait/活跃 CTA 窗，带整数深度数字、高密度 `▼` 针与窗内统计），与 Panel A–C 洋红选框联动；稀疏核自动省略冗余 Panel D。
+- `overview.png`（260 DPI 出版级布局）：
+  - **单卡 4 层自顶向下（A–D）**：**Panel A** 对齐硬件利用率曲线 + 实时 SM/CU 频率（MHz）+ 有效利用率 + 板级功耗轨迹 + 底部 2 行 **Hardware Summary Card**；**Panel B** 全 SM/CU 向量化阶段瀑布图；**Panel C** 代表物理核（SM/CU）全生命周期的 CTA/Warp 视图（含角色标签、异步在途深度与发射针）；**Panel D** 确定性微秒级局部放大窗（稀疏核自动省略）。
+  - **多卡 5 层严格自顶向下（A–E）**：最上方新增 **Panel A（全卡对比）**，同轴展示全部 GPU 的跨卡错峰、偏斜比与最快/最慢卡，下方依次为代表卡硬件/频率/功耗（**Panel B**）、代表卡全 SM（**Panel C**）、代表 SM 每条 Warp（**Panel D**）与微秒级放大镜（**Panel E**）。
 
 ### 4.3 `feedback.json`
 
@@ -199,9 +198,10 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 
 `trace.perfetto-trace.gz` 采用无第三方依赖的原生 protobuf 编码，可直接拖入 `ui.perfetto.dev` 在浏览器本地打开。默认以 **500 万 slice** 总预算导出全 SM 的 warp 细节（与静态图 `overview.png` 的代表性 CTA 视图解耦），具备角色的 warp 轨名显示为 `CTA <cta> · W<w> (<role>)`；超预算时均匀抽样 SM 并在 `files.trace_covers` 报告覆盖范围，其余 SM/CTA 可通过 `weaveprof trace` 或 MCP `export_trace` 按需重导出。
 
-## 5. 语法树源码分析
+## 5. 语法树与二进制控制流前端
 
-前端采用 `tree-sitter` + `tree-sitter-cpp` 解析 CUDA C++ 源码，**无需预处理，也无需获取用户的完整编译参数**。解析器精确定位语句边界、函数作用域、外层循环与非法跳出语句，并对跨文件函数调用链执行结构化校验。
+- **源码前端（`cuda_cpp` / `hip_cpp`）**：采用 `tree-sitter` + `tree-sitter-cpp` 解析 CUDA C++ / HIP C++ 源码，**无需预处理，也无需获取用户的完整编译参数**。解析器精确定位语句边界、函数作用域、外层循环与非法跳出语句，并对跨文件函数调用链执行结构化校验。
+- **闭源二进制前端（`sass_binary`）**：对反汇编 `.sass` 做 2-状态 CFG 配对证明，生成带原始字节 SHA-256 的 `.wp_sass_plan.tsv`；配置 `WEAVEPROF_NVBIT_DIR` 后自动编译 NVBit 运行态插桩库，以解耦双轨（`run6-record` + `run6-hw`）和 4 轮独立运行态 manifest 完成验证与签封，并诚实披露 `post_binary_observable: false`。
 
 ## 6. 核内记录器特性
 
