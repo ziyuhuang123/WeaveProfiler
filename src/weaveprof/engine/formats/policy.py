@@ -9,8 +9,9 @@ from weaveprof.engine.formats._base import Strict
 from weaveprof.engine.formats.feedback import Rejected, read_json, validate
 from weaveprof.engine.formats.vocab import ExitCode
 
-GateStatus = Literal["pass", "fail", "warn_throttled", "skip"]
-ThrottlePolicy = Literal["warn", "fail"]
+GateStatus = Literal["pass", "fail", "warn_throttled", "retest_required", "incomparable", "skip"]
+ThrottlePolicy = Literal["retest", "warn", "fail"]
+GateDecision = Literal["pass", "block", "retest", "inconclusive", "repair"]
 
 
 class CorrectnessPolicy(Strict):
@@ -33,7 +34,9 @@ class PerformancePolicy(Strict):
     clock_throttle_warn_drop_pct: float = Field(default=8.0, ge=0.0)
     power_cap_ratio_threshold: float = Field(default=0.95, ge=0.5, le=1.2)
     throttle_clock_ratio_threshold: float = Field(default=0.85, ge=0.1, le=1.0)
-    throttle_policy: ThrottlePolicy = "warn"
+    throttle_policy: ThrottlePolicy = "retest"
+    require_probe_correspondence: bool = True
+    max_event_count_ratio_drift: float = Field(default=0.25, ge=0.0)
 
 
 class CiPolicy(Strict):
@@ -43,7 +46,7 @@ class CiPolicy(Strict):
 
 
 class GateCheckItem(Strict):
-    category: Literal["correctness", "performance", "environment"]
+    category: Literal["correctness", "performance", "environment", "comparability"]
     name: str
     status: GateStatus
     baseline: str | None = None
@@ -56,11 +59,13 @@ class GateCheckItem(Strict):
 class GateResult(Strict):
     schema_: Literal[1] = Field(default=1, alias="schema")
     code: ExitCode
+    decision: GateDecision = "pass"
     passed: bool
     kernel: str | None = None
     device: str | None = None
     throttle_suspected: bool = False
     throttle_reason: str | None = None
+    incomparable_regions: tuple[str, ...] = ()
     checks: tuple[GateCheckItem, ...]
     failed_checks: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
