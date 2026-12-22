@@ -383,11 +383,14 @@ def test_sm90_reserved_1024b_static_shared_matches_runtime_attribute(tmp_path: P
     )
     evidence = nv.Nvidia().runtime_evidence(_expect(copy, env))
     assert evidence is not None
-    inst = nv.Nvidia().compiled_kernels(copy, runtime=evidence)
-    assert len(inst) == 1 and inst[0].shared == 4224
+    (inst,) = nv.Nvidia().read_binaries([copy / "kernel.sass"], evidence=evidence)
+    assert inst.shared == 4224
 
     # Other mismatches (e.g. +2048 B) must still be refused.
     (copy / "kernel.sass").write_text(
         SASS.replace("SHARED:0", "SHARED:6272"), encoding="utf-8"
     )
-    _refused(lambda: nv.Nvidia().compiled_kernels(copy, runtime=evidence), Check.STRUCTURE)
+    _refused(
+        lambda: nv.Nvidia().read_binaries([copy / "kernel.sass"], evidence=evidence),
+        Check.STRUCTURE,
+    )
