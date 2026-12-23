@@ -21,7 +21,7 @@ from weaveprof.engine.formats import artifacts
 ROOT = Path(weaveprof.__file__).parent
 
 DESCRIPTIONS = {"formats", "model", "frontends", "backends", "hosts"}
-CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal"}
+CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal", "diagnose"}
 ORCHESTRATION = {"pipeline", "doctor"}
 ACCESS = {"cli", "mcp_server", "install"}
 IN_KERNEL = {"runtimes", "runonce"}
