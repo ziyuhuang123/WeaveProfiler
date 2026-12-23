@@ -10,6 +10,7 @@ Exit statuses 0..3 match `ExitCode` (0 pass, 1 agent-fixable, 2 stop/user,
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from collections.abc import Sequence
@@ -143,6 +144,29 @@ def _parser() -> argparse.ArgumentParser:
     )
     cmd.set_defaults(run=_trace)
 
+    cmd = commands.add_parser(
+        "diagnose",
+        help="deterministic, read-only bottleneck guidance from a sealed artifact directory",
+    )
+    cmd.add_argument("out_dir", type=Path, help="artifact directory; read only, never modified")
+    cmd.add_argument(
+        "--source",
+        dest="source_dir",
+        type=Path,
+        help="optional source directory to also check the supplied half of seal.json",
+    )
+    cmd.add_argument(
+        "--allow-unsealed",
+        action="store_true",
+        help="bypass seal verification (for offline debugging only; explicitly noted in output)",
+    )
+    cmd.add_argument(
+        "--out",
+        type=Path,
+        help="optional new JSON report path; must lie outside <out_dir> and not already exist",
+    )
+    cmd.set_defaults(run=_diagnose)
+
     cmd = commands.add_parser("clean", help="empty the default run directory")
     cmd.set_defaults(run=_clean)
 
@@ -275,6 +299,63 @@ def _trace(args: argparse.Namespace) -> int:
         return ExitCode.STOP
     print(f"{answer['path']}  {answer['bytes']} bytes")
     print(json.dumps(answer, separators=(",", ":")))
+    return ExitCode.PASS
+
+
+def _diagnose(args: argparse.Namespace) -> int:
+    """Read-only deterministic diagnosis of a sealed artifact directory."""
+    if args.out is not None:
+        try:
+            if args.out.is_symlink():
+                raise ValueError("destination path is a symlink")
+            if (
+                args.out.resolve() == args.out_dir.resolve()
+                or paths.is_inside(args.out, args.out_dir)
+                or paths.is_inside(args.out.parent, args.out_dir)
+            ):
+                print(
+                    f"weaveprof diagnose: --out ({args.out}) must point outside {args.out_dir}.",
+                    file=sys.stderr,
+                )
+                return ExitCode.AGENT_CAN_FIX
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"weaveprof diagnose: invalid --out ({args.out}): {error}", file=sys.stderr)
+            return ExitCode.AGENT_CAN_FIX
+    try:
+        report = pipeline.diagnose_dir(
+            args.out_dir, source_dir=args.source_dir, require_seal=not bool(args.allow_unsealed)
+        )
+    except FileNotFoundError:
+        print(f"weaveprof diagnose: {args.out_dir / 'summary.json'} is missing.", file=sys.stderr)
+        return ExitCode.AGENT_CAN_FIX
+    except ValueError as error:
+        print(f"weaveprof diagnose: {error}", file=sys.stderr)
+        return ExitCode.AGENT_CAN_FIX
+    text = json.dumps(report, indent=2, allow_nan=False)
+    print(text)
+    if args.out is not None:
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            if paths.is_inside(args.out.parent, args.out_dir) or paths.is_inside(
+                args.out, args.out_dir
+            ):
+                print(
+                    f"weaveprof diagnose: resolved --out ({args.out}) inside {args.out_dir}.",
+                    file=sys.stderr,
+                )
+                return ExitCode.AGENT_CAN_FIX
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(str(args.out), flags, 0o644), "w", encoding="utf-8") as handle:
+                handle.write(text + "\n")
+        except FileExistsError:
+            print(
+                f"weaveprof diagnose: --out ({args.out}) exists; pass a new path.",
+                file=sys.stderr,
+            )
+            return ExitCode.AGENT_CAN_FIX
+        except OSError as error:
+            print(f"weaveprof diagnose: write failed ({args.out}): {error}", file=sys.stderr)
+            return ExitCode.STOP
     return ExitCode.PASS
 
 

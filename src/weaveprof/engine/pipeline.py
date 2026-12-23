@@ -47,7 +47,7 @@ import numpy as np
 from weaveprof.backends import detect as detect_platform
 from weaveprof.backends import vendor_of
 from weaveprof.backends.base import Platform, RuntimeEvidence, RuntimeExpectation, evidence_diff
-from weaveprof.engine import capture, checks, decode, inject, runner, seal
+from weaveprof.engine import capture, checks, decode, diagnose, inject, runner, seal
 from weaveprof.engine.checks._output import output_with_recorded
 from weaveprof.engine.checks._stack import spill_summary
 from weaveprof.engine.export import Selection, figure, select, trace
@@ -72,6 +72,7 @@ from weaveprof.engine.formats.policy import GateResult
 from weaveprof.engine.formats.probe import ProbeSpec
 from weaveprof.engine.formats.result import ProfileResult
 from weaveprof.engine.formats.run import RunSpec
+from weaveprof.engine.formats.seal import Status
 from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.engine.frontends import for_sources
 from weaveprof.engine.frontends import get as frontend_of
@@ -4168,3 +4169,67 @@ def _norm_uuid(value: Any) -> str:
 
 def _sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+def _verify_seal_for_diagnose(
+    out_dir: Path, raw_summary: bytes, *, source_dir: Path | None
+) -> str | None:
+    try:
+        vr = seal.verify(out_dir, source_dir)
+    except Rejected as refused:
+        return "seal verification failed: " + (
+            "; ".join(p.what for p in refused.problems) or "seal could not be verified"
+        )
+    for label, st in (
+        ("produced", vr.produced), ("required", vr.required), ("HMAC", vr.signature)
+    ):
+        if st != Status.OK:
+            return f"seal {label} status={st.value}: {vr.why or 'check did not pass'}"
+    if source_dir is not None and vr.supplied != Status.OK:
+        return f"seal supplied sources status={vr.supplied.value}: {vr.why or 'sources changed'}"
+    return diagnose.check_summary_digest(out_dir, raw_summary)
+
+
+def diagnose_dir(
+    out_dir: Path, *, source_dir: Path | None = None, require_seal: bool = True
+) -> dict[str, Any]:
+    """Verify `out_dir`'s seal (by default) and diagnose its exact `summary.json` read-only."""
+    out_path = Path(out_dir)
+    sp = out_path / SUMMARY
+    raw = sp.read_bytes()
+    try:
+        summary = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValueError(f"{sp} is not valid JSON: {err}") from err
+    if not isinstance(summary, dict):
+        raise ValueError(f"{sp} does not hold a JSON object")
+
+    seal_note: str | None = None
+    if require_seal:
+        err_msg = _verify_seal_for_diagnose(out_path, raw, source_dir=source_dir)
+        if err_msg is not None:
+            k = summary.get("kernel")
+            return {
+                "schema": diagnose.SCHEMA,
+                "status": "rejected_unsealed",
+                "evidence_confidence": "software_only",
+                "kernel": k.get("name") if isinstance(k, Mapping) else None,
+                "observed_metrics": {},
+                "candidates": [],
+                "missing_signals": ["verified_seal"],
+                "notes": [err_msg],
+            }
+    else:
+        seal_note = "seal verification bypassed by caller (require_seal=False)"
+
+    probe = None
+    pp = out_path / INPUT / "probe.json"
+    if pp.is_file():
+        try:
+            loaded = json.loads(pp.read_text(encoding="utf-8"))
+            probe = loaded if isinstance(loaded, dict) else None
+        except (OSError, ValueError):
+            probe = None
+
+    report = diagnose.diagnose(summary, probe)
+    if seal_note is not None:
+        report["notes"].append(seal_note)
+    return report
