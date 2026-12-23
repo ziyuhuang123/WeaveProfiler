@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 
 from weaveprof.engine.diagnose import _metrics as dm
 
@@ -15,7 +14,10 @@ def _gpu(
     return {
         "gpu": gid,
         "kernel_window_us": list(window) if window is not None else None,
-        "groups": groups or [{"name": "all", "warps": "0-7", "waiting_pct": 0.0}],
+        "groups": (
+            groups if groups is not None
+            else [{"name": "all", "warps": "0-7", "waiting_pct": 0.0}]
+        ),
         "phases": phases or [],
         "async": async_ops or [],
         "sm": sm or {"busy_pct": {"min": 95.0, "median": 98.0, "max": 99.0}},
@@ -41,12 +43,23 @@ def test_extract_cross_vendor_and_rejection_guards():
     assert m["act_unit"] == "aic_mac_ratio"
     assert m["vec"] == 82.0
     assert m["eff_prov"] == "estimated_mean_product"
+    assert m["peak_comp"] == 82.0
 
     rej = dm.extract_gpu(
         _gpu(align="rejected", curves={"sm_clock_mhz": {"mean": 500.0}}),
         {"power": {"gpus": {}}},
     )
     assert rej["hw_ok"] is False and rej["clk"] is None
+
+    # Strict booleans: truthy string "false" must NOT pass availability or decoupled checks
+    str_bool = dm.extract_gpu(
+        _gpu(available="false", decoupled="false", curves={"sm_clock_mhz": {"mean": 900.0}}),
+        {"power": {"gpus": {"0": {"available": "false", "decoupled": "true"}}}},
+    )
+    assert str_bool["hw_ok"] is False
+    assert str_bool["decoupled"] is False
+    assert str_bool["power"]["available"] is False
+    assert str_bool["power"]["decoupled"] is False
 
     bad = dm.extract_gpu(
         _gpu(curves={"sm_clock_mhz": {"mean": float("nan")}, "memory_bw_pct": {"mean": True}}),
@@ -57,6 +70,63 @@ def test_extract_cross_vendor_and_rejection_guards():
     assert dm.is_staging({"name": "payload_compute", "category": "compute"}) is False
     assert dm.is_staging({"name": "l1_to_l0_copy", "category": "compute"}) is True
     assert dm.is_staging({"name": "load_tile", "waiting": True}) is False
+
+
+def test_group_weighted_compute_share_and_missing_waits():
+    # Two equally sized warp groups each reporting 30% compute -> 30%, NOT 60%
+    groups = [{"name": "g0", "warps": "0-3"}, {"name": "g1", "warps": "4-7"}]
+    phases = [
+        {"name": "c0", "category": "compute", "warps": "0-3", "self_pct": 30.0},
+        {"name": "c1", "category": "compute", "warps": "4-7", "self_pct": 30.0},
+    ]
+    m = dm.extract_gpu(_gpu(groups=groups, phases=phases), {})
+    assert m["cshare"] == 30.0
+    # Missing waiting_pct must remain None rather than silently turning into 0.0
+    assert m["gw_w"] is None and m["pw"] is None and m["aw"] is None and m["wait_pct"] is None
+    assert m["wait_complete"] is False
+    assert "waiting_pct" in dm.missing_signals([m])
+
+    # Partial or malformed group list (e.g., [valid, None]) must mark wait_complete=False
+    partial_groups = [{"name": "g0", "warps": "0-3", "waiting_pct": 0.0},
+                      {"name": "g1", "warps": "4-7"}]
+    mp = dm.extract_gpu(_gpu(groups=partial_groups, phases=phases), {})
+    assert mp["gw_w"] == 0.0 and mp["wait_complete"] is False
+    assert "waiting_pct" in dm.missing_signals([mp])
+
+    malformed_groups = [{"name": "g0", "warps": "0-3", "waiting_pct": 0.0}, None]
+    mm = dm.extract_gpu(_gpu(groups=malformed_groups, phases=phases), {})
+    assert mm["wait_complete"] is False
+    assert "waiting_pct" in dm.missing_signals([mm])
+
+    # Unicode superscript digits like "²" must never raise ValueError
+    assert dm.warps_count("²") == 1 and dm.warps_count("0-²") == 1
+    m_uni = dm.extract_gpu(
+        _gpu(groups=[], phases=[{"name": "c", "warps": "²", "self_pct": 10}]), {}
+    )
+    assert m_uni["cshare"] == 0.0
+
+
+def test_confidence_isolation_spread_and_malformed_nested_inputs():
+    # Unavailable decoupled power must NOT downgrade same_execution hardware confidence
+    m_hw = dm.extract_gpu(
+        _gpu(curves={"sm_clock_mhz": {"mean": 1800.0}}),
+        {"power": {"gpus": {"0": {"available": False, "decoupled": True}}}},
+    )
+    assert dm.confidence_level([m_hw]) == "same_execution"
+
+    # SM busy 5/95/100 has spread=95 >= 20 even though max/median=1.05 < 1.20
+    m_sp = dm.extract_gpu(
+        _gpu(available=False, sm={"busy_pct": {"min": 5.0, "median": 95.0, "max": 100.0}}), {}
+    )
+    assert dm.sm_spread([m_sp]) == 95.0
+    assert dm.has_strong_software([m_sp]) is True
+
+    # Malformed nested structures must never raise uncaught exceptions
+    weird = {
+        "gpu": 0, "hardware": "bad", "sm": 123, "phases": "oops", "groups": 42, "async": "x",
+    }
+    m_weird = dm.extract_gpu(weird, {"power": "not-a-dict"})
+    assert m_weird["hw_ok"] is False and m_weird["wait_pct"] is None
 
 
 def test_paired_async_wait_and_skew_helpers():
@@ -71,12 +141,9 @@ def test_paired_async_wait_and_skew_helpers():
     assert dm.has_strong_software([m0]) is True
 
 
-def test_check_summary_digest_binds_exact_bytes(tmp_path):
-    out = tmp_path / "run"
-    out.mkdir()
+def test_check_summary_digest_binds_authenticated_digest():
     raw = b'{"schema":1,"code":0}'
     sha = f"sha256:{hashlib.sha256(raw).hexdigest()}"
-    (out / "seal.json").write_text(json.dumps({"files": {"summary.json": sha}}), encoding="utf-8")
-
-    assert dm.check_summary_digest(out, raw) is None
-    assert dm.check_summary_digest(out, b'{"schema":1,"code":0,"tampered":true}')
+    assert dm.check_summary_digest(sha, raw) is None
+    assert dm.check_summary_digest(None, raw) is not None
+    assert dm.check_summary_digest(sha, b'{"schema":1,"code":0,"tampered":true}') is not None
