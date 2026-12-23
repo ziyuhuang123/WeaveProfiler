@@ -149,6 +149,46 @@
 
 ---
 
+## 📈 多维剖析耗时与 Token 成本拆解（6 大模型 × 3 类算子 × 3 款硬件 × 思考深度）
+
+除上述 4 × 6 开源算子基准外，我们还在 **NVIDIA B300 / NVIDIA H20 / AMD MI308X** 三款真机上，围绕 **GEMM / FlashAttention / Persistent MegaMoE** 三档算子开展了 **92 组零记忆沙箱拆解基准**（横向拆解**端到端耗时**、**输出 Token（含思考链）**与**输入 Token（含缓存命中率）**）：
+
+### 按 6 大模型横向对比（图 4B）
+
+![6-Model Time and Token Breakdown](docs/assets/benchmark_4b_models.png)
+
+> 确定性后端引擎（0 LLM，蓝色）耗时在 6 款模型间几乎恒定（2m02s–2m42s）；端到端差异主要来自模型首轮思考与打回重修。`GPT-6.3-Astra` 输出 Token 最省（**6.2k**），`DeepSeek-V4.1` 综合端到端最快（**7m35s**，签封 8/9）。
+
+### 按 3 类算子复杂度与打回重修代价拆解（图 4C）
+
+![3-Kernel Tier and Repair Cost Breakdown](docs/assets/benchmark_4c_kernels.png)
+
+> Persistent **MegaMoE**（签封率 **83%**，均值输入 **876k**）并未比普通紧内循环 GEMM（签封率 50%，输入 1.50M）烧更多 Token；触发 ≥1 次打回重修会使总耗时 **+32%**（8m24s → 11m07s）、输出 Token **+33%**、总输入暴涨 **1.85×**。
+
+### 按 3 款 GPU 硬件细拆确定性后端（图 4D）
+
+![3-Hardware Fine Backend Breakdown](docs/assets/benchmark_4d_hardware.png)
+
+> 细拆 0-LLM 后端后可见：AMD MI308X（10.8 kHz DCS）后端仅需 **41s–1m01s**，NVIDIA H20 / B300（200 kHz `nsys`）后端为 **1m25s–4m00s**，且三款芯片的 **5 道自动质检门禁耗时均 <4s（<2%）**。
+
+### 按思考深度扫参（`off / low / medium / max`，图 4E）
+
+![Thinking Depth U-Shaped Breakdown](docs/assets/benchmark_4e_effort.png)
+
+> 在 AMD MegaMoE 同算子配对扫参中呈现明显 **U 型曲线**：关闭思考（`off`）会因盲目翻代码暴涨至 20.15M 输入超时；最高档存在过度思考；**`low / medium` 处于最优甜点**，5 款模型全部立省 **1.6×–1.8× 耗时**与 **2.0×–3.1× 输出 Token**。
+
+### 职责拆分与 0-LLM 确定性瓶颈诊断实测摘要
+
+| 实机对照实验 | 对比组 | 核心实测结果 |
+| --- | --- | --- |
+| **直接改源码 vs 声明契约拆分**<br>（AMD MI308X · 12 组零记忆） | 模型直改 `kernel.hip` vs `probe.json` 拆分 | 直改源码通过率仅 **58.3% (7/12)**（含编译失败与 10× 时钟换算错）；同算子同模型配对下，职责拆分将通过率拉升至 **100%**，输出 Token 省 **4.23×**（`32.1k → 7.6k`），耗时快 **1.90×**（`7m32s → 3m58s`），且 **0 改动原仓库** |
+| **多硬件职责拆分**<br>（B300/H20/MI308X · 17 组配对） | 未拆分 vs 0.05s 前置备料 + 1s 静态验错 | 失败/超时率 **35.3% → 5.9%（降 6.0×）**，输出 Token 省 **3.75×**，总输入省 **1.90×**，端到端快 **1.72×** |
+| **80 组闭环优化受控消融**<br>（MI308X · 4 类瓶颈原子算子 × 4 模型） | `B0` 仅耗时 / `B1` `rocprofv3` / `B2` 纯软 / `B3` 软硬原始 JSON / **`B4` + 0-LLM `diagnose`** | 原始软硬 JSON 直接喂模型（`B3`）反因信号过载降到 37.5% 首试命中（0.94 无效试错）；叠加确定性瓶颈诊断与反证规则（`B4`，`weaveprof diagnose`）后首试命中率飙升至 **62.5%（+25 pp）**、首试加速 **3.99×**、无效试错降至 **0.44 次（↓2.27× vs B0、↓2.14× vs B3）** |
+
+> 配合即将合入的只读命令 `weaveprof diagnose <artifact_dir>`（PR #173 / #174），可在验签通过的产物目录上零 LLM 产出结构化瓶颈诊断与反证排除报告。
+
+---
+
 ## 🛠️ 手动 / CLI 高级用法与开发文档
 
 - [高级手动安装、CLI 命令与环境变量手册](docs/cli-advanced.md)（`docs/cli-advanced.md`）

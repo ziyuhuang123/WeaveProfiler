@@ -149,6 +149,46 @@ On `NVIDIA Blackwell SM100 (152 SMs)`, four major AI coding agents received the 
 
 ---
 
+## 📈 Multi-Dimensional Time & Token Cost Breakdown (6 Models × 3 Kernel Tiers × 3 GPUs × Thinking Depth)
+
+Beyond the 4 × 6 open-source benchmark above, we ran **92 zero-memory sandboxed breakdown runs** across **NVIDIA B300, NVIDIA H20, and AMD MI308X** spanning **GEMM, FlashAttention, and Persistent MegaMoE**, decomposing every run into **wall-clock time**, **output tokens (including thinking tokens)**, and **input tokens (with prompt-cache hit rates)**:
+
+### Across 6 Frontier & Open Models (Fig 4B)
+
+![6-Model Time and Token Breakdown](docs/assets/benchmark_4b_models.png)
+
+> The deterministic 0-LLM backend (blue) takes a nearly constant **2m02s–2m42s** across all six models; end-to-end variance comes almost entirely from first-pass thinking and repair retries. `GPT-6.3-Astra` uses the fewest output tokens (**6.2k**), while `DeepSeek-V4.1` achieves the fastest overall median (**7m35s**, 8/9 sealed).
+
+### Across 3 Kernel Tiers & Repair Retry Cost (Fig 4C)
+
+![3-Kernel Tier and Repair Cost Breakdown](docs/assets/benchmark_4c_kernels.png)
+
+> Persistent **MegaMoE** (**83%** sealed, **876k** input) does not burn more tokens than tight-inner-loop GEMM (50% sealed, 1.50M input). Triggering ≥1 repair retry adds **+32%** wall time (8m24s → 11m07s), **+33%** output tokens, and **1.85×** input tokens.
+
+### Across 3 GPU Platforms with Fine Backend Decomposition (Fig 4D)
+
+![3-Hardware Fine Backend Breakdown](docs/assets/benchmark_4d_hardware.png)
+
+> Breaking down the deterministic backend shows AMD MI308X (10.8 kHz DCS) finishes in **41s–1m01s** and NVIDIA H20 / B300 (200 kHz `nsys`) in **1m25s–4m00s**, with all **5 blocking quality gates taking <4s (<2%)** across all three chips.
+
+### Across Thinking Depth (`off / low / medium / max`, Fig 4E)
+
+![Thinking Depth U-Shaped Breakdown](docs/assets/benchmark_4e_effort.png)
+
+> Paired sweeps on AMD MegaMoE reveal a clear **U-shaped curve**: turning thinking `off` causes blind file loops blowing up to 20.15M input tokens (timeout), while `max` over-thinks; **`low / medium` hits the sweet spot**, saving **1.6×–1.8× wall time** and **2.0×–3.1× output tokens** across all five models.
+
+### Contract Decoupling & 0-LLM Bottleneck Diagnosis Ablation Summary
+
+| Real-Hardware Controlled Study | Compared Arms | Measured Result |
+| --- | --- | --- |
+| **Direct Source Editing vs Contract Split**<br>(AMD MI308X · 12 zero-memory cells) | Direct edits to `kernel.hip` vs `probe.json` split | Direct source editing passes only **58.3% (7/12)** (including broken compiles and 10× clock-unit bugs); on exact `(kernel, model)` pairs, contract decoupling raises pass rate to **100%**, cuts output tokens **4.23×** (`32.1k → 7.6k`), speeds up wall time **1.90×** (`7m32s → 3m58s`), with **0** target-repo edits |
+| **Multi-Hardware Contract Split**<br>(B300 / H20 / MI308X · 17 exact pairs) | Unsplit vs 0.05s pre-pack + 1s static `plan` | Failure/timeout rate drops **35.3% → 5.9% (6.0× lower)**, output tokens **3.75×** lower, input tokens **1.90×** lower, wall time **1.72×** faster |
+| **80-Session Closed-Loop Optimization Ablation**<br>(MI308X · 4 distinct atomic bottleneck kernels × 4 models) | `B0` runtime-only / `B1` `rocprofv3` / `B2` WP SW-only / `B3` raw SW+HW JSON / **`B4` + 0-LLM `diagnose`** | Feeding raw SW+HW JSON (`B3`) suffers signal overload (**37.5%** first-try hit, 0.94 wasted trials); adding 0-LLM deterministic bottleneck diagnosis & Exclusion Rules (`B4`, `weaveprof diagnose`) boosts first-try hit rate to **62.5% (+25 pp)**, raises first-try speedup to **3.99×**, and slashes wasted trials to **0.44 (↓2.27× vs B0, ↓2.14× vs B3)** |
+
+> Together with the upcoming read-only `weaveprof diagnose <artifact_dir>` command (PR #173 / #174), sealed artifact directories yield auditable 0-LLM bottleneck diagnoses and Exclusion Rules before editing kernel code.
+
+---
+
 ## 🛠️ Manual / CLI Reference & Developer Documentation
 
 - [Manual Installation, CLI Reference & Environment Variables](docs/cli-advanced.md) (`docs/cli-advanced.md`)
