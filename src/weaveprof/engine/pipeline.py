@@ -31,6 +31,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -47,7 +48,7 @@ import numpy as np
 from weaveprof.backends import detect as detect_platform
 from weaveprof.backends import vendor_of
 from weaveprof.backends.base import Platform, RuntimeEvidence, RuntimeExpectation, evidence_diff
-from weaveprof.engine import capture, checks, decode, inject, runner, seal
+from weaveprof.engine import capture, checks, decode, diagnose, inject, runner, seal
 from weaveprof.engine.checks._output import output_with_recorded
 from weaveprof.engine.checks._stack import spill_summary
 from weaveprof.engine.export import Selection, figure, select, trace
@@ -72,6 +73,7 @@ from weaveprof.engine.formats.policy import GateResult
 from weaveprof.engine.formats.probe import ProbeSpec
 from weaveprof.engine.formats.result import ProfileResult
 from weaveprof.engine.formats.run import RunSpec
+from weaveprof.engine.formats.seal import Status
 from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.engine.frontends import for_sources
 from weaveprof.engine.frontends import get as frontend_of
@@ -4168,3 +4170,104 @@ def _norm_uuid(value: Any) -> str:
 
 def _sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    """Read a regular non-symlink file without following a final symlink."""
+    if path.is_symlink():
+        raise ValueError(f"{path} must be a regular file, not a symlink")
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _rejected_report(err_msg: str, kernel_name: str | None = None) -> dict[str, Any]:
+    return {
+        "schema": diagnose.SCHEMA,
+        "status": "rejected_unsealed",
+        "evidence_confidence": "software_only",
+        "kernel": kernel_name,
+        "observed_metrics": {},
+        "candidates": [],
+        "missing_signals": ["verified_seal"],
+        "notes": [err_msg],
+    }
+
+
+def _verify_seal_for_diagnose(
+    out_dir: Path, *, source_dir: Path | None
+) -> tuple[str | None, str | None]:
+    """Verify `out_dir`'s seal once and return `(authenticated_summary_sha256, error)`."""
+    try:
+        vr = seal.verify(out_dir, source_dir)
+    except Rejected as refused:
+        why = "; ".join(p.what for p in refused.problems) or "seal could not be verified"
+        return None, f"seal verification failed: {why}"
+    for label, st in (
+        ("produced", vr.produced), ("required", vr.required), ("HMAC", vr.signature)
+    ):
+        if st != Status.OK:
+            return None, f"seal {label} status={st.value}: {vr.why or 'check did not pass'}"
+    if source_dir is not None and vr.supplied != Status.OK:
+        return None, (
+            f"seal supplied sources status={vr.supplied.value}: {vr.why or 'sources changed'}"
+        )
+    if vr.summary_sha256 is None:
+        return None, "seal verification did not yield an authenticated summary.json digest"
+    return vr.summary_sha256, None
+
+
+def diagnose_dir(
+    out_dir: Path, *, source_dir: Path | None = None, require_seal: bool = True
+) -> dict[str, Any]:
+    """Verify `out_dir`'s seal (by default) and diagnose its exact `summary.json` read-only."""
+    out_path = Path(out_dir)
+    sp = out_path / SUMMARY
+    expected_digest: str | None = None
+    seal_note: str | None = None
+    if require_seal:
+        expected_digest, err_msg = _verify_seal_for_diagnose(out_path, source_dir=source_dir)
+        if err_msg is not None:
+            return _rejected_report(err_msg)
+    else:
+        seal_note = "seal verification bypassed by caller (require_seal=False)"
+
+    try:
+        raw = _read_regular_bytes(sp)
+    except (OSError, ValueError) as err:
+        if require_seal:
+            return _rejected_report(f"sealed summary.json unreadable: {err}")
+        raise
+
+    if require_seal:
+        digest_err = diagnose.check_summary_digest(expected_digest, raw)
+        if digest_err is not None:
+            return _rejected_report(digest_err)
+
+    try:
+        summary = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValueError(f"{sp} is not valid JSON: {err}") from err
+    if not isinstance(summary, dict):
+        raise ValueError(f"{sp} does not hold a JSON object")
+
+    probe = None
+    pp = out_path / INPUT / "probe.json"
+    if pp.is_file() and not pp.is_symlink():
+        try:
+            loaded = json.loads(_read_regular_bytes(pp).decode("utf-8"))
+            probe = loaded if isinstance(loaded, dict) else None
+        except (OSError, ValueError):
+            probe = None
+
+    report = diagnose.diagnose(summary, probe)
+    if seal_note is not None:
+        report["notes"].append(seal_note)
+    return report
