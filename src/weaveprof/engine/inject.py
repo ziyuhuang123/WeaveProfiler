@@ -28,14 +28,24 @@ def plan(probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
     return frontends.for_sources(probe.sources).plan(probe, source_dir)
 
 
-def write(plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
+def write(
+    plan: InjectionPlan,
+    copy_dir: Path,
+    constants: RecorderConstants,
+    *,
+    unit_group_starts: tuple[int, ...] = (),
+) -> None:
     """Write the instrumented files into `copy_dir`, replacing earlier ones.
 
     Called once for the counting build and again, with the measured
     constants, for the final build (UI 1.5). Each call starts from the
     original text, so the second replaces the first.
     """
-    frontends.get(plan.frontend).write(plan, copy_dir, constants)
+    frontend = frontends.get(plan.frontend)
+    if unit_group_starts and getattr(frontend, "accepts_unit_group_starts", False):
+        frontend.write(plan, copy_dir, constants, unit_group_starts=unit_group_starts)
+    else:
+        frontend.write(plan, copy_dir, constants)
 
 
 def diff(source_dir: Path, copy_dir: Path, plan: InjectionPlan) -> str:

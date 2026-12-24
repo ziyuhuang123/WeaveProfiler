@@ -1622,6 +1622,10 @@ class _Call:
             preflight.prepare_runtime(None, self.work, counting, spec.env)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
+        if platform.lane_names:
+            counting = RecorderConstants(
+                True, COUNT_SEGMENTS, probe.launch or 0, 0, len(platform.lane_names)
+            )
         vendor = vendor_of(platform)
         backend = getattr(vendor, "runonce_backend", None)
         traced, why = capture.available(platform, HardwareMode.OFF)
@@ -1640,8 +1644,9 @@ class _Call:
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
         inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
+        unit_group_starts = tuple(g.start for g in platform.unit_groups)
         self._build(orig, spec, "orig", original=True)
-        inject.write(plan, inst, counting)
+        inject.write(plan, inst, counting, unit_group_starts=unit_group_starts)
         self._build(inst, spec, "inst-counting", original=False)
 
         timed = RunPlan(
@@ -1663,7 +1668,7 @@ class _Call:
         )
         self._keep_evidence("run2-count", vendor, inst, run2[0], counting, COUNT_CALLS)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
-        inject.write(plan, inst, final)
+        inject.write(plan, inst, final, unit_group_starts=unit_group_starts)
         (self.artifacts / DIFF).write_text(inject.diff(self.source, inst, plan))
         self._build(inst, spec, "inst-final", original=False)
 
