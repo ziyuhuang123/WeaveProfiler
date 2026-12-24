@@ -2143,6 +2143,11 @@ class _Call:
                 same_execution=same_execution,
                 unit_name=platform.unit_name,
                 lane_group_name=platform.lane_group_name,
+                block_name=platform.block_name,
+                unit_groups=tuple(
+                    (g.name, g.count, g.start) for g in platform.unit_groups
+                ),
+                lane_names=platform.lane_names,
                 hardware_resolution=(
                     hw_obj.resolution if hw_obj is not None else platform.hardware_resolution
                 ),
