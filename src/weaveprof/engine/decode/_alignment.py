@@ -353,7 +353,26 @@ def align_hardware(
             block["curves"] = {name: _curve_stats(aligned[name][pure]) for name in curve_names}
     else:
         block["curves"] = {name: _curve_stats(aligned[name]) for name in curve_names}
+    block["curve_sampling"] = {
+        name: _curve_sampling(aligned["time"], aligned[name], resolution) for name in curve_names
+    }
     return aligned, block
+
+
+def _curve_sampling(
+    times: np.ndarray, values: np.ndarray, resolution: str = "time_series"
+) -> dict[str, Any]:
+    """Count finite points of one curve and compute its own median sampling period/rate."""
+    ok = np.isfinite(values)
+    if resolution == "per_dispatch":
+        return {"samples": 1 if ok.any() else 0}
+    found: dict[str, Any] = {"samples": int(ok.sum())}
+    if int(ok.sum()) >= 2:
+        period = float(np.median(np.diff(np.sort(times[ok].astype(np.int64)))))
+        if period > 0:
+            found["period_ns"] = round(period, 1)
+            found["rate_hz"] = int(round(1e9 / period))
+    return found
 
 
 POWER_MIN_SAMPLES = 2

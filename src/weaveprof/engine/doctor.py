@@ -100,7 +100,10 @@ def _device(detection: Detection) -> dict[str, Any]:
         "compute_units": detection.platform.compute_units if detection.platform else None,
         "why": detection.why,
         "known": list(detection.known),
-        "gpus": [gpu.model_dump() for gpu in detection.gpus],
+        "gpus": [
+            {k: v for k, v in gpu.model_dump().items() if k != "processes_why" or v is not None}
+            for gpu in detection.gpus
+        ],
     }
 
 
