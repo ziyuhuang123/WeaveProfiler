@@ -52,7 +52,8 @@ ACCESS_NOTE = (
 def doctor() -> dict[str, Any]:
     """Collect objective environment facts. Never runs sudo or modifies files."""
     detection = backends.detect()
-    by_role = {tool.role: tool for tool in backends.tools()}
+    vendor_name = detection.platform.vendor if detection.platform else None
+    by_role = {tool.role: tool for tool in backends.tools(vendor_name)}
     return {
         "schema": SCHEMA,
         "host": socket.gethostname(),

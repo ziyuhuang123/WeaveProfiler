@@ -1,6 +1,6 @@
 # Hardware backends (`src/weaveprof/backends/`)
 
-This package belongs to the **L4 Descriptions** layer. It defines the pure-data `Platform` schema and `Vendor` protocol (`base.py`), per-vendor model files and implementations in `nvidia/`, `amd/` and `ppu/`. Shared device code under `runtimes/` belongs to L5.
+This package belongs to the **L4 Descriptions** layer. It defines the pure-data `Platform` schema and `Vendor` protocol (`base.py`), per-vendor model files and implementations in `nvidia/`, `amd/`, `ascend/` and `ppu/`. Shared device code under `runtimes/` belongs to L5.
 
 `tests/unit/test_layering.py::test_no_device_or_frontend_names_above_the_descriptions` enforces zero vendor, device, and frontend names across L1–L3 (`CAPABILITIES | ORCHESTRATION | ACCESS`) **plus `model.py`** (even though `model` sits in L4). L5 In-Kernel (`runtimes`, `runonce`) is intentionally outside that gate because it holds device-side code. Keep vendor/collector specifics inside `backends/` and never let them enter `model.py` or L1–L3.
 
