@@ -10,12 +10,13 @@ from pathlib import PurePosixPath
 
 from weaveprof.engine.formats.feedback import Problem, Rejected
 from weaveprof.engine.formats.vocab import Action, Check
+from weaveprof.engine.frontends.ascend_c import AscendC
 from weaveprof.engine.frontends.base import Frontend
 from weaveprof.engine.frontends.cuda_cpp import CudaCpp
 from weaveprof.engine.frontends.hip_cpp import HipCpp
 from weaveprof.engine.frontends.sass_binary import SassBinary
 
-FRONTENDS: tuple[Frontend, ...] = (CudaCpp(), HipCpp(), SassBinary())
+FRONTENDS: tuple[Frontend, ...] = (CudaCpp(), HipCpp(), AscendC(), SassBinary())
 
 
 def get(name: str) -> Frontend:
