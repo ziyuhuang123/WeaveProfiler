@@ -42,6 +42,8 @@ You do not need to memorize CLI flags or hand-craft configuration files first. S
 | NVIDIA H20, B200, B300 (SM80–SM103) | CUDA C++, closed-source `.sass` (NVBit) | Nsight Systems (up to 200 kHz) + NVML board power |
 | AMD MI308X (`gfx942`) | HIP C++ (`.hip`) | `rocprofv3` + 11 kHz live DCS curves (`CAP_PERFMON`/`CAP_SYS_ADMIN` auto-detected) + `hwmon` power |
 | T-Head ZW-M890P | CUDA C++ compatible source | Asight counters for active CUs, Tensor/FP32, DRAM reads/writes + `ppu-smi` power |
+| Huawei Ascend 910B3 (`dav-c220`) | Ascend C (`.asc`) | `msprof` 3 MHz BIU Perf Cube sampling + 10 kHz `AIC_DAT_QOS` HBM bandwidth + 20 kHz AI Core clock + DCMI board power |
+| Huawei Ascend 910B1 (`dav-c220`) | Ascend C (`.asc`) | `msprof` `PipeUtilization` (100 Hz) + 10 kHz `AIC_DAT_QOS` HBM bandwidth + DCMI board power |
 
 Run `weaveprof doctor` to check devices and tools; for closed-source `.sass` binaries, run `weaveprof inspect` first to extract an offline CFG skeleton and pre-verified probe candidates. The model describes probes in `probe.json`, and the project supplies build and run commands in `run.json`. Preview changes with `weaveprof plan --diff`, then run `weaveprof profile` in an isolated copy to instrument, execute six alternating passes, verify outputs, align hardware samples, render figures, and seal artifacts. For cross-revision regression checks, run `weaveprof gate` to verify seals, cross-revision probe correspondence, and throttle state (`pass` / `block` / `retest` / `inconclusive`). A run without a verifiable instrumented binary cannot produce a sealed report.
 
@@ -75,7 +77,7 @@ All four figures below were produced directly by WeaveProfiler on real GPUs (sin
 
 > `NVIDIA Blackwell SM100 (152 SMs)` · `device_kernel — 195.2 µs` · 106,092 events · kernel overhead **`+7.62%`** · 0 spills. **Panel B** shows 144 of 152 active SMs (clearly exposing the 8-SM idle white band) across 14 regular mainloop waves; **Panel C** (SM 8 · CTA 8) displays 8 specialized warps (`mma`, `sched`, `main_load`, `idle`, and `epilogue` 8-subtile stores with green async issue pins and in-flight depth). Hardware summary: **Tensor Active peak 85.0% / mean 71.4%**, **DRAM BW peak 60.0% / mean 24.8%**, **SM Active mean 91.5%**.
 
-### Multi-GPU 5-Panel Drill-Down & Cross-Vendor (AMD / PPU) Captures
+### Multi-GPU 5-Panel Drill-Down & Cross-Vendor (AMD / PPU / Ascend) Captures
 
 **Example 5: 4× NVIDIA B300 SM103 MoE Sharded GEMM (5-panel top-down drill-down: 4-GPU skew → GPU 0 200.3 kHz curves → 148 SMs → SM 12 → micro-zoom)**
 
@@ -94,6 +96,12 @@ All four figures below were produced directly by WeaveProfiler on real GPUs (sin
 ![T-Head ZW-M890P overview](docs/assets/example_ppu_zwm890p.png)
 
 > `T-Head ZW-M890P (ppu1.5 · 39 Physical SMs)` · `gemm_async — 4,287.1 µs` · 258,048 events · 9.1 kHz observed hardware curves. Hardware summary: **Tensor Active peak 28.7% / mean 26.1%**, **Active CU mean 97.1%**, **DRAM read peak 19.0% / mean 13.6%**, and **Board Power 220 W / 950 W**.
+
+**Example 8: Huawei Ascend 910B3 FP16 GEMM (3 MHz BIU Perf Cube curve + 20 AIC / 40 AIV decoupled-core view)**
+
+![Huawei Ascend 910B3 3 MHz BIU Perf overview](docs/assets/example_ascend_910b3.png)
+
+> `Huawei Ascend 910B3 (dav-c220 · 60 Physical AI Cores: 20 AIC + 40 AIV)` · `catlass_peak_gemm_910b3 — 1,997.8 µs` · 34,856 software events · kernel overhead **`+0.65%`** · **`280.4 TFLOPS` (95.1% peak)** · 5,999 BIU Perf samples at 3 MHz. **Panel A** aligns 3 MHz **AIC Cube peak 100.0% / mean 95.0%** (visibly resolving the `0–150 µs` initial warm-up ramp), 10 kHz **DRAM BW peak 14.9% / mean 11.6%**, 20 kHz **AI Core Clock 1,800 MHz (100% of boost)**, and DCMI **Board Power 93 W**; **Panel B** shows all 20 `AIC` cores active while 40 `AIV` cores remain idle for pure Cube GEMM, and **Panels C–D** (`AI Core 17 · Block 17`, `994.4–1035.5 µs` micro-zoom) expose individual `k_stage_issue` and `fixpipe_store_issue` stages.
 
 **How to read the 4 panels in 30 seconds:**
 - **Panel A (Top hardware curves + bottom summary card)**: Shows how busy the GPU hardware actually is over the exact same window (Tensor compute, HBM/DRAM memory bandwidth, active SMs, plus NVLink TX/RX on multi-GPU — sampled on primary GPU 0 at full rate by default), summarized in the peak/mean Hardware Summary card at the bottom.
