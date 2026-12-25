@@ -154,11 +154,13 @@ from weaveprof.engine.export._power import POWER_STRIP_H_IN as POWER_STRIP_H_IN
 from weaveprof.engine.export._power import PlottedCurve as PlottedCurve
 from weaveprof.engine.export._power import _bin_curve_for_display as _bin_curve_for_display
 from weaveprof.engine.export._power import _curve_style as _curve_style
+from weaveprof.engine.export._power import _distinct_rates as _distinct_rates
 from weaveprof.engine.export._power import _draw_clock_strip as _draw_clock_strip
 from weaveprof.engine.export._power import _draw_curves as _draw_curves
 from weaveprof.engine.export._power import _draw_hw_summary_card as _draw_hw_summary_card
 from weaveprof.engine.export._power import _draw_power_strip as _draw_power_strip
 from weaveprof.engine.export._power import _draw_run_power_strip as _draw_run_power_strip
+from weaveprof.engine.export._power import _format_rate_hz as _format_rate_hz
 from weaveprof.engine.export._power import _normalize_curve_display as _normalize_curve_display
 from weaveprof.engine.export._power import _prepare_clock_strip as _prepare_clock_strip
 from weaveprof.engine.export._power import _prepare_hardware_curves as _prepare_hardware_curves
@@ -596,6 +598,8 @@ def write(
     power_block: Mapping[str, Any] | None = None, gpu_labels: Sequence[str] | None = None,
     gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None, same_execution: bool = True,
     unit_name: str = "SM", lane_group_name: str = "warp",
+    block_name: str = "CTA", unit_groups: Sequence[tuple[str, int, int]] = (),
+    lane_names: Sequence[str] = (),
     hardware_resolution: str | None = None,
 ) -> dict[str, Any]:
     """Write overview.png at the configured DPI and return structured panel metadata."""
@@ -609,6 +613,7 @@ def write(
     panels = layout(
         timeline, probe, shown, sm_count, zoom_window=zoom_window, plot_width_px=real_plot_w,
         unit_name=unit_name, lane_group_name=lane_group_name,
+        block_name=block_name, unit_groups=unit_groups, lane_names=lane_names,
     )
     shown_lbl = str(gpu_labels[0]) if gpu_labels and len(gpu_labels) == len(timelines) else str(
         gpu_index
@@ -642,6 +647,7 @@ def write(
         diagnostic_grade=diagnostic_grade, hardware_alignment_note=hardware_alignment_note,
         power=power, power_block=power_block, multi_gpu=multi_gpu,
         unit_name=unit_name, lane_group_name=lane_group_name,
+        block_name=block_name,
         hardware_resolution=eff_res,
     )
     meta = _build_figure_metadata(panels, shown, requested=requested, multi_gpu=multi_gpu)
@@ -865,6 +871,9 @@ def layout(
     _async_analysis: "_AsyncAnalysis | None" = None,
     unit_name: str = "SM",
     lane_group_name: str = "warp",
+    block_name: str = "CTA",
+    unit_groups: Sequence[tuple[str, int, int]] = (),
+    lane_names: Sequence[str] = (),
 ) -> list[Panel]:
     """Turn the timeline into Panel B (all SMs), Panel C (one SM, unfolded or folded),
     and Panel D (micro-zoom when dense/high-concurrency or folded)."""
@@ -904,7 +913,7 @@ def layout(
     panels: list[Panel] = [
         _every_sm(
             timeline, probe, ctas, sm_count, window, region_hex, zoom_span=zoom_span,
-            unit_name=unit_name,
+            unit_name=unit_name, block_name=block_name, unit_groups=unit_groups,
         )
     ]
 
@@ -916,6 +925,7 @@ def layout(
                 async_analysis=sm_analysis,
                 zoom_reason=zoom_info[2] if zoom_info is not None else None,
                 unit_name=unit_name, lane_group_name=lane_group_name,
+                block_name=block_name, lane_names=lane_names,
             )
         )
     if zoom_info is not None:
@@ -929,7 +939,7 @@ def layout(
         panels.append(
             _one_cta_zoom(
                 timeline, probe, ctas, z_sm, z_cta, z_span, z_reason, z_sel, async_analysis=z_an,
-                unit_name=unit_name,
+                unit_name=unit_name, block_name=block_name, lane_names=lane_names,
             )
         )
     # Only the titles need the compact row reference. Keep unit names on the axes.
@@ -956,6 +966,8 @@ def _one_sm(
     zoom_reason: str | None = None,
     unit_name: str = "SM",
     lane_group_name: str = "warp",
+    block_name: str = "CTA",
+    lane_names: Sequence[str] = (),
 ) -> Panel:
     """Panel C: the representative SM's whole life - every CTA on real warp rows, folded
     per-CTA rows when truly concurrent, or one serial CTA chain plus a full-core activity row."""
@@ -1096,7 +1108,7 @@ def _one_sm(
         cta_prefix = _format_cta_prefix(slot_ctas_p, places)
         r_p, rr_p, u_p, ur_p = _build_warp_rows(
             timeline, probe, slot_ctas_p, explicit, bars, strips,
-            row_offset=p * n, cta_prefix=cta_prefix,
+            row_offset=p * n, cta_prefix=cta_prefix, lane_names=lane_names,
         )
         rows_list.extend(r_p)
         row_roles_list.extend(rr_p)
@@ -1119,10 +1131,11 @@ def _one_sm(
     role_summary = _format_role_summary(unique_roles)
     lane_word = lane_group_name if n == 1 else f"{lane_group_name}s"
     if len(on_sm) == 0:
-        title = f"(C) {unit_name} {sm} — idle (0 CTAs)"
+        title = f"(C) {unit_name} {sm} — idle (0 {block_name}s)"
     elif len(on_sm) == 1:
         title = (
-            f"(C) {unit_name} {sm} · CTA {int(on_sm['cta'][0])} — {n} {lane_word}{role_summary}"
+            f"(C) {unit_name} {sm} · {block_name} {int(on_sm['cta'][0])} — "
+            f"{n} {lane_word}{role_summary}"
         )
     elif representative is not None:
         title = (
@@ -1319,6 +1332,7 @@ def _draw(
     power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
     multi_gpu: MultiGpuOverview | None = None,
     unit_name: str = "SM", lane_group_name: str = "warp",
+    block_name: str = "CTA",
     hardware_resolution: str = "time_series",
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 260 DPI."""
@@ -1345,6 +1359,11 @@ def _draw(
         else np.zeros(0)
     )
     clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
+    mixed_rates = (
+        not per_dispatch
+        and len(_distinct_rates([*plotted_hw, *([clock_curve] if clock_curve is not None else [])]))
+        > 1
+    )
     plotted_power = _prepare_power_strip(power, span=panel_b.span)
     run_power_strip = None if plotted_power is not None else _prepare_run_power_strip(power_block)
     has_in_win_power = plotted_power is not None
@@ -1560,7 +1579,7 @@ def _draw(
         ([arch] if arch else [])
         + ([_format_gpu_scope(gpu_index, n_gpus)] if n_gpus > 1 else [])
         + [
-            f"{n_sms_disp} {units} × {wpc} {lanes}/CTA",
+            f"{n_sms_disp} {units} × {wpc} {lanes}/{block_name}",
             f"{_total_software_events(timeline):,} software events",
         ]
     )
@@ -1571,9 +1590,12 @@ def _draw(
     if per_dispatch:
         sub_parts.append("per-dispatch HW aggregate")
     elif hw_freq_hz and hw_freq_hz > 0:
-        rate = f"{hw_freq_hz / 1000:.0f} kHz requested"
-        if hw_observed_freq_hz and hw_observed_freq_hz > 0:
-            rate += f" / {hw_observed_freq_hz / 1000:.1f} kHz observed in kernel"
+        if hw_freq_hz >= 950_000:
+            rate = _format_rate_hz(hw_freq_hz)
+        else:
+            rate = f"{_format_rate_hz(hw_freq_hz)} requested"
+            if hw_observed_freq_hz and hw_observed_freq_hz > 0:
+                rate += f" / {_format_rate_hz(hw_observed_freq_hz)} observed in kernel"
         sub_parts.append(f"{rate} HW metrics")
     if diagnostic_grade is not None and str(diagnostic_grade).strip().upper() == "F":
         sub_parts.append("low probe granularity (F)")
@@ -1627,6 +1649,7 @@ def _draw(
             xlim_span=shared_span, resolution=hardware_resolution,
             panel_letter="B" if multi_gpu is not None else "A",
             gpu_tag=f"GPU {multi_gpu.shown_gpu}" if multi_gpu is not None else None,
+            mixed_rates=mixed_rates,
         )
     else:
         ax_a.axis("off")
@@ -1643,6 +1666,7 @@ def _draw(
         _draw_clock_strip(
             ax_clock, clock_curve, panel_b.span, zoom_span=zoom_span, has_ref=clock_has_ref,
             xlim_span=shared_span, per_dispatch=per_dispatch, unit_name=unit_name,
+            mixed_rates=mixed_rates,
         )
     if ax_power is not None and plotted_power is not None:
         if ax_clock is not None:
