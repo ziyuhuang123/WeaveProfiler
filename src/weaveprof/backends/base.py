@@ -31,6 +31,18 @@ class UnitLimits(Strict):
     shared_reserved: int  # system-reserved shared memory bytes per CTA
 
 
+class UnitGroup(Strict):
+    """One homogeneous family of compute units inside a heterogeneous device.
+
+    `start` is the first physical unit number of the family and `count` how many
+    consecutive units it owns, so the families tile `[0, compute_units)` in order.
+    """
+
+    name: str
+    count: int
+    start: int
+
+
 class HardwareCurve(Strict):
     """One curve of the hardware panel and summary: collector metric names summed
     and multiplied by `scale` to express percent of peak throughput."""
@@ -125,9 +137,18 @@ class Platform(Strict):
     # Empirically verified minimum board-power sensor refresh period (ns); None when unverified.
     power_min_refresh_ns: int | None = None
     curves: tuple[HardwareCurve, ...]
-    # Vendor-neutral labels for the compute unit and its lock-step lane group.
+    # Vendor-neutral labels for the compute unit, its lock-step lane group, and block.
     unit_name: str = "SM"
     lane_group_name: str = "warp"
+    block_name: str = "CTA"
+    # Heterogeneous unit families in physical unit order; empty on a homogeneous device.
+    unit_groups: tuple[UnitGroup, ...] = ()
+    # Display name of each lane inside one block, in lane order; empty keeps lane numbers.
+    lane_names: tuple[str, ...] = ()
+    # Suffixes a compiler appends per engine when emitting separate binaries for one kernel.
+    kernel_engine_suffixes: tuple[str, ...] = ()
+    # False only when the platform's public toolchain emits no machine disassembly.
+    disassembly_available: bool = True
     # "time_series": collector samples hardware counters over time;
     # "per_dispatch": collector reports one aggregate per kernel dispatch.
     hardware_resolution: Literal["time_series", "per_dispatch"] = "time_series"
@@ -172,6 +193,7 @@ class Gpu(Strict):
     uuid: str
     pci: str
     processes_seen: int | None
+    processes_why: str | None = None
 
 
 class Tool(Strict):

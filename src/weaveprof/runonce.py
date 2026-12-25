@@ -42,6 +42,7 @@ _BACKEND_SOURCES = {"cuda": _SOURCE, "hip": _HIP_SOURCE}
 _DEFAULT_BACKEND = "cuda"
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 _ran = False  # wp.run runs once per process
+_active_core = None  # the _Core of the running wp.run, for buffer_ptr()
 
 
 class RunOnceError(RuntimeError):
@@ -84,6 +85,8 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
             core = _core(Path(plan["lib_dir"]))
         else:
             core = _core(Path(plan["lib_dir"]), backend)
+        global _active_core
+        _active_core = core
         result["device"] = core.open()
         _write_status(out, "opened")
         label = "HIP" if backend == "hip" else "CUDA"
@@ -103,6 +106,7 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
         result["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
+        _active_core = None
         try:
             if core is not None:
                 if alloc is not None:
@@ -318,7 +322,9 @@ def _save_outputs(outputs: Mapping[str, Any], core, out: Path, number: int) -> d
 def _describe(name: str, array: Any) -> tuple[int, int, str, list[int]]:
     """Return `(device_ptr, nbytes, dtype_str, shape)` for a contiguous GPU output."""
     if hasattr(array, "data_ptr") and hasattr(array, "is_contiguous"):
-        if getattr(array, "is_cuda", True) is False:
+        on_gpu = getattr(array, "is_cuda", True) is not False
+        on_npu = getattr(array, "is_npu", False) is not False
+        if not (on_gpu or on_npu):
             raise RunOnceError(f"output {name!r} is not on the GPU")
         if not array.is_contiguous():
             raise RunOnceError(f"output {name!r} is not contiguous; pass a contiguous array")
@@ -407,6 +413,17 @@ class _Core:
 
 def _core(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> _Core:
     return _Core(ctypes.CDLL(str(build(lib_dir, backend))))
+
+
+def buffer_ptr() -> int | None:
+    """The real device address of the mapped record buffer, or None when unmapped."""
+    core = _active_core
+    if core is None:
+        return None
+    try:
+        return int(core.base()) or None
+    except RunOnceError:
+        return None
 
 
 def build(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> Path:
