@@ -43,6 +43,12 @@ class UnitGroup(Strict):
     start: int
 
 
+# Stable summary names, in preference order. HardwareCurve.scale is already
+# applied when the collector publishes percentages, including legacy ratio names.
+MATRIX_ACTIVITY_PCT = ("tensor_active_pct", "aic_cube_pct", "aic_mac_ratio")
+VECTOR_ACTIVITY_PCT = ("aiv_vec_pct", "aiv_vec_ratio")
+
+
 class HardwareCurve(Strict):
     """One curve of the hardware panel and summary: collector metric names summed
     and multiplied by `scale` to express percent of peak throughput."""

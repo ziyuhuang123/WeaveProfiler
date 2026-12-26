@@ -2,7 +2,7 @@
 
 Responsible for: verifying summary byte digests against a seal file's `files`
 map, normalizing cross-vendor software/hardware curves, and computing
-warp-weighted wait, paired async depth, and skew summaries.
+warp-time shares, paired async depth, and skew summaries.
 Not responsible for: calling sibling capabilities, ranking hypotheses, or CLI I/O.
 """
 
@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from weaveprof.backends.base import MATRIX_ACTIVITY_PCT, VECTOR_ACTIVITY_PCT
 from weaveprof.engine.formats import artifacts
 
 _STG_TOKS = frozenset({"load", "lds", "smem", "l1", "l0", "copy", "staging", "gather"})
@@ -78,19 +79,35 @@ def is_staging(p: Mapping[str, Any]) -> bool:
     return bool({t for t in _SPLIT.split(str(p.get("name") or "").lower()) if t} & _STG_TOKS)
 
 
-def warps_count(spec: Any) -> int:
+def _warp_lanes(spec: Any) -> frozenset[int] | None:
+    """Parse a legacy lane scope only when every lane can be identified."""
     if not isinstance(spec, str) or not spec.strip():
-        return 1
-    tot = 0
-    for part in (s.strip() for s in spec.split(",")):
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            if lo.strip().isdigit() and hi.strip().isdigit():
-                tot += max(1, int(hi) - int(lo) + 1)
-                continue
-        if part.isdigit():
-            tot += 1
-    return max(1, tot)
+        return None
+    lanes: set[int] = set()
+    for part in spec.split(","):
+        match = re.fullmatch(r"([0-9]{1,9})(?:-([0-9]{1,9}))?", part.strip())
+        if match is None:
+            return None
+        lo, hi = int(match[1]), int(match[2] or match[1])
+        if not 0 <= hi - lo < 4096 or not lanes.isdisjoint(range(lo, hi + 1)):
+            return None
+        lanes.update(range(lo, hi + 1))
+    return frozenset(lanes)
+
+
+def warps_count(spec: Any) -> int:
+    return len(_warp_lanes(spec) or ()) or 1
+
+
+def _activity(
+    curves: Mapping[str, Any], *names: str
+) -> tuple[float | None, float | None, str | None]:
+    # Summary curves are already scaled to percent, including legacy ratio names.
+    for name in names:
+        mean, peak = curve(curves, name)
+        if pct(mean) is not None:
+            return mean, pct(peak), name
+    return None, None, None
 
 
 def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, Any]:
@@ -100,12 +117,8 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
     usable = bool(hw.get("available")) and align != "rejected" and isinstance(raw_c, Mapping)
     cs: Mapping[str, Any] = raw_c if usable else {}
 
-    active, act_pk = curve(cs, "tensor_active_pct")
-    act_unit = "tensor_active_pct" if active is not None else None
-    if active is None:
-        active, act_pk = curve(cs, "aic_mac_ratio")
-        act_unit = "aic_mac_ratio" if active is not None else None
-    vec, vec_pk = curve(cs, "aiv_vec_ratio")
+    active, act_pk, act_unit = _activity(cs, *MATRIX_ACTIVITY_PCT)
+    vec, vec_pk, _ = _activity(cs, *VECTOR_ACTIVITY_PCT)
 
     eff, eff_pk = curve(cs, "effective_tensor_pct")
     eff_prov = "measured" if eff is not None else None
@@ -143,9 +156,7 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
 
     phases = [p for p in (g.get("phases") or []) if isinstance(p, Mapping)]
     groups = [x for x in (g.get("groups") or []) if isinstance(x, Mapping)]
-    gw_w, gw_m = _group_wait(groups)
-    pw = _phase_wait(phases, groups)
-    cshare = sum(num(p.get("self_pct")) or 0.0 for p in phases if p.get("category") == "compute")
+    cshare, gw_w, gw_m, pw = _warp_shares(g, phases, groups)
     aw, adepth = _async_sig(g.get("async") or [])
 
     p_row = ((summary.get("power") or {}).get("gpus") or {}).get(str(g.get("gpu"))) or {}
@@ -170,41 +181,97 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
         "cratio": cratio, "cdrop": ratio(clk, clk_pk), "gw_w": gw_w, "gw_m": gw_m, "pw": pw,
         "cshare": cshare, "aw": aw, "adepth": adepth, "phases": phases, "groups": groups,
         "power": power, "hw_ok": hw_ok, "decoupled": bool(hw.get("decoupled")),
+        "compute_ok": any(v is not None for v in (active, vec, eff)),
         "same_exec": hw.get("same_execution"), "align": align,
     }
 
 
-def _group_wait(groups: list[Mapping[str, Any]]) -> tuple[float, float]:
-    rows = [(pct(x.get("waiting_pct")), warps_count(x.get("warps"))) for x in groups]
-    valid = [p for p, _ in rows if p is not None]
-    if not valid:
-        return 0.0, 0.0
-    mx = max(valid)
-    tot = sum(w for _, w in rows) or 1
-    return (mx, mx) if len(groups) == 1 else (sum((p or 0.0) * w for p, w in rows) / tot, mx)
+def _legacy_group_times(
+    phases: list[Mapping[str, Any]], groups: list[Mapping[str, Any]]
+) -> list[float] | None:
+    """Recover one consistent time per disjoint group from old per-phase scopes."""
+    scopes: dict[frozenset[int], float | None] = {}
+    seen: set[int] = set()
+    for group in groups:
+        lanes = _warp_lanes(group.get("warps"))
+        if not lanes or not lanes.isdisjoint(seen):
+            return None
+        seen.update(lanes)
+        scopes[lanes] = num(group.get("denominator_ns"))
+    for phase in phases:
+        lanes = _warp_lanes(phase.get("warps"))
+        duration = num(phase.get("denominator_ns"))
+        if not lanes or lanes not in scopes or duration is None or duration <= 0:
+            return None
+        if scopes[lanes] is not None and scopes[lanes] != duration:
+            return None
+        scopes[lanes] = duration
+    times = [v for v in scopes.values() if v is not None and v > 0]
+    return times if times and len(times) == len(groups) else None
 
 
-def _phase_wait(phases: list[Mapping[str, Any]], groups: list[Mapping[str, Any]]) -> float:
-    tot_w = sum(warps_count(x.get("warps")) for x in groups) if groups else 0
-    acc = 0.0
-    for p in phases:
-        if p.get("waiting") is True and (sp := pct(p.get("self_pct"))) is not None:
-            if p.get("denominator_scope") == "group" and len(groups) >= 2 and tot_w > 0:
-                acc += sp * min(1.0, warps_count(p.get("warps")) / tot_w)
-            else:
-                acc += sp
-    return min(100.0, acc)
+def _share(ns: float | None, total: float | None) -> float | None:
+    fraction = ratio(ns, total)
+    return pct(100 * fraction) if fraction is not None else None
 
 
-def _async_sig(ops: list[Any]) -> tuple[float, float | None]:
-    bw, bd = 0.0, None
+def _exclusive_ns(rows: list[Mapping[str, Any]]) -> float | None:
+    values = [num(p.get("exclusive_ns")) for p in rows]
+    if not values or any(v is None or v < 0 for v in values):
+        return None
+    return sum(v for v in values if v is not None)
+
+
+def _warp_shares(
+    gpu: Mapping[str, Any], phases: list[Mapping[str, Any]], groups: list[Mapping[str, Any]]
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Global compute, union wait, peak group wait and exclusive phase wait percentages."""
+    waits = [pct(row.get("waiting_pct")) for row in groups]
+    peak = max((v for v in waits if v is not None), default=None)
+    times = gpu.get("warp_time")
+    if "warp_time" in gpu:
+        # The decoder knows the actual segment set and unions nested and async waits.
+        # A missing measurement here must not be inferred from rounded legacy rows.
+        if not isinstance(times, Mapping):
+            return None, None, peak, None
+        total = num(times.get("total_ns"))
+        compute = _share(num(times.get("compute_exclusive_ns")), total)
+        wait = _share(num(times.get("waiting_union_ns")), total)
+        if wait is None:
+            return compute, None, peak, None
+    else:
+        if (len(groups) != len(gpu.get("groups") or [])
+                or len(phases) != len(gpu.get("phases") or [])):
+            return None, None, peak, None
+        weights = _legacy_group_times(phases, groups)
+        if weights is None:
+            return None, peak if len(groups) == 1 else None, peak, None
+        total = num(sum(weights))
+        computing = [
+            p for p in phases if p.get("category") == "compute" and p.get("waiting") is not True
+        ]
+        compute = _share(_exclusive_ns(computing), total)
+        wait = None
+        if all(v is not None for v in waits):
+            waited = sum(
+                w * (v / 100) for w, v in zip(weights, waits, strict=True) if v is not None
+            )
+            wait = _share(waited, total)
+    phase_wait = _share(_exclusive_ns([p for p in phases if p.get("waiting") is True]), total)
+    return compute, wait, peak, phase_wait
+
+
+def _async_sig(ops: list[Any]) -> tuple[float | None, float | None]:
+    bw, bd = None, None
     for op in ops:
         for c in (op.get("consumers") or []) if isinstance(op, Mapping) else ():
             if not isinstance(c, Mapping):
                 continue
             w = pct((c.get("exposed_wait") or {}).get("share_of_group_pct"))
             d = num((c.get("in_flight") or {}).get("mean"))
-            if w is not None and (w > bw or (w == bw and d is not None and (bd is None or d < bd))):
+            if w is not None and (
+                bw is None or w > bw or (w == bw and d is not None and (bd is None or d < bd))
+            ):
                 bw, bd = w, d
     return bw, bd
 
@@ -255,6 +322,9 @@ def missing_signals(ms: list[dict[str, Any]]) -> list[str]:
     return [
         k for k, ok in (
             ("hardware_curves", any(m["hw_ok"] for m in ms)),
+            ("compute_activity", any(m["compute_ok"] for m in ms)),
+            ("compute_share_pct", any(m["cshare"] is not None for m in ms)),
+            ("waiting_pct", any(m["gw_w"] is not None for m in ms)),
             ("sm_clock_mhz", any(m["clk"] is not None for m in ms)),
             ("memory_bw_pct", any(m["bw"] is not None for m in ms)),
             ("effective_compute_pct", any(m["eff"] is not None for m in ms)),
@@ -283,5 +353,10 @@ def has_strong_software(ms: list[dict[str, Any]]) -> bool:
     ds, ss = dur_skew(ms), sm_skew(ms)
     return (
         (ds is not None and ds >= 1.20) or (ss is not None and ss >= 1.20)
-        or any(m["gw_w"] >= 20.0 or m["pw"] >= 20.0 or m["aw"] >= 15.0 for m in ms)
+        or any(
+            (m["gw_w"] is not None and m["gw_w"] >= 20.0)
+            or (m["pw"] is not None and m["pw"] >= 20.0)
+            or (m["aw"] is not None and m["aw"] >= 15.0)
+            for m in ms
+        )
     )

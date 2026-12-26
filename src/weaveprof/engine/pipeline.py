@@ -2104,6 +2104,8 @@ class _Call:
             else _choose_display_gpu(keys, hardware_rows)
         )
         hw_aligned, hw_block = hardware_rows[chosen]
+        if np.ma.isMaskedArray(hw_aligned):
+            hw_aligned = hw_aligned.data  # Show labelled boundary samples in the overview.
         if self.hardware != HardwareMode.OFF and not figure.has_panel_a_curves(
             hw_aligned, platform
         ):
@@ -2978,7 +2980,10 @@ class _Call:
                 shown,
                 self.artifacts / TRACE,
                 device=platform.name,
-                hardware=[hardware_rows[gpu][0] for gpu in sorted(hardware_rows, key=int)],
+                hardware=[
+                    a.data if np.ma.isMaskedArray(a) else a
+                    for a, _ in (hardware_rows[g] for g in sorted(hardware_rows, key=int))
+                ],
                 only_selected=False,
             )
         except Exception as error:

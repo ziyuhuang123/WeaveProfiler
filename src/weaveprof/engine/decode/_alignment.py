@@ -54,7 +54,7 @@ def _sample_period_ns(samples: np.ndarray) -> float | None:
 
 
 def _observed_frequency_hz(times: np.ndarray, resolution: str) -> int | None:
-    """The sampling rate actually observed INSIDE the kernel window (Hz), or None.
+    """Row frequency of the merged in-window table (Hz), or None.
 
     This is the reciprocal of the median positive spacing of the in-window samples, and
     it is a different quantity from the requested rate: idle stretches, retry windows and
@@ -288,7 +288,7 @@ def align_hardware(
         samples_in_window=int(inside.sum()),
         alignment_confidence=confidence,
     )
-    block["observed_kernel_frequency_hz"] = _observed_frequency_hz(aligned["time"], resolution)
+    block["merged_row_frequency_hz"] = _observed_frequency_hz(aligned["time"], resolution)
     if confidence == "low":
         block["alignment_note"] = (
             f"window duration mismatch ({error:.2f}%, {delta_ns:+.0f} ns) exceeded "
@@ -300,6 +300,7 @@ def align_hardware(
                 "; the curves come from a separate decoupled pass (run6-hw), not from the "
                 "recorded execution: local phase correlation across executions is not proved"
             )
+    pure = None
     if resolution == "time_series" and {
         "counter_window_begin_ns", "counter_window_end_ns"
     } <= set(names):
@@ -319,7 +320,7 @@ def align_hardware(
         ratio = np.divide(
             overlap, width, out=np.zeros_like(overlap, dtype=float), where=width > 0
         )
-        fully = (w_begin >= start) & (w_end <= end)
+        fully = (w_begin >= start) & (w_end <= end) & (width > 0)
         block["counter_windows"] = [
             {
                 "counter_window_begin_ns": int(b),
@@ -356,6 +357,17 @@ def align_hardware(
     block["curve_sampling"] = {
         name: _curve_sampling(aligned["time"], aligned[name], resolution) for name in curve_names
     }
+    # Staggered counters add rows, not observations of any one metric. A single
+    # observed rate is meaningful only when all measurable non-reference tracks agree.
+    rates = {
+        rate for name in sampled_names
+        if (rate := block["curve_sampling"][name].get("rate_hz")) is not None
+    }
+    block["observed_kernel_frequency_hz"] = next(iter(rates)) if len(rates) == 1 else None
+    if pure is not None and not pure.all():
+        # Keep the original values for display. The mask follows indexing/slicing
+        # and prevents the region statistics from reintroducing partial windows.
+        aligned = np.ma.array(aligned, mask=~pure)
     return aligned, block
 
 
@@ -368,8 +380,9 @@ def _curve_sampling(
         return {"samples": 1 if ok.any() else 0}
     found: dict[str, Any] = {"samples": int(ok.sum())}
     if int(ok.sum()) >= 2:
-        period = float(np.median(np.diff(np.sort(times[ok].astype(np.int64)))))
-        if period > 0:
+        spacing = np.diff(np.sort(times[ok].astype(np.int64)))
+        if (spacing > 0).any():
+            period = float(np.median(spacing[spacing > 0]))
             found["period_ns"] = round(period, 1)
             found["rate_hz"] = int(round(1e9 / period))
     return found
@@ -622,6 +635,8 @@ def region_hardware(
     sample falls in gets None. A whole-dispatch aggregate has no region-level time
     resolution, so it is reported as unavailable rather than copied onto every region."""
     found = {}
+    if np.ma.isMaskedArray(aligned):
+        aligned = aligned.data[~np.ma.getmaskarray(aligned["time"])]
     times = aligned["time"]
     curves = [name for name in aligned.dtype.names if name != "time"]
     if resolution == "per_dispatch":
@@ -638,7 +653,7 @@ def region_hardware(
         row = {}
         for name in curves:
             value = aligned[name]
-            ok = ~np.isnan(value) & (weight > 0)
+            ok = np.isfinite(value) & (weight > 0)
             total = weight[ok].sum()
             if not total:
                 row[name] = None

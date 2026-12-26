@@ -113,6 +113,7 @@ from weaveprof.engine.decode._statistics import _union_length as _union_length
 from weaveprof.engine.decode._statistics import _unpaired_waits as _unpaired_waits
 from weaveprof.engine.decode._statistics import _us as _us
 from weaveprof.engine.decode._statistics import _warp_list as _warp_list
+from weaveprof.engine.decode._statistics import _warp_totals
 from weaveprof.engine.decode._timeline import _CROSS_WARP_JITTER_NS as _CROSS_WARP_JITTER_NS
 from weaveprof.engine.decode._timeline import _FIRST as _FIRST
 from weaveprof.engine.decode._timeline import _FIT_MIN_SPAN_NS as _FIT_MIN_SPAN_NS
@@ -185,7 +186,9 @@ def summarize(
         resolution,
         tuple(flags),
     )
-    return {name: metric(facts) for name, metric in METRICS.items()}
+    summary = {name: metric(facts) for name, metric in METRICS.items()}
+    summary["warp_time"] = _warp_totals(facts, summary["phases"], summary["groups"])
+    return summary
 
 
 METRICS: dict[str, Callable[[_Facts], Any]] = {
