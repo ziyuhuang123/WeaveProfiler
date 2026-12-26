@@ -9,7 +9,9 @@ Exit statuses 0..3 match `ExitCode` (0 pass, 1 agent-fixable, 2 stop/user,
 """
 
 import argparse
+import errno
 import json
+import os
 import sys
 import traceback
 from collections.abc import Sequence
@@ -142,6 +144,29 @@ def _parser() -> argparse.ArgumentParser:
         help="trace file to write; the default is in this directory, never in <out_dir>",
     )
     cmd.set_defaults(run=_trace)
+
+    cmd = commands.add_parser(
+        "diagnose",
+        help="deterministic, read-only bottleneck guidance from a sealed artifact directory",
+    )
+    cmd.add_argument("out_dir", type=Path, help="artifact directory; read only, never modified")
+    cmd.add_argument(
+        "--source",
+        dest="source_dir",
+        type=Path,
+        help="optional source directory to also check the supplied half of seal.json",
+    )
+    cmd.add_argument(
+        "--allow-unsealed",
+        action="store_true",
+        help="bypass seal verification (for offline debugging only; explicitly noted in output)",
+    )
+    cmd.add_argument(
+        "--out",
+        type=Path,
+        help="optional new JSON report path; must lie outside <out_dir> and not already exist",
+    )
+    cmd.set_defaults(run=_diagnose)
 
     cmd = commands.add_parser("clean", help="empty the default run directory")
     cmd.set_defaults(run=_clean)
@@ -276,6 +301,153 @@ def _trace(args: argparse.Namespace) -> int:
     print(f"{answer['path']}  {answer['bytes']} bytes")
     print(json.dumps(answer, separators=(",", ":")))
     return ExitCode.PASS
+
+
+def _dir_fd_inside(dfd: int, out_st: os.stat_result) -> bool:
+    """Return True if pinned directory fd `dfd` is `out_st` or a descendant of it."""
+    cur = os.dup(dfd)
+    try:
+        seen: set[tuple[int, int]] = set()
+        while True:
+            st = os.fstat(cur)
+            if st.st_dev == out_st.st_dev and st.st_ino == out_st.st_ino:
+                return True
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                return False
+            seen.add(key)
+            nxt = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+    finally:
+        os.close(cur)
+
+
+def _open_parent_outside(parent: Path, out_dir: Path) -> int:
+    """Walk `parent` from root with O_NOFOLLOW and verify containment outside `out_dir`."""
+    out_fd = os.open(str(out_dir), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        out_st = os.fstat(out_fd)
+    finally:
+        os.close(out_fd)
+
+    abs_parent = Path(os.path.abspath(parent))
+    cur = os.open(abs_parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if _dir_fd_inside(cur, out_st):
+            raise PermissionError(f"{parent} resolves inside {out_dir}")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        for part in abs_parent.parts[1:]:
+            if part in {"", ".", ".."}:
+                raise ValueError(f"invalid path component {part!r}")
+            try:
+                try:
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=cur)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=cur)
+                    except FileExistsError:
+                        pass
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | nofollow, dir_fd=cur)
+            except OSError as err:
+                if err.errno in {errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)}:
+                    raise PermissionError(
+                        f"invalid or symlink parent component in --out path: {parent}"
+                    ) from err
+                raise
+            os.close(cur)
+            cur = nxt
+            if _dir_fd_inside(cur, out_st):
+                raise PermissionError(f"{parent} resolves inside {out_dir}")
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def _write_report_outside(target: Path, out_dir: Path, text: str) -> None:
+    """Create `target` exclusively outside `out_dir`, pinned via dir_fd on POSIX."""
+    if target.name in {"", ".", ".."} or target.is_symlink():
+        raise ValueError(f"destination path is invalid or a symlink: {target}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    if (
+        os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and hasattr(os, "O_DIRECTORY")
+    ):
+        dfd = _open_parent_outside(target.parent, out_dir)
+        try:
+            fd = os.open(target.name, flags, 0o644, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if paths.is_inside(target.parent, out_dir) or paths.is_inside(target, out_dir):
+            raise PermissionError(f"{target} resolves inside {out_dir}")
+        fd = os.open(str(target), flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text + "\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _diagnose(args: argparse.Namespace) -> int:
+    """Read-only deterministic diagnosis of a sealed artifact directory."""
+    if args.out is not None:
+        try:
+            if args.out.name in {"", ".", ".."} or args.out.is_symlink():
+                raise ValueError("destination path is invalid or a symlink")
+            if (
+                args.out.resolve() == args.out_dir.resolve()
+                or paths.is_inside(args.out, args.out_dir)
+                or paths.is_inside(args.out.parent, args.out_dir)
+            ):
+                print(
+                    f"weaveprof diagnose: --out ({args.out}) must point outside {args.out_dir}.",
+                    file=sys.stderr,
+                )
+                return ExitCode.AGENT_CAN_FIX
+            if os.path.lexists(args.out):
+                print(
+                    f"weaveprof diagnose: --out ({args.out}) exists; pass a new path.",
+                    file=sys.stderr,
+                )
+                return ExitCode.AGENT_CAN_FIX
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"weaveprof diagnose: invalid --out ({args.out}): {error}", file=sys.stderr)
+            return ExitCode.AGENT_CAN_FIX
+    try:
+        report = pipeline.diagnose_dir(
+            args.out_dir, source_dir=args.source_dir, require_seal=not bool(args.allow_unsealed)
+        )
+    except FileNotFoundError:
+        print(f"weaveprof diagnose: {args.out_dir / 'summary.json'} is missing.", file=sys.stderr)
+        return ExitCode.AGENT_CAN_FIX
+    except ValueError as error:
+        print(f"weaveprof diagnose: {error}", file=sys.stderr)
+        return ExitCode.AGENT_CAN_FIX
+    rejected = report.get("status") == "rejected_unsealed"
+    text = json.dumps(report, indent=2, allow_nan=False)
+    print(text)
+    if args.out is not None:
+        try:
+            _write_report_outside(args.out, args.out_dir, text)
+        except FileExistsError:
+            print(
+                f"weaveprof diagnose: --out ({args.out}) exists; pass a new path.",
+                file=sys.stderr,
+            )
+            return ExitCode.STOP if rejected else ExitCode.AGENT_CAN_FIX
+        except (PermissionError, ValueError) as error:
+            print(f"weaveprof diagnose: --out rejected ({args.out}): {error}", file=sys.stderr)
+            return ExitCode.STOP if rejected else ExitCode.AGENT_CAN_FIX
+        except OSError as error:
+            print(f"weaveprof diagnose: write failed ({args.out}): {error}", file=sys.stderr)
+            return ExitCode.STOP
+    return ExitCode.STOP if rejected else ExitCode.PASS
 
 
 def _inspect(args: argparse.Namespace) -> int:
