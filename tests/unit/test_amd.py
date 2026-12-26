@@ -636,6 +636,19 @@ def _write_trace(root: Path, agents: list[str], pid: int = 123):
     (out / f"{pid}_kernel_trace.csv").write_text(TRACE_HEADER + "".join(rows))
 
 
+def test_dispatch_identity_tracks_the_sorted_trace_and_runtime_device(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    _write_trace(tmp_path, ["Agent 2", "Agent 3"])
+    path = next(tmp_path.rglob("*_kernel_trace.csv"))
+    header, first, second = path.read_text().splitlines(keepends=True)
+    path.write_text(header + second + first)
+    data = amd.Amd().read(tmp_path, _mi308x(), "1,0")
+    assert data.dispatch_ids["device"].tolist() == [1, 0]
+    for field in ("pid", "device", "start", "end"):
+        assert np.array_equal(data.dispatch_ids[field], data.kernels[field])
+    assert data.dispatch_ids["dispatch_id"].tolist() == [1, 2]
+
+
 def test_trace_only_without_a_visibility_list_matches_the_runtime_window(tmp_path, monkeypatch):
     monkeypatch.setattr(amd, "_smi_cards", lambda: _two_cards()[:1])
     _write_trace(tmp_path, ["Agent 2", "Agent 99"])

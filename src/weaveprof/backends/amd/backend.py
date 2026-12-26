@@ -53,7 +53,10 @@ HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
 POWER_INTERVAL_S, POWER_MAX_ROWS = 0.0005, 180_000
 VERSION, WORDS = re.compile(r"\d+(?:\.\d+)+"), re.compile(r"[^0-9A-Za-z]+")
 KERNEL = np.dtype([("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")])
-DISPATCH = np.dtype([("pid", "<i8"), ("start", "<i8"), ("end", "<i8"), ("dispatch_id", "<i8"), ("correlation_id", "<i8")])
+DISPATCH = np.dtype([
+    ("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"),
+    ("dispatch_id", "<i8"), ("correlation_id", "<i8"),
+])
 POWER_DTYPE = np.dtype([("mono_ns", "<i8"), ("unix_ns", "<i8"), ("query_ns", "<i8"), ("sensor_ts_us", "<i8"), ("power_w", "<f8"), ("power_limit_w", "<f8"), ("limit_code", "<i1"), ("sensor_code", "<i1")])
 _FAMILIES = {"v_mfma": "v_mfma_", "global_load": "global_load", "buffer_load": "buffer_load"}
 _TOOLS = (("compiler", "hipcc"), ("disassembler", "llvm-objdump"), ("collector", ROCPROF))
@@ -549,10 +552,12 @@ class Amd(Vendor):
             start, end = int(row["Start_Timestamp"]), int(row["End_Timestamp"])
             kernels[i] = (pid, ordinal, start, end, index_of[sym])
             dispatch_id, correlation_id = int(row["Dispatch_Id"]), int(row["Correlation_Id"])
-            dispatch_ids[i] = (pid, start, end, dispatch_id, correlation_id)
+            dispatch_ids[i] = (pid, ordinal, start, end, dispatch_id, correlation_id)
             key = (agent, dispatch_id, correlation_id, pid)
             keys.append((*key, start, end)); marked.add(key)
-        if len(kernels): kernels = kernels[np.argsort(kernels["start"], kind="stable")]
+        if len(kernels):
+            order = np.argsort(kernels["start"], kind="stable")
+            kernels, dispatch_ids = kernels[order], dispatch_ids[order]
         counters = sorted(source.rglob("*_counter_collection.csv"))
         dcs_paths = sorted(source.rglob(DCS_GLOB))
         # Only the processes the kernel trace really holds may contribute a sampled series.
