@@ -195,28 +195,15 @@ def _processes_seen(drm_root=None):
     if not complete(): return None  # EOF with a PID whose declared indices never all arrived
     return counts if section else None
 
-def _device_ordinal(card, visible, devices):
-    """Visible ordinal of a traced agent's card, or -1 when it cannot be uniquely attributed.
-
-    Never falls back to ordinal 0 for an unknown agent: a dispatch that cannot be bound to
-    a requested device is isolated (-1) so it is never handed another device's work."""
-    if card is None: return -1
-    if visible and card["index"] in visible: return visible.index(card["index"])
-    hits = [j for j, (_, u) in enumerate(devices) if _norm_uuid(u) == _norm_uuid(card["uuid"])]
-    return hits[0] if len(hits) == 1 else -1
+def _agent_card(agent, by_node):
+    """Resolve only a complete rocprof agent ID. A missing ID must never become node 0."""
+    match = re.fullmatch(r"(?:Agent\s+)?([0-9]+)", agent)
+    return by_node.get(int(match[1])) if match else None
 
 def _trace_pid(path):
     """The real process PID from a rocprofv3 `<pid>_kernel_trace.csv` filename, or -1."""
     m = re.match(r"(\d+)_", Path(path).name)
     return int(m.group(1)) if m else -1
-
-def _dcs_frequency(env, platform, freq_override_hz=None):
-    for candidate in (freq_override_hz, env.get(HW_FREQ_ENV), platform.metric_frequency_hz):
-        try:
-            value = int(candidate)
-            if value > 0: return value
-        except (TypeError, ValueError): continue
-    return platform.metric_frequency_hz
 
 def _has_cap_perfmon() -> bool:
     """Whether this process satisfies Linux perfmon_capable(): CAP_PERFMON (bit 38) or CAP_SYS_ADMIN (bit 21).
@@ -411,19 +398,40 @@ class Amd(Vendor):
             return (platform if count == platform.compute_units else platform.model_copy(update={"compute_units": count})), count
         return platform, None
 
+    def _visible_cards(self, cards, visible):
+        """Resolve the complete runtime order before applying a hardware sampling policy."""
+        if visible is None: return cards  # _smi_cards returns physical index order
+        ordered = []
+        for token in (t.strip() for t in visible.split(",") if t.strip()):
+            if token.isdigit():
+                matches = [c for c in cards if c["index"] == int(token)]
+            else:
+                uuid = _norm_uuid(token)
+                matches = [c for c in cards if uuid and (
+                    c["uuid"].startswith(uuid) or uuid.startswith(c["uuid"])
+                )]
+            if len(matches) != 1 or matches[0] in ordered:
+                raise ValueError(f"{self.devices_variable} names {token!r}: not one GPU")
+            ordered.append(matches[0])
+        return ordered
+
     def hardware_devices(self, env):
         cards = _smi_cards()
         if cards is None: raise ValueError(f"{SMI} is not on PATH")
-        visible = env.get(self.devices_variable)
-        if visible is None: indices = [c["index"] for c in cards]
-        else:
-            indices = []
-            for token in (t.strip() for t in visible.split(",") if t.strip()):
-                match = [c for c in cards if c["index"] == int(token)] if token.isdigit() else [c for c in cards if c["uuid"].startswith(_norm_uuid(token)) or _norm_uuid(token).startswith(c["uuid"])]
-                if len(match) != 1: raise ValueError(f"{self.devices_variable} names {token!r}: not one GPU")
-                indices.append(match[0]["index"])
-        by_index = {c["index"]: c for c in cards}
-        return _select([(i, by_index[i]["uuid"]) for i in indices if i in by_index], env)
+        visible = self._visible_cards(cards, env.get(self.devices_variable))
+        return _select([(c["index"], c["uuid"]) for c in visible], env)
+
+    def effective_frequency_hz(self, platform, devices, env, freq_override_hz=None):
+        """Requested rate shared by launch metadata and DCS, before whole-us quantization."""
+        target = _select(devices, env)
+        if not target: return None
+        if isinstance(freq_override_hz, int) and not isinstance(freq_override_hz, bool) and freq_override_hz > 0:
+            return freq_override_hz
+        try: configured = int(env.get(HW_FREQ_ENV, ""))
+        except (TypeError, ValueError): configured = 0
+        if configured > 0: return configured
+        primary = platform.metric_frequency_hz
+        return min(primary, max(platform.metric_frequency_secondary_hz, primary // len(target)))
 
     def available(self, mode, platform):
         found = _find_rocprof()
@@ -445,7 +453,7 @@ class Amd(Vendor):
         if missing: return {"name": platform.metric_set, "supported": False, "why": f"{found} does not list {', '.join(missing)}"}
         return {"name": platform.metric_set, "supported": True, "why": f"{platform.name} PMCs listed by {found}"}
 
-    def _dcs_plan(self, mode, trace_only, env, platform, devices, output_dir, freq_override_hz=None):
+    def _dcs_plan(self, env, devices, output_dir, frequency):
         """One-shot DCS sampling plan, or None to fall back to per-dispatch PMCs (P0-6).
 
         Validates that this process holds CAP_PERFMON, that the tool can be built, that
@@ -453,7 +461,7 @@ class Amd(Vendor):
         PCI, and that output is isolated per process/device. None means the caller must keep
         `--pmc`: there is never a no-metric hole where `--pmc` is dropped but no DCS
         environment is armed."""
-        if mode == HardwareMode.OFF or trace_only or output_dir is None or not devices: return None
+        if frequency is None or output_dir is None: return None
         # Without CAP_PERFMON the service would arm and then report unusable counters, so the
         # six-counter per-dispatch fallback is the honest measurement here.
         if not _has_cap_perfmon(): return None
@@ -466,7 +474,6 @@ class Amd(Vendor):
             pci = str((card or {}).get("pci") or "").strip().lower()
             if not pci: return None  # a requested device is not coverable: fall back to PMC
             pcis.append(pci)
-        frequency = _dcs_frequency(env, platform, freq_override_hz)
         prior = env.get(TOOL_LIB_ENV)
         return {
             TOOL_LIB_ENV: f"{prior}:{library}" if prior else str(library),
@@ -485,13 +492,20 @@ class Amd(Vendor):
         rocprof = _find_rocprof()
         if not rocprof: raise FileNotFoundError(f"{ROCPROF} is not on PATH")
         dest = output_dir if output_dir is not None else raw_dir
-        dcs = self._dcs_plan(mode, trace_only, env, platform, devices, output_dir, freq_override_hz)
+        frequency = None
+        if mode != HardwareMode.OFF and not trace_only:
+            frequency = self.effective_frequency_hz(platform, devices, env, freq_override_hz)
+        dcs = self._dcs_plan(env, devices, output_dir, frequency)
         command = [rocprof, "--kernel-trace", "--mangled-kernels", "--marker-trace", "--selected-regions", "-d", str(dest), "-f", "csv"]
         # Dispatch counting and device counting cannot both own the same agent, so the
         # periodic tool replaces --pmc only when this same plan arms it in the environment.
         if mode != HardwareMode.OFF and not trace_only and dcs is None:
             command += ["--pmc", *PMC_COUNTERS]
-        return CapturePlan(tuple(command) + ("--",), dict(dcs or {}), tuple(devices), mode, freq_override_hz, str(dest))
+        interval = int(dcs["WP_DCS_INTERVAL_US"]) * 1000 if dcs and "WP_DCS_INTERVAL_US" in dcs else None
+        return CapturePlan(
+            tuple(command) + ("--",), dict(dcs or {}), tuple(devices), mode, frequency,
+            str(dest), configured_interval_ns=interval,
+        )
 
     def collector_command(self, mode, trace_only, env, raw_dir, platform, devices=(), freq_override_hz=None, output_dir=None):
         return list(self.capture_plan(mode, trace_only, env, raw_dir, platform, devices, freq_override_hz=freq_override_hz, output_dir=output_dir).command)
@@ -509,9 +523,13 @@ class Amd(Vendor):
             problem = Problem(check=Check.ENVIRONMENT, what=f"the collector left no kernel trace in {source}: expected *_kernel_trace.csv; held: " + ", ".join(held), measured={"raw_dir": str(source), "held": held, "raw_dir_kept": False}, action=Action.NONE, who="user")
             raise Rejected([problem], "Check if rocprofv3 ran and whether markers were reached.")
         cards = _smi_cards() or []
-        by_node = {c["node"]: c for c in cards if c.get("node") is not None}
-        tokens = [t.strip() for t in (visible_devices or "").split(",") if t.strip()]
-        visible = [int(t) for t in tokens] if tokens and all(t.isdigit() for t in tokens) else []
+        # Timing runs have no sampled devices. Even on a metrics run, "first" must not
+        # hide the other visible GPUs or change their runtime ordinals.
+        try: visible = self._visible_cards(cards, visible_devices)
+        except ValueError: visible = []  # never infer a different order from the sampled subset
+        node_counts = Counter(c.get("node") for c in cards)
+        by_node = {c["node"]: c for c in visible if c.get("node") is not None and node_counts[c["node"]] == 1}
+        ordinals = {c["index"]: i for i, c in enumerate(visible)}
         # The real process PID comes from the `<pid>_kernel_trace.csv` filename (the kernel
         # trace itself carries no Process_Id), never from Thread_Id (P0-2).
         rows = [(file_pid, row) for tf in trace_files for file_pid in (_trace_pid(tf),) for row in _csv_rows([tf])]
@@ -521,8 +539,8 @@ class Amd(Vendor):
         dispatch_ids = np.zeros(len(rows), DISPATCH)
         for i, (file_pid, row) in enumerate(rows):
             agent = str(row.get("Agent_Id", "")).strip()
-            card = by_node.get(int(re.sub(r"\D", "", agent) or 0))
-            ordinal = _device_ordinal(card, visible, devices)
+            card = _agent_card(agent, by_node)
+            ordinal = ordinals[card["index"]] if card is not None else -1
             pid_raw = str(row.get("Process_Id", "")).strip()
             pid = int(pid_raw) if pid_raw.lstrip("-").isdigit() else file_pid
             if card is not None: pid_device_pairs.add((pid, _norm_uuid(card["uuid"])))
@@ -577,15 +595,19 @@ class Amd(Vendor):
         """Device scope for board-power sampling: the caller's env, or every physical GPU
         when `wide` (under sudo the target process may run on a different GPU)."""
         scope = dict(env or {})
-        if not wide: return scope
+        if not wide:
+            for key in (self.devices_variable, HW_DEVICES_ENV):
+                if key in os.environ: scope.setdefault(key, os.environ[key])
+            return scope
         scope.pop(self.devices_variable, None)
         scope[HW_DEVICES_ENV] = "all"
         return scope
 
     def power_sampler(self, env=None, platform=None):
-        scope = dict(env) if env else dict(os.environ)
-        wide = scope.get(HW_DEVICES_ENV) == "all"
-        if not wide and not scope.get(self.devices_variable) and os.environ.get(self.devices_variable): scope[self.devices_variable] = os.environ[self.devices_variable]
+        # Board power starts before the target picks a GPU. Cover every visible UUID
+        # unless explicitly pinned. A wide scope has already dropped parent visibility.
+        scope = dict(os.environ if env is None else env)
+        if not scope.get(HW_DEVICES_ENV): scope[HW_DEVICES_ENV] = "all"
         min_ref = platform.power_min_refresh_ns if platform is not None else None
         try: devices = self.hardware_devices(scope)
         except Exception as error:  # noqa: BLE001
@@ -655,7 +677,7 @@ def _hardware(rows, dispatch_keys, marked, platform, devices, by_node, frequency
         wanted, table = _norm_uuid(uuid), []
         for key in dispatch_keys:
             if (base := key[:4]) not in marked or base not in entries: continue
-            card = by_node.get(int(re.sub(r"\D", "", key[0]) or 0))
+            card = _agent_card(key[0], by_node)
             # An agent that is not a known card is refused even when only one device was
             # requested: a single target is not evidence that an unknown agent is it.
             if card is None or card["uuid"] != wanted: continue

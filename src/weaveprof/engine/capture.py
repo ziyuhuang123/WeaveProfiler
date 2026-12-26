@@ -574,9 +574,11 @@ def launch(
         collector = list(plan.command)
         frequency_hz: int | None = None
         if hardware:
-            if hasattr(vendor, "effective_frequency_hz"):
+            if plan.configured_interval_ns is not None:
+                frequency_hz = plan.freq_hz
+            elif hasattr(vendor, "effective_frequency_hz"):
                 frequency_hz = vendor.effective_frequency_hz(
-                    platform, devices, os.environ, valid_override
+                    platform, devices, orig_env, valid_override
                 )
             else:
                 frequency_hz = valid_override or platform.metric_frequency_hz
@@ -628,6 +630,7 @@ def launch(
                 "devices": [list(d) for d in plan.devices],
                 "mode": plan.mode.value,
                 "freq_hz": plan.freq_hz,
+                "configured_interval_ns": plan.configured_interval_ns,
                 "output_id": plan.output_id,
             },
         }
@@ -740,10 +743,19 @@ def read(platform: Platform, out_dir: Path, sudo_cleanup: bool = False) -> Captu
             verified = _verify_scratch(record)
             if verified is not None:
                 kwargs["output_dir"] = verified[0]
-        return vendor_of(platform).read(
+        data = vendor_of(platform).read(
             raw_dir, platform, seen.get("visible_devices"), devices,
             targets=_run_process_targets(out_dir), **kwargs
         )
+        plan = seen.get("capture_plan")
+        interval = (
+            _positive_int(plan.get("configured_interval_ns")) if isinstance(plan, Mapping) else None
+        )
+        if interval is not None and data.hardware is not None:
+            hw = data.hardware
+            meta = {**hw.metadata, "configured_interval_ns": interval}
+            data = replace(data, hardware=replace(hw, metadata=meta))
+        return data
     finally:
         _cleanup_raw(raw_dir, out_dir, sudo_cleanup)
 

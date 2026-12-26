@@ -100,6 +100,7 @@ class CapturePlan:
     mode: HardwareMode
     freq_hz: int | None
     output_id: str  # the one output directory this plan's command and environment name
+    configured_interval_ns: int | None = None  # quantized collector interval, when specified
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command", tuple(self.command))
