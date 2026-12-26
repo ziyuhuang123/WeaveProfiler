@@ -847,6 +847,20 @@ def test_concurrent_windows_cannot_be_attributed_by_start_order_alone():
         ) is None
 
 
+def test_coincident_dispatches_are_distinguished_only_by_a_proven_device():
+    ids = np.array([(42, 0, 100, 400, 7, 8), (42, 1, 100, 400, 9, 10)], dtype=[
+        ("pid", "i8"), ("device", "i8"), ("start", "i8"), ("end", "i8"),
+        ("dispatch_id", "i8"), ("correlation_id", "i8"),
+    ])
+    data = SimpleNamespace(dispatch_ids=ids)
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=0) == (7, 8)
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=1) == (9, 10)
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=2) is None
+    assert pipeline._dispatch_identity(data, 42, (100, 400)) is None
+    data.dispatch_ids = ids[["pid", "start", "end", "dispatch_id", "correlation_id"]]
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=1) is None
+
+
 def test_window_assessment_requires_one_exact_match():
     rows = [(42, 1, 2, None), (8, 3, 4, None)]
     hw = SimpleNamespace(metadata={"window_quality": {0: rows}})

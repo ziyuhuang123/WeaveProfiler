@@ -1022,7 +1022,7 @@ def _match_hardware_indices(
 
 
 def _dispatch_identity(
-    data: Any, pid: int | None, window: tuple[int, int] | None
+    data: Any, pid: int | None, window: tuple[int, int] | None, *, device: int | None = None,
 ) -> tuple[int, int] | None:
     """The kernel trace's own `(dispatch_id, correlation_id)` for one exact launch window.
 
@@ -1033,9 +1033,12 @@ def _dispatch_identity(
     table = getattr(data, "dispatch_ids", None)
     if table is None or pid is None or window is None or not len(table):
         return None
-    hit = table[
+    mask = (
         (table["pid"] == pid) & (table["start"] == window[0]) & (table["end"] == window[1])
-    ]
+    )
+    if device is not None and "device" in (table.dtype.names or ()):
+        mask &= table["device"] == device
+    hit = table[mask]
     if len(hit) != 1:
         return None
     return int(hit["dispatch_id"][0]), int(hit["correlation_id"][0])
@@ -2813,8 +2816,12 @@ class _Call:
             proc = processes.get(gpu)
             raw_pid = (proc.result if proc is not None else {}).get("pid")
             pid = raw_pid if type(raw_pid) is int else None
-            if isinstance(resolved_wins, _RecordedWindows) and gpu in resolved_wins:
-                pid = resolved_wins.targets[gpu].pid
+            target = (
+                resolved_wins.targets.get(gpu) if isinstance(resolved_wins, _RecordedWindows)
+                else None
+            )
+            if target is not None:
+                pid = target.pid
             failure = _window_quality_error(hw, index, pid, window)
             if failure:
                 matched[gpu] = (None, {
@@ -2832,7 +2839,9 @@ class _Call:
                 kw["dispatch_pid"] = pid
             if getattr(hw, "resolution", "time_series") == "per_dispatch":
                 kw["resolution"] = "per_dispatch"
-                kw["dispatch_identity"] = _dispatch_identity(data, pid, window)
+                kw["dispatch_identity"] = _dispatch_identity(
+                    data, pid, window, device=target.device if target else None
+                )
             if isinstance(hw.frequency_hz, int) and hw.frequency_hz > 0:
                 kw["requested_frequency_hz"] = hw.frequency_hz
             aligned, block = decode.align_hardware(
