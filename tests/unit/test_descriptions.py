@@ -155,7 +155,7 @@ def test_unknown_device_and_vendor_say_what_is_wrong():
         platforms.load("nonexistent_gpu")
     orphan = platforms.load("h20").model_copy(update={"name": "X1", "vendor": "acme"})
     with pytest.raises(
-        ValueError, match=r"names vendor 'acme'; known: \['amd', 'nvidia', 'ppu'\]"
+        ValueError, match=r"names vendor 'acme'; known: \['amd', 'ascend', 'nvidia', 'ppu'\]"
     ):
         platforms.vendor_of(orphan)
 
@@ -207,6 +207,7 @@ def printed(monkeypatch):
 
         monkeypatch.setattr(nvidia, "_ask", ask)
         monkeypatch.setattr(nvidia.shutil, "which", which)
+        monkeypatch.setattr(platforms, "VENDORS", (nvidia.Nvidia(),))
         return asked
 
     return set_up
@@ -234,7 +235,7 @@ def test_a_machine_without_the_vendors_listing_has_no_device_of_it(printed):
     found = platforms.detect()
     assert (found.platform, found.gpus) == (None, ())
     assert "not on PATH" in found.why
-    assert found.known == ("B200", "B300", "H20", "MI308X", "ZW-M890P")
+    assert found.known == ("910B1", "910B3", "B200", "B300", "H20", "MI308X", "ZW-M890P")
 
 
 def test_a_listing_that_does_not_answer_in_time_counts_as_no_device(monkeypatch):

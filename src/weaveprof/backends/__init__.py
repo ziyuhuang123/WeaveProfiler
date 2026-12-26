@@ -11,13 +11,14 @@ from importlib import resources
 from pathlib import Path
 
 from weaveprof.backends.amd.backend import Amd
+from weaveprof.backends.ascend.backend import Ascend
 from weaveprof.backends.base import Detection, Platform, Tool, Vendor
 from weaveprof.backends.nvidia.backend import Nvidia
 from weaveprof.backends.ppu.backend import Ppu
 
 # Ppu first: its listing only claims ZW-M890P, so the generic SM89 fallback of the
 # NVIDIA backend can never win on a machine whose listing names that device.
-VENDORS: tuple[Vendor, ...] = (Ppu(), Amd(), Nvidia())
+VENDORS: tuple[Vendor, ...] = (Ppu(), Amd(), Ascend(), Nvidia())
 PLATFORM_FILE_ENV = "WEAVEPROF_PLATFORM_FILE"
 
 
@@ -128,9 +129,27 @@ def detect() -> Detection:
     return Detection(platform=None, why="; ".join(reasons), known=names, gpus=())
 
 
-def tools() -> tuple[Tool, ...]:
-    """External tools required by the engine, one per role across vendors."""
-    found: dict[str, Tool] = {}
+def tools(preferred_vendor: str | None = None) -> tuple[Tool, ...]:
+    """External tools required by the engine, one per role across vendors.
+
+    When `preferred_vendor` names the detected platform's vendor, vendor-specific roles
+    (`compiler`, `disassembler`, `collector`) come exclusively from that vendor so a
+    missing collector is never masked by another vendor's tool on PATH.
+    """
+    if preferred_vendor:
+        found: dict[str, Tool] = {}
+        for vendor in VENDORS:
+            if vendor.name == preferred_vendor:
+                for tool in vendor.tools():
+                    found[tool.role] = tool
+        if "c_compiler" not in found or not found["c_compiler"].path:
+            for vendor in VENDORS:
+                for tool in vendor.tools():
+                    if tool.role == "c_compiler" and tool.path:
+                        found["c_compiler"] = tool
+                        break
+        return tuple(found.values())
+    found = {}
     for vendor in VENDORS:
         for tool in vendor.tools():
             if tool.role not in found or (tool.path and not found[tool.role].path):

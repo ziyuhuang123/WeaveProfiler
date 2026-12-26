@@ -2,7 +2,7 @@
 
 [English](README_EN.md)
 
-**零改动原仓库的 GPU Kernel 核内纳秒级时间线剖析与 0-LLM 瓶颈诊断工具** — 自动在隔离副本上插桩并运行六轮对照实测，把 Kernel 内部每条 Warp 的计算/等待阶段、异步在途深度与同一时刻的高频硬件利用率、主频和功耗画在同一张时间线上；通过自动失真门禁后写入防篡改 `seal.json`，并可由只读命令 `weaveprof diagnose` 零 LLM 产出带反证排除规则的结构化瓶颈诊断。
+**WeaveProfiler 把核内纳秒级时间线与硬件利用率、主频和功耗对齐。** 它在隔离的源码副本中插桩，通过六轮运行核对结果和测量开销，在同一时间轴上展示计算、等待和异步任务。使用 `weaveprof verify` 可根据 `seal.json` 核验产物与源文件。
 
 | 维度 | Nsight Systems (`nsys`) | Nsight Compute (`ncu`) | **WeaveProfiler** |
 |---|---|---|---|
@@ -16,9 +16,9 @@
 
 将本仓库（`https://github.com/ziyuhuang123/WeaveProfiler`）与目标算子仓库交给任意 AI Coding Agent（Claude Code、Codex、Antigravity、Cursor、Qwen Code 等），直接复制即可：
 
-> 请先阅读 `https://github.com/ziyuhuang123/WeaveProfiler` 文档与内置 Skill，安装后只读体检环境并离线预检探针位置；**不要改动目标仓库任何文件**，剖析 `<目标仓库路径>` 中的 `<kernel 名称>`，输出 `overview.png`、关键阶段摘要与 `seal.json` 验签结果，并运行只读 `weaveprof diagnose` 给出下一步优化建议。
+> 请先阅读 `https://github.com/ziyuhuang123/WeaveProfiler` 的文档与内置 Skill，安装后运行 `weaveprof doctor` 和 `weaveprof plan`，再剖析 `<目标仓库路径>` 中的 `<kernel 名称>`。**请保留目标仓库所有文件的原始内容。** 返回 `overview.png`、`summary.json` 中的关键阶段指标、`weaveprof verify` 核验结果，并结合时间线给出优化建议。
 
-- **自动职责拆分**：0.05s 前置备料 + 1s CPU 离线静态验错（`weaveprof plan`）+ 隔离构建/六轮实测/质检封签（`weaveprof profile`）+ 只读瓶颈诊断（`weaveprof diagnose`）+ 按需导出指定 SM 的 Perfetto 轨迹（`weaveprof trace`）。
+- 运行 `weaveprof plan --diff` 预览探针位置，`weaveprof profile` 完成采集，`weaveprof trace` 按需导出 Perfetto 轨迹。
 - 手动安装与完整 CLI 见 [docs/cli-advanced.md](docs/cli-advanced.md)，Schema 参考见 [docs/ui.md](docs/ui.md)。
 
 ---
@@ -28,16 +28,18 @@
 | 设备 | 探针输入 | 硬件与功耗采集 |
 | --- | --- | --- |
 | NVIDIA H20、B200、B300（SM80–SM103） | CUDA C++、闭源 `.sass`（NVBit） | Nsight Systems（最高 200 kHz）+ NVML 板级功耗 |
-| AMD MI308X（`gfx942`） | HIP C++（`.hip`） | `rocprofv3` + 11 kHz DCS 动态硬件曲线 + `hwmon` 功耗 |
-| 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 9.1 kHz CU/Tensor/DRAM 计数器 + `ppu-smi` 功耗 |
+| AMD MI308X（`gfx942`） | HIP C++（`.hip`） | `rocprofv3` + 11 kHz DCS 动态硬件曲线（自动检测 `CAP_PERFMON`/`CAP_SYS_ADMIN`）+ `hwmon` 功耗 |
+| 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 的 CU 活跃度、Tensor/FP32、DRAM 读写计数器 + `ppu-smi` 功耗 |
+| 华为昇腾 910B3（`dav-c220`） | Ascend C（`.asc`） | `msprof` BIU Perf 默认 6 MHz（300 周期），采样缺失时以 3 MHz 重试一次。另采集 10 kHz `AIC_DAT_QOS` HBM 带宽、20 kHz AI Core 频率和 DCMI 板级功耗 |
+| 华为昇腾 910B1（`dav-c220`） | Ascend C（`.asc`） | `msprof` `PipeUtilization`（100 Hz）+ 10 kHz `AIC_DAT_QOS` HBM 带宽 + DCMI 板级功耗 |
 
 > 扩展新卡/新厂商：同后端参照 [MI308X](src/weaveprof/backends/amd/mi308x.json) / [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) 添加配置；新厂商实现 [Vendor 接口](src/weaveprof/backends/base.py) 并在 [VENDORS](src/weaveprof/backends/__init__.py) 注册。
 
 ---
 
-## 🔍 真机效果图（四厂商实机签封，均含主频与功耗曲线，原仓库 0 改动）
+## 🔍 四家厂商的实机采集结果
 
-- **Panel A（硬件利用率 + 实时主频 MHz + 板级功耗 W）**：同时间窗对齐 Tensor/MFMA/Cube 算力、HBM 带宽、SM/CU 活跃度、实测主频与板级功耗。
+- **Panel A** 在同一时间窗内展示计算利用率、内存带宽与板级功耗。支持时钟采集的设备还会显示实测主频。
 - **Panel B / C / D（全卡瀑布 + 代表 SM/CTA + 按需放大）**：展示全物理 SM/CU 负载排布与各 Warp 计算/等待/异步深度细节。
 
 **示例 1：NVIDIA B300 SM103 闭源 cuBLAS GEMM（200 kHz 硬件曲线 + 实时 SM 主频 + 板级功耗）**
@@ -52,14 +54,28 @@
 
 > `AMD MI308X (gfx942 · 80 CUs)` · `4,226.5 µs` · 532,480 事件 · 10.8 kHz DCS（35 点）。MFMA Active 均值 55.9%、**Effective MFMA 均值 42.2%**（**CU 主频 1,394 MHz = 75% Boost**）、Active CUs 96.3%、**板级功耗 225 W / 650 W**。
 
+**示例 3 · 昇腾 910B3 上的 4K FlashAttention（FP16 因果 GQA）**
+
+![昇腾 910B3 上的 FlashAttention 全景图，展示 20 个 AIC 与 40 个 AIV 的协作](docs/assets/example_ascend_910b3_flash_attention_4k.png)
+
+> `catlass_flash_attn_fp16` 处理一条 4,096 token 的序列，使用 32 个查询头、8 个 KV 头，头维度为 128。一次调用记录了 40,960 个软件区间和 8,035 个 AIV 硬件采样点。BIU 每 300 个周期采样一次，在 1,800 MHz 下标称 **6 MHz**。独立计时测得 kernel 插桩开销为 **6.71%**，插桩前后输出逐位一致。
+
+**怎么看尾部的空白？** [放大对照图](docs/assets/example_ascend_910b3_flash_attention_tail.png)中的早期录制在 253 个连续零值之后还有 207.375 µs 缺少 AIV 采样。改用单次调用录制并按设备时钟对齐后，最后一个采样点距软件窗口结束约 **0.157 µs**。两次录制的时间轴分别从各自的首个软件入口开始。缺样区间无法用来判断向量核是否空闲。
+
 <details>
-<summary>展开查看更多跨厂商实机图（华为昇腾 910B1 CATLASS 10 kHz+主频+功耗 / 平头哥 ZW-M890P 9.1 kHz+功耗）</summary>
+<summary>展开查看昇腾 910B1、平头哥 ZW-M890P 和昇腾 910B3 的 GEMM 实测图</summary>
 
-**示例 3：华为昇腾 910B1 CATLASS GEMM `18432³`**（`53,272.0 µs` · 522 万事件 · `+0.49%` 开销 · 10 kHz HBM 均值 31.0% + AIC Cube 66.8% + **AI Core 主频 1,850 MHz (100% Boost)** + **板级功耗 269 W**）
-![Ascend 910B1 CATLASS 10kHz frequency and power overview](docs/assets/example_ascend_910b1_power.png)
+**示例 4 · 华为昇腾 910B1 CATLASS GEMM `18432³`**（`53,272.0 µs` · 522 万事件 · `+0.49%` 开销 · 10 kHz HBM 均值 31.0% + AIC Cube 66.8% + **AI Core 主频 1,850 MHz (100% Boost)** + **板级功耗 269 W**）
+![Ascend 910B1 CATLASS 10 kHz HBM bandwidth, AI Core clock and board power overview](docs/assets/example_ascend_910b1_power.png)
 
-**示例 4：平头哥 ZW-M890P 异步 GEMM**（`4,287.1 µs` · 258,048 事件 · 9.1 kHz Asight · Tensor Active 26.1%、Active CU 97.1%、**板级功耗 220 W / 950 W**）
+**示例 5 · 平头哥 ZW-M890P 异步 GEMM**（`4,287.1 µs` · 258,048 事件 · 9.1 kHz Asight · Tensor Active 26.1%、Active CU 97.1%、**板级功耗 220 W / 950 W**）
 ![T-Head ZW-M890P overview](docs/assets/example_ppu_zwm890p.png)
+
+**示例 6 · 昇腾 910B3 FP16 GEMM（本次采集为 3 MHz）**
+
+![Huawei Ascend 910B3 3 MHz BIU Perf overview](docs/assets/example_ascend_910b3.png)
+
+> `catlass_peak_gemm_910b3` 用时 1,997.8 µs，实测 **280.4 TFLOPS**（峰值的 95.1%），插桩开销 **0.65%**。本次以 **3 MHz** 采集了 5,999 个 BIU Perf 样本，同步记录 34,856 个软件事件。20 个 AIC 全部参与计算，40 个 AIV 保持空闲。Cube 利用率在前 150 µs 逐步上升，峰值 100.0%，均值 95.0%。DRAM 带宽均值为峰值的 11.6%，AI Core 主频 1,800 MHz，板级功耗 93 W。
 
 </details>
 

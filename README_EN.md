@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-**Zero-repo-edit in-kernel nanosecond timeline profiling and 0-LLM bottleneck diagnosis for GPU kernels** — instruments an isolated copy, runs a 6-pass A/B timing schedule, aligns per-warp compute/wait stages and async in-flight depth with high-rate hardware utilization, clock, and power curves, seals passing runs with HMAC `seal.json`, and emits auditable bottleneck diagnoses with Exclusion Rules via read-only `weaveprof diagnose`.
+**WeaveProfiler aligns nanosecond in-kernel timelines with hardware utilization, clock and power measurements.** It instruments an isolated copy of your source, runs six passes to check correctness and overhead, and shows compute, wait and asynchronous work on a shared timeline. Use `weaveprof verify` to check the resulting `seal.json` against the artifacts and source.
 
 | Dimension | Nsight Systems (`nsys`) | Nsight Compute (`ncu`) | **WeaveProfiler** |
 |---|---|---|---|
@@ -16,9 +16,9 @@
 
 Point your AI coding agent (Claude Code, Codex, Antigravity, Cursor, Qwen Code) at `https://github.com/ziyuhuang123/WeaveProfiler` and your kernel repo, then paste:
 
-> Read the docs and bundled Skill in `https://github.com/ziyuhuang123/WeaveProfiler`, install it, run a read-only `doctor` check and offline `plan` pre-check, then profile `<kernel_name>` in `<target_repo>` **without modifying any file in the target repository**. Send back `overview.png`, key stage metrics, the `seal.json` verification status, and the read-only `weaveprof diagnose` recommendation.
+> Read the docs and bundled Skill in `https://github.com/ziyuhuang123/WeaveProfiler`. Install the tool, run `weaveprof doctor` and `weaveprof plan`, then profile `<kernel_name>` in `<target_repo>`. **Leave all files in the target repository unchanged.** Return `overview.png`, key stage metrics from `summary.json`, the result of `weaveprof verify` and an optimization suggestion supported by the trace.
 
-- **Decoupled workflow**: 0.05s pre-pack + 1s CPU static check (`weaveprof plan`) + isolated 6-run capture & seal (`weaveprof profile`) + read-only 0-LLM diagnosis (`weaveprof diagnose`) + on-demand Perfetto export (`weaveprof trace`).
+- Use `weaveprof plan --diff` to preview the probes, `weaveprof profile` to collect data and `weaveprof trace` to export a Perfetto trace on demand.
 - See [docs/cli-advanced.md](docs/cli-advanced.md) for manual CLI flags and [docs/ui.md](docs/ui.md) for schemas.
 
 ---
@@ -28,16 +28,18 @@ Point your AI coding agent (Claude Code, Codex, Antigravity, Cursor, Qwen Code) 
 | Accelerator | Probe Input | Hardware & Power Capture |
 | --- | --- | --- |
 | NVIDIA H20, B200, B300 (SM80–SM103) | CUDA C++, closed-source `.sass` (NVBit) | Nsight Systems (up to 200 kHz) + NVML board power |
-| AMD MI308X (`gfx942`) | HIP C++ (`.hip`) | `rocprofv3` + 11 kHz live DCS curves + `hwmon` power |
-| T-Head ZW-M890P | CUDA-compatible C++ | Asight 9.1 kHz CU/Tensor/DRAM counters + `ppu-smi` power |
+| AMD MI308X (`gfx942`) | HIP C++ (`.hip`) | `rocprofv3` + 11 kHz live DCS curves (`CAP_PERFMON`/`CAP_SYS_ADMIN` auto-detected) + `hwmon` power |
+| T-Head ZW-M890P | CUDA C++ compatible source | Asight counters for active CUs, Tensor/FP32, DRAM reads/writes + `ppu-smi` power |
+| Huawei Ascend 910B3 (`dav-c220`) | Ascend C (`.asc`) | `msprof` BIU Perf at 6 MHz (300 cycles) with one 3 MHz retry for missing samples, 10 kHz `AIC_DAT_QOS` HBM bandwidth, 20 kHz AI Core clock and DCMI board power |
+| Huawei Ascend 910B1 (`dav-c220`) | Ascend C (`.asc`) | `msprof` `PipeUtilization` (100 Hz) + 10 kHz `AIC_DAT_QOS` HBM bandwidth + DCMI board power |
 
 > Extending hardware: add a board JSON following [MI308X](src/weaveprof/backends/amd/mi308x.json) / [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json), or implement [Vendor](src/weaveprof/backends/base.py) and register in [VENDORS](src/weaveprof/backends/__init__.py).
 
 ---
 
-## 🔍 Real Hardware Captures (4 Vendors, All with Live Clock & Power Curves)
+## 🔍 Hardware captures from four vendors
 
-- **Panel A (Utilization + Live Clock MHz + Board Power W)**: Co-aligned Tensor/MFMA/Cube compute, HBM bandwidth, SM/CU active %, live clock frequency, and board power.
+- **Panel A** aligns compute and memory utilization with board power and, where available, measured clock speed.
 - **Panel B / C / D (All-SM/CU waterfall + Representative SM/CTA + Micro-Zoom)**: Physical SM/CU balance and per-warp stage/wait/async depth details.
 
 **Example 1: NVIDIA B300 SM103 Closed-Source cuBLAS GEMM (200 kHz curves + SM clock drop + board power)**
@@ -52,14 +54,28 @@ Point your AI coding agent (Claude Code, Codex, Antigravity, Cursor, Qwen Code) 
 
 > `AMD MI308X (gfx942 · 80 CUs)` · `4,226.5 µs` · 532,480 events · 10.8 kHz DCS (35 samples). MFMA Active mean 55.9%, **Effective MFMA 42.2%** (**CU clock 1,394 MHz = 75% boost**), Active CUs 96.3%, **Board Power 225 W / 650 W**.
 
+**Example 3 · FlashAttention 4K on Ascend 910B3 (FP16 causal GQA)**
+
+![FlashAttention overview showing 20 AIC and 40 AIV cores on Ascend 910B3](docs/assets/example_ascend_910b3_flash_attention_4k.png)
+
+> `catlass_flash_attn_fp16` processes one sequence of 4,096 tokens with 32 query heads, 8 KV heads and a head dimension of 128. A single launch yielded 40,960 software intervals and 8,035 AIV samples. BIU samples every 300 cycles, a nominal **6 MHz** at 1,800 MHz. Separate timing runs measured **6.71%** kernel overhead. Outputs matched bit for bit.
+
+**How do you read a gap at the end of a trace?** In the [tail comparison](docs/assets/example_ascend_910b3_flash_attention_tail.png), the earlier capture has 253 consecutive zero values followed by 207.375 µs without AIV samples. With single-launch capture and device-clock alignment, the last AIV sample falls within **0.157 µs** of the end of the software window. Each run starts at its own first software entry. Missing samples leave vector activity unknown.
+
 <details>
-<summary>More cross-vendor captures with clock & power (Huawei Ascend 910B1 CATLASS / T-Head ZW-M890P)</summary>
+<summary>More GEMM captures on Ascend 910B1, T-Head ZW-M890P and Ascend 910B3</summary>
 
-**Example 3: Huawei Ascend 910B1 CATLASS GEMM `18432³`** (`53,272.0 µs` · 5.22M events · `+0.49%` overhead · 10 kHz HBM mean 31.0%, AIC Cube 66.8%, **AI Core clock 1,850 MHz (100% boost)**, **Board Power 269 W**)
-![Ascend 910B1 CATLASS 10kHz frequency and power overview](docs/assets/example_ascend_910b1_power.png)
+**Example 4 · Huawei Ascend 910B1 CATLASS GEMM `18432³`** (`53,272.0 µs` · 5.22M events · `+0.49%` overhead · 10 kHz HBM mean 31.0%, AIC Cube 66.8%, **AI Core clock 1,850 MHz (100% boost)**, **Board Power 269 W**)
+![Ascend 910B1 CATLASS 10 kHz HBM bandwidth, AI Core clock and board power overview](docs/assets/example_ascend_910b1_power.png)
 
-**Example 4: T-Head ZW-M890P Async GEMM** (`4,287.1 µs` · 258,048 events · 9.1 kHz Asight · Tensor Active 26.1%, Active CU 97.1%, **Board Power 220 W / 950 W**)
+**Example 5 · T-Head ZW-M890P Async GEMM** (`4,287.1 µs` · 258,048 events · 9.1 kHz Asight · Tensor Active 26.1%, Active CU 97.1%, **Board Power 220 W / 950 W**)
 ![T-Head ZW-M890P overview](docs/assets/example_ppu_zwm890p.png)
+
+**Example 6 · Ascend 910B3 FP16 GEMM recorded at 3 MHz**
+
+![Huawei Ascend 910B3 3 MHz BIU Perf overview](docs/assets/example_ascend_910b3.png)
+
+> `catlass_peak_gemm_910b3` ran for 1,997.8 µs at **280.4 TFLOPS** (95.1% of peak) with **0.65%** instrumentation overhead. This run recorded 34,856 software events and 5,999 BIU Perf samples at **3 MHz**. All 20 AICs were active and all 40 AIVs stayed idle. Cube utilization averaged 95.0% and peaked at 100.0% after an initial 150 µs ramp. DRAM bandwidth averaged 11.6% of peak, the AI Core clock reached 1,800 MHz and board power measured 93 W.
 
 </details>
 

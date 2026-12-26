@@ -1,0 +1,33 @@
+{
+  "name": "910B1",
+  "vendor": "ascend",
+  "archs": ["dav-c220"],
+  "warp_size": 1,
+  "compute_units": 72,
+  "unit_name": "AI Core",
+  "lane_group_name": "Subcore",
+  "block_name": "Block",
+  "unit_groups": [
+    {"name": "AIC", "count": 24, "start": 0},
+    {"name": "AIV", "count": 48, "start": 24}
+  ],
+  "lane_names": ["AIC", "AIV 0", "AIV 1"],
+  "kernel_engine_suffixes": ["_mix_aic", "_mix_aiv"],
+  "disassembly_available": false,
+  "hardware_resolution": "time_series",
+  "main_instructions": ["vadd", "vsub", "vmul", "vmadd", "vmax", "vmin", "vexp", "vlog", "vlds", "vsts", "vmov", "vcmp", "vcvt", "cube_mmad", "cube_fixpipe"],
+  "sync_instructions": ["pipe_barrier", "set_flag", "wait_flag", "dcci", "icc"],
+  "stack_instructions": ["stack_ld", "stack_st", "spill_ld", "spill_st"],
+  "metric_set": "PipeUtilization",
+  "metric_frequency_hz": 100,
+  "metric_frequency_secondary_hz": 50,
+  "power_min_refresh_ns": 1000000,
+  "curves": [
+    {"name": "aic_mac_ratio", "metrics": ["aic_mac"], "scale": 100.0, "label": "24 AIC Cube %", "short": "AIC Cube"},
+    {"name": "aiv_vec_ratio", "metrics": ["aiv_vec"], "scale": 100.0, "label": "48 AIV Vector %", "short": "AIV Vector"},
+    {"name": "memory_bw_pct", "metrics": ["memory_bw_gbps"], "scale": 0.0625, "label": "HBM Bandwidth (R+W) % of 1600 GB/s", "short": "HBM R+W"},
+    {"name": "sm_clock_mhz", "metrics": ["aicore_mhz"], "scale": 1.0, "unit": "mhz", "label": "AI Core Clock (MHz)", "short": "AI Core Clock"},
+    {"name": "sm_clock_max_mhz", "metrics": ["aicore_max_mhz"], "scale": 1.0, "unit": "mhz", "reference": true, "label": "AI Core Boost (MHz)", "short": "Boost"}
+  ],
+  "unit": {"threads": 3, "ctas": 1, "registers": 65536, "register_unit": 256, "shared": 262144, "shared_unit": 128, "shared_reserved": 0}
+}

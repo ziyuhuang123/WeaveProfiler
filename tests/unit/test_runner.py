@@ -328,6 +328,7 @@ def test_the_helper_directory_holds_only_the_helper(copy):
     files = sorted(str(p.relative_to(helper)) for p in helper.rglob("*") if p.is_file())
     assert files == [
         "weaveprof/__init__.py",
+        "weaveprof/backends/runtimes/ascend_c/wp_runonce_acl.c",
         "weaveprof/backends/runtimes/cuda/wp_runonce.c",
         "weaveprof/backends/runtimes/hip/wp_runonce_hip.c",
         "weaveprof/runonce.py",

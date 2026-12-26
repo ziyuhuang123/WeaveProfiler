@@ -623,6 +623,52 @@ def _aggregate_dominant_stages(
 # --- Panel B: all physical SMs concurrency strip + exact heatmap -------------
 
 
+def _unit_row_label(
+    sm: int, unit_name: str, unit_groups: Sequence[tuple[str, int, int]]
+) -> str:
+    for gname, gcount, gstart in unit_groups:
+        if gstart <= sm < gstart + gcount:
+            width = 2 if gcount >= 10 else 1
+            return f"{gname} {sm - gstart:0{width}d}"
+    return f"{unit_name} {sm}"
+
+
+def _unit_block_spans(timeline: Timeline, ctas: np.ndarray) -> np.ndarray:
+    """Per-(physical unit, block) activity spans for Panel B.
+
+    Homogeneous blocks run every lane on one unit so `ctas` is returned unchanged.
+    Heterogeneous blocks (lanes on distinct physical units) emit one span per
+    `(sm, cta)` pair so every active unit family appears on its own Panel B row.
+    """
+    warps = timeline.warps
+    if not len(warps) or not len(ctas):
+        return ctas
+    # Fast check: homogeneous when every warp's unit matches its CTA's first-lane unit.
+    cta_sm = dict(zip(ctas["cta"].tolist(), ctas["sm"].tolist(), strict=True))
+    if all(cta_sm.get(int(c)) == int(s) for c, s in zip(
+        warps["cta"].tolist(), warps["sm"].tolist(), strict=True
+    )):
+        return ctas
+    grouped: dict[tuple[int, int], tuple[float, float]] = {}
+    for c, s, st, en in zip(
+        warps["cta"].tolist(), warps["sm"].tolist(),
+        warps["start"].tolist(), warps["end"].tolist(), strict=True,
+    ):
+        key = (int(s), int(c))
+        prev = grouped.get(key)
+        grouped[key] = (
+            (min(prev[0], float(st)), max(prev[1], float(en)))
+            if prev is not None else (float(st), float(en))
+        )
+    out = np.zeros(len(grouped), dtype=ctas.dtype)
+    for idx, ((sm_id, cta_id), (st, en)) in enumerate(sorted(grouped.items())):
+        out["cta"][idx] = cta_id
+        out["sm"][idx] = sm_id
+        out["start"][idx] = st
+        out["end"][idx] = en
+    return out
+
+
 def _every_sm(
     timeline: Timeline,
     probe: ProbeSpec,
@@ -632,7 +678,10 @@ def _every_sm(
     region_hex: Sequence[str],
     zoom_span: tuple[float, float] | None = None,
     unit_name: str = "SM",
+    block_name: str = "CTA",
+    unit_groups: Sequence[tuple[str, int, int]] = (),
 ) -> Panel:
+    ctas = _unit_block_spans(timeline, ctas)
     ran = np.unique(ctas["sm"])
     top = int(ran.max()) + 1 if len(ran) else 0
     bars = np.zeros(len(ctas), BAR)
@@ -646,9 +695,9 @@ def _every_sm(
         sm_to_row = {int(s): i for i, s in enumerate(ran.tolist())}
         bars["row"] = np.searchsorted(ran, ctas["sm"])
         count = f"{len(ran)} of {sm_count}" if sm_count else str(len(ran))
-        of = f"{count} CUs ran a CTA · rows ordered by CU ID"
+        of = f"{count} CUs ran a {block_name} · rows ordered by CU ID"
     elif sm_count and top > sm_count:
-        rows = tuple(f"{unit_name} {sm}" for sm in ran)
+        rows = tuple(_unit_row_label(int(sm), unit_name, unit_groups) for sm in ran)
         sm_to_row = {int(s): i for i, s in enumerate(ran.tolist())}
         bars["row"] = np.searchsorted(ran, ctas["sm"])
         of = f"{len(ran)} {units} active (IDs extend past {sm_count - 1})"
@@ -656,13 +705,17 @@ def _every_sm(
             of += f", {sm_count - len(ran)} idle IDs unknown"
     else:
         n_rows = max(sm_count or 0, top)
-        rows = tuple(f"{unit_name} {sm}" for sm in range(n_rows))
+        rows = tuple(_unit_row_label(sm, unit_name, unit_groups) for sm in range(n_rows))
         sm_to_row = {s: s for s in range(n_rows)}
         bars["row"] = ctas["sm"]
+        grp_sfx = (
+            f" ({' + '.join(f'{c} {n}' for n, c, _s in unit_groups)})" if unit_groups else ""
+        )
         of = (
-            f"{len(ran)} of {sm_count} {units} ran a CTA"
+            f"{len(ran)} of {sm_count} {units}{grp_sfx} ran a {block_name}"
             if sm_count
-            else f"{len(ran)} {units} ran a CTA (the {unit_name} count of the GPU not given)"
+            else f"{len(ran)} {units} ran a {block_name} "
+            f"(the {unit_name} count of the GPU not given)"
         )
     panel_b_shares: dict[int, float] | None = (
         {} if len(probe.regions) > LEGEND_FILTER_MIN_REGIONS else None
@@ -672,7 +725,7 @@ def _every_sm(
         out_stage_shares=panel_b_shares,
     )
     return Panel(
-        title=f"(B) {of} — per-{unit_name} role-balanced dominant stage & CTA concurrency",
+        title=f"(B) {of} — per-{unit_name} role-balanced dominant stage & {block_name} concurrency",
         rows=rows,
         bars=bars,
         ticks=_no_ticks(),
@@ -886,11 +939,11 @@ def _build_panel_b_raster(
     n_sub = n_sms * n_lanes
     img = np.full((n_sub, PANEL_B_IMG_W, 3), 255, dtype=np.uint8)
 
-    cta_to_sub: dict[int, int] = {}
+    cta_to_sub: dict[tuple[int, int], int] = {}
     if n_lanes == 1:
         for cta_id, row_i in zip(ctas["cta"].tolist(), cta_rows.tolist(), strict=True):
             if row_i >= 0:
-                cta_to_sub[int(cta_id)] = row_i
+                cta_to_sub[(row_i, int(cta_id))] = row_i
     else:
         by_sm: dict[int, list[tuple[int, int, int]]] = {}
         for cta_id, row_i, s_ns, e_ns in zip(
@@ -907,13 +960,13 @@ def _build_panel_b_raster(
                 np.array([it[1] for it in items], dtype=np.float64),
             )
             for (_, _, cta_id), lane in zip(items, lanes.tolist(), strict=True):
-                cta_to_sub[cta_id] = row_i * n_lanes + min(int(lane), n_lanes - 1)
+                cta_to_sub[(row_i, cta_id)] = row_i * n_lanes + min(int(lane), n_lanes - 1)
 
     max_seg = int(warps["segment"].max())
     seg_to_sub = np.full(max_seg + 1, -1, dtype=np.int64)
     warp_sub = np.array(
         [
-            cta_to_sub.get(int(c), sm_to_row[int(s)] * n_lanes)
+            cta_to_sub.get((sm_to_row[int(s)], int(c)), sm_to_row[int(s)] * n_lanes)
             if int(s) in sm_to_row
             else -1
             for c, s in zip(warps["cta"].tolist(), warps["sm"].tolist(), strict=True)
@@ -927,7 +980,10 @@ def _build_panel_b_raster(
         active_warp_dur, warp_sub, warps["start"] / 1e3, warps["end"] / 1e3, window[0], x_span
     )
     cta_sub_rows = np.array(
-        [cta_to_sub.get(int(c), -1) for c in ctas["cta"].tolist()], dtype=np.int64
+        [cta_to_sub.get((row_i, int(c)), -1) for c, row_i in zip(
+            ctas["cta"].tolist(), cta_rows.tolist(), strict=True
+        )],
+        dtype=np.int64,
     )
     cta_sub_active = np.zeros((n_sub, PANEL_B_IMG_W), dtype=np.float64)
     _accumulate_intervals(

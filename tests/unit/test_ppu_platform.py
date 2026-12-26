@@ -67,7 +67,7 @@ def _gpu(name: str) -> Gpu:
 
 def test_the_ppu_vendor_is_asked_before_the_generic_one():
     assert isinstance(VENDORS[0], Ppu)
-    assert [type(v).__name__ for v in VENDORS] == ["Ppu", "Amd", "Nvidia"]
+    assert [type(v).__name__ for v in VENDORS] == ["Ppu", "Amd", "Ascend", "Nvidia"]
 
 
 def test_a_zw_m890p_listing_is_claimed_by_the_ppu_vendor(monkeypatch):
@@ -82,6 +82,8 @@ def test_a_zw_m890p_listing_is_claimed_by_the_ppu_vendor(monkeypatch):
 
 def test_another_vendors_listing_falls_through(monkeypatch):
     monkeypatch.setattr(Ppu, "gpus", lambda self: [])
+    monkeypatch.setattr("weaveprof.backends.amd.backend.Amd.gpus", lambda self: [])
+    monkeypatch.setattr("weaveprof.backends.ascend.backend.Ascend.gpus", lambda self: [])
     monkeypatch.setattr(
         "weaveprof.backends.nvidia.backend.Nvidia.gpus",
         lambda self: [_gpu("NVIDIA H20")],
@@ -675,7 +677,7 @@ def test_an_unseen_physical_device_is_isolated_not_collided_onto_ordinal_zero(
 
 def test_the_tools_merge_prefers_the_ppu_disassembler():
     listed = {t.role: t for t in tools()}
-    assert listed["disassembler"].name in {"hgobjdump", "cuobjdump", "nvdisasm"}
+    assert listed["disassembler"].name in {"hgobjdump", "cuobjdump", "nvdisasm", "llvm-objdump"}
 
 
 def _handshake_rounds(offset: int = 5000, n: int = 16):

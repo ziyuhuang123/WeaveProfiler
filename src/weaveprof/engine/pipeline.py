@@ -14,10 +14,13 @@ Three builds and six runs, each wrapped in `run.json`'s `wrap`:
     run 3  final, timed, outputs saved after calls 4, 5
     run 4  final, timed
     run 5  original, timed, outputs saved after calls 4, 5
-    run 6  final, records and outputs kept after call 4 (with hardware counters if requested)
+    run 6  final, records and outputs kept after call 4 by default
+
+Collectors with a single-call capture budget record call 1 of run 6. Runs
+1, 3 and 5 then also save call 1 for verification, with no change to timing.
 
 When the collector trace is available, runs 1, 3, 4, and 5 are traced over their
-timed calls for kernel-basis overhead, and run 6 over call 4 for per-GPU kernel
+timed calls for kernel-basis overhead, and run 6 over the recorded call for per-GPU kernel
 windows (and hardware curves when enabled). Working files live in an owner-only
 temporary directory removed at the end of every call.
 """
@@ -1622,6 +1625,10 @@ class _Call:
             preflight.prepare_runtime(None, self.work, counting, spec.env)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
+        if platform.lane_names:
+            counting = RecorderConstants(
+                True, COUNT_SEGMENTS, probe.launch or 0, 0, len(platform.lane_names)
+            )
         vendor = vendor_of(platform)
         backend = getattr(vendor, "runonce_backend", None)
         traced, why = capture.available(platform, HardwareMode.OFF)
@@ -1640,13 +1647,23 @@ class _Call:
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
         inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
+        unit_group_starts = tuple(g.start for g in platform.unit_groups)
         self._build(orig, spec, "orig", original=True)
-        inject.write(plan, inst, counting)
+        inject.write(plan, inst, counting, unit_group_starts=unit_group_starts)
         self._build(inst, spec, "inst-counting", original=False)
 
+        mode = self.hardware if hardware_why is None else HardwareMode.OFF
+        # Runtime injection uses a separate original-build pass for counters and
+        # retains the usual warm-up and workload-identity checks in both passes.
+        record_mode = HardwareMode.OFF if getattr(frontend, "runtime_injection", False) else mode
+        single = record_mode != HardwareMode.OFF and platform.single_call_capture
+        record_call = 1 if single else RECORD_CALL
+        # The output gate compares the same call across runs 1, 3, 5 and 6.
+        # Keep both post-warm-up samples even when counters can only fit one call.
+        saved_calls = (1, *SAVED) if single else SAVED
         timed = RunPlan(
             calls=WARMUP + TIMED,
-            save_outputs=SAVED,
+            save_outputs=saved_calls,
             mark_calls=(WARMUP + 1, WARMUP + TIMED) if traced else None,
             backend=backend,
         )
@@ -1663,14 +1680,14 @@ class _Call:
         )
         self._keep_evidence("run2-count", vendor, inst, run2[0], counting, COUNT_CALLS)
         final, self.busiest_warp_records = _final_constants(run2[0], probe, platform)
-        inject.write(plan, inst, final)
+        inject.write(plan, inst, final, unit_group_starts=unit_group_starts)
         (self.artifacts / DIFF).write_text(inject.diff(self.source, inst, plan))
         self._build(inst, spec, "inst-final", original=False)
 
         size = records.buffer_bytes(final.segment_log2, final.n_segments)
         inst_timed = RunPlan(
             calls=WARMUP + TIMED,
-            save_outputs=SAVED,
+            save_outputs=saved_calls,
             mark_calls=timed.mark_calls,
             buffer_bytes=size,
             backend=backend,
@@ -1691,10 +1708,10 @@ class _Call:
         self._keep_evidence("run4-inst", vendor, inst, run4[0], final, WARMUP + TIMED)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
         record = RunPlan(
-            calls=RECORD_CALL,
-            save_outputs=(RECORD_CALL,),
-            record_call=RECORD_CALL,
-            mark_calls=(max(1, RECORD_CALL - 1), RECORD_CALL) if traced else None,
+            calls=record_call,
+            save_outputs=(record_call,),
+            record_call=record_call,
+            mark_calls=(max(1, record_call - 1), record_call) if traced else None,
             buffer_bytes=size,
             backend=backend,
         )
@@ -1707,10 +1724,6 @@ class _Call:
             )
         else:
             marked_calls, recorded_offset = 1, None
-        mode = self.hardware if hardware_why is None else HardwareMode.OFF
-        # Driver-level runtime injection and collector callbacks cannot share one process.
-        # Hardware is measured by the decoupled original pass below instead.
-        record_mode = HardwareMode.OFF if getattr(frontend, "runtime_injection", False) else mode
         try:
             run6 = self._run(
                 inst, spec, record, "run6-record", platform, traced, original=False,
@@ -1728,7 +1741,7 @@ class _Call:
                 )
             except Rejected as retry_failed:
                 raise _fallback_failure("run6-record", failed, retry_failed) from retry_failed
-        self._keep_evidence("run6-record", vendor, inst, run6[0], final, RECORD_CALL)
+        self._keep_evidence("run6-record", vendor, inst, run6[0], final, record_call)
         self._bind_runtime_evidence()
 
         vendor = vendor_of(platform)
@@ -1776,7 +1789,10 @@ class _Call:
         )
         retry_missing = _retryable_hardware_missing(hardware_rows)
         hw_data = run6[1].hardware if run6[1] is not None else None
-        prev_hz = hw_data.frequency_hz if hw_data is not None else None
+        prev_hz = (
+            getattr(hw_data, "metadata", {}).get("attempted_hz", hw_data.frequency_hz)
+            if hw_data is not None else None
+        )
         fallback_hz = platform.metric_frequency_secondary_hz
         if (
             mode != HardwareMode.OFF
@@ -1788,7 +1804,7 @@ class _Call:
         ):
             self.notices.append(
                 f"hardware sampling at {prev_hz} Hz missed the kernel window on one or more GPUs; "
-                f"retried once at {fallback_hz} Hz"
+                f"retried once at {fallback_hz} Hz ({retry_missing[0]})"
             )
             try:
                 run6 = self._run(
@@ -1818,7 +1834,7 @@ class _Call:
                         "run6-record-lowfreq", failed, retry_failed
                     ) from retry_failed
             if getattr(frontend, "runtime_injection", False):
-                self._keep_evidence("run6-record", vendor, inst, run6[0], final, RECORD_CALL)
+                self._keep_evidence("run6-record", vendor, inst, run6[0], final, record_call)
                 self._bind_runtime_evidence()
                 files = frontend.find_binaries(inst, _home(inst), probe.kernel)
                 evidence = self.runtime_evidence["run6-record"]
@@ -1910,7 +1926,7 @@ class _Call:
             kernel=kernel,
         )
         results = [
-            output_with_recorded(evidence, run6[0], recorded_call=RECORD_CALL)
+            output_with_recorded(evidence, run6[0], recorded_call=record_call)
             if check is checks.output
             else check(evidence)
             for check in checks.CHECKS
@@ -2143,6 +2159,11 @@ class _Call:
                 same_execution=same_execution,
                 unit_name=platform.unit_name,
                 lane_group_name=platform.lane_group_name,
+                block_name=platform.block_name,
+                unit_groups=tuple(
+                    (g.name, g.count, g.start) for g in platform.unit_groups
+                ),
+                lane_names=platform.lane_names,
                 hardware_resolution=(
                     hw_obj.resolution if hw_obj is not None else platform.hardware_resolution
                 ),
@@ -2297,9 +2318,12 @@ class _Call:
         raw_dir = out_dir / capture.RAW_DIR
         sudo_cleanup = mode == HardwareMode.SUDO
         entered_read = False
-        sample_power = (plan.record_call == RECORD_CALL or power) and (
+        # Run 2 saves counts only. Every recording attempt also saves its outputs,
+        # including a one-call capture and any lower-frequency retry.
+        recording = plan.record_call is not None and plan.record_call in plan.save_outputs
+        sample_power = (recording or power) and (
             traced or mode != HardwareMode.OFF)
-        if plan.record_call == RECORD_CALL and not sample_power:
+        if recording and not sample_power:
             self._power_box = {"data": None, "why": "not collected: trace and hardware off"}
         try:
             if sample_power:
@@ -2725,6 +2749,13 @@ class _Call:
         for gpu, timeline in timelines.items():
             index = indices[gpu]
             if index not in hw.samples:
+                continue
+            failure = getattr(hw, "metadata", {}).get("failed_metrics", {}).get(index)
+            if failure:
+                matched[gpu] = (None, {
+                    "available": False, "not_collected": True, "why": str(failure),
+                    "source": hw.source, "requested_frequency_hz": hw.metadata["attempted_hz"],
+                })
                 continue
             window = resolved_wins.get(gpu)
             s_arr = hw.samples[index]
