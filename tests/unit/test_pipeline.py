@@ -2364,6 +2364,7 @@ json.dump(result2, open(os.path.join(out2, "result.json"), "w"))
     assert summary_nol["per_gpu"][0]["hardware"]["why"] == pipeline._FIRST_ONLY_WHY
     assert summary_nol["per_gpu"][0]["hardware"]["skipped_first"] is True
     assert summary_nol["per_gpu"][1]["hardware"]["why"] == no_launch_why
+    assert "expected 1, observed 0" in summary_nol["per_gpu"][1]["hardware"]["launch_detail"]
     feedback_nol = json.loads((out.parent / "lbl1-nolaunch" / "feedback.json").read_text())
     assert any(no_launch_why in p["what"] for p in feedback_nol["problems"])
 

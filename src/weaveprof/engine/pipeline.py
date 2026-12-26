@@ -38,8 +38,9 @@ import subprocess
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -1231,6 +1232,32 @@ def _timed_device_attribution(
     )
 
 
+@dataclass(frozen=True)
+class _RecordedLaunch:
+    pid: int
+    device: int | None
+    call: int
+    launch: int
+    window: tuple[int, int]
+
+
+class _RecordedWindows(Mapping[str, tuple[int, int]]):
+    """One attribution for hardware, power and display, with reasons for rejected GPUs."""
+
+    def __init__(self) -> None:
+        self.targets: dict[str, _RecordedLaunch] = {}
+        self.rejected: dict[str, str] = {}
+
+    def __getitem__(self, gpu: str) -> tuple[int, int]:
+        return self.targets[gpu].window
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.targets)
+
+    def __len__(self) -> int:
+        return len(self.targets)
+
+
 def _resolve_recorded_windows(
     run6: tuple[Mapping[str, Any], Any],
     mangled: str,
@@ -1240,11 +1267,12 @@ def _resolve_recorded_windows(
     marked_calls: int = 1,
     recorded_offset: int | None = None,
     only_gpus: Collection[str] | None = None,
-) -> dict[str, tuple[int, int]]:
+) -> _RecordedWindows:
     """Map each GPU label in `timelines` to its exact collector `(start_ns, end_ns)` window."""
     processes, data = run6
+    resolved = _RecordedWindows()
     if data is None:
-        return {}
+        return resolved
     all_gpus = {**processes, **timelines}
     hw_indices = _match_hardware_indices(processes, all_gpus, getattr(data, "hardware", None))
     pids: dict[str, int] = {}
@@ -1262,7 +1290,7 @@ def _resolve_recorded_windows(
         if (gpu, device) not in windows:
             windows[(gpu, device)] = _recorded_window(
                 data, mangled, pids[gpu], probe, timelines.get(gpu), marked_calls,
-                recorded_offset, device=device,
+                recorded_offset, device=device, rejected=resolved.rejected, gpu=gpu,
             )
         return windows[(gpu, device)]
 
@@ -1272,7 +1300,7 @@ def _resolve_recorded_windows(
         lambda gpu, d: window(gpu, d) is not None,
         has_device_ids=_has_kernel_device_column(data),
     )
-    resolved: dict[str, tuple[int, int]] = {}
+    call = marked_calls - 1 if recorded_offset is None else recorded_offset
     for gpu in timelines:
         if only_gpus is not None and gpu not in only_gpus:
             continue
@@ -1281,7 +1309,10 @@ def _resolve_recorded_windows(
         for device in attribution[gpu]:
             win = window(gpu, device)
             if win is not None:
-                resolved[gpu] = win
+                resolved.targets[gpu] = _RecordedLaunch(
+                    pids[gpu], device, call, probe.launch or 0, win
+                )
+                resolved.rejected.pop(gpu, None)
                 break
     return resolved
 
@@ -1289,6 +1320,7 @@ def _resolve_recorded_windows(
 def _recorded_window(
     data, mangled: str, pid: int, probe: ProbeSpec, timeline,
     marked_calls: int, recorded_offset: int | None, device: int | None = None,
+    *, rejected: dict[str, str] | None = None, gpu: str = "",
 ) -> tuple[int, int] | None:
     """Collector window of the recorded launch (disambiguated by `device` when needed)."""
     try:
@@ -1296,17 +1328,44 @@ def _recorded_window(
     except TypeError:
         windows = capture.profiled_windows(data, mangled, pid)
     launch = probe.launch or 0
-    if marked_calls <= 1:
-        return windows[launch] if 0 <= launch < len(windows) else None
+    if marked_calls < 1:
+        return None
     offset = (marked_calls - 1) if recorded_offset is None else recorded_offset
     per_call = _expected_launches_per_call(timeline)
     if per_call is None and len(windows) >= marked_calls and len(windows) % marked_calls == 0:
         per_call = len(windows) // marked_calls
     if per_call is None or len(windows) != marked_calls * per_call:
+        if rejected is not None and per_call is not None:
+            rejected.setdefault(
+                gpu, f"recorded launch count mismatch for PID {pid}, device {device}: "
+                f"expected {marked_calls * per_call}, observed {len(windows)}",
+            )
         return None
     if 0 <= launch < per_call and 0 <= offset < marked_calls:
-        return windows[offset * per_call + launch]
+        chosen = offset * per_call + launch
+        start, end = windows[chosen]
+        if any(i != chosen and a < end and b > start for i, (a, b) in enumerate(windows)):
+            if rejected is not None:
+                rejected[gpu] = f"overlapping launches for PID {pid}, device {device}"
+            return None
+        return start, end
     return None
+
+
+def _window_quality_error(hw, index, pid, window) -> str | None:
+    """Require exactly one assessment for the selected process and dispatch."""
+    metadata = getattr(hw, "metadata", {})
+    failed = metadata.get("failed_metrics", {}).get(index)
+    quality = metadata.get("window_quality", {})
+    if failed or window is None or index not in quality:
+        return failed
+    errors = [
+        error for owner, start, end, error in quality[index]
+        if owner == pid and (start, end) == window
+    ]
+    if len(errors) != 1:
+        return f"expected one coverage assessment for PID {pid}, window {window}, got {len(errors)}"
+    return errors[0]
 
 
 def _commit_power_artifact(
@@ -2642,7 +2701,7 @@ class _Call:
         marked_calls: int,
         recorded_offset: int | None,
         platform: Platform | None,
-    ) -> tuple[dict[str, Any], dict[str, tuple[int, int]], dict[str, tuple[Any, dict[str, Any]]]]:
+    ) -> tuple[dict[str, Any], _RecordedWindows, dict[str, tuple[Any, dict[str, Any]]]]:
         """Decode one recording run into its timelines, recorded windows and hardware rows.
 
         The first capture and the low-frequency retry read exactly these three things in
@@ -2750,34 +2809,29 @@ class _Call:
             index = indices[gpu]
             if index not in hw.samples:
                 continue
-            failure = getattr(hw, "metadata", {}).get("failed_metrics", {}).get(index)
+            window = resolved_wins.get(gpu)
+            proc = processes.get(gpu)
+            raw_pid = (proc.result if proc is not None else {}).get("pid")
+            pid = raw_pid if type(raw_pid) is int else None
+            if isinstance(resolved_wins, _RecordedWindows) and gpu in resolved_wins:
+                pid = resolved_wins.targets[gpu].pid
+            failure = _window_quality_error(hw, index, pid, window)
             if failure:
                 matched[gpu] = (None, {
                     "available": False, "not_collected": True, "why": str(failure),
-                    "source": hw.source, "requested_frequency_hz": hw.metadata["attempted_hz"],
+                    "source": hw.source, "requested_frequency_hz": hw.metadata.get("attempted_hz"),
                 })
                 continue
-            window = resolved_wins.get(gpu)
             s_arr = hw.samples[index]
             s_names = set(getattr(getattr(s_arr, "dtype", None), "names", None) or ())
             s_refs = ref_cols & s_names
             kw = {"reference_columns": s_refs} if s_refs else {}
             # Only identity-carrying samples (per-dispatch aggregates) can be bound to a
             # process; a plain sampled series has no pid column to filter on.
-            if "pid" in s_names:
-                proc = processes.get(gpu)
-                raw_pid = (proc.result if proc is not None else {}).get("pid")
-                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
-                    kw["dispatch_pid"] = raw_pid
+            if "pid" in s_names and pid is not None:
+                kw["dispatch_pid"] = pid
             if getattr(hw, "resolution", "time_series") == "per_dispatch":
                 kw["resolution"] = "per_dispatch"
-                proc = processes.get(gpu)
-                raw_pid = (proc.result if proc is not None else {}).get("pid")
-                pid = (
-                    int(raw_pid)
-                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
-                    else None
-                )
                 kw["dispatch_identity"] = _dispatch_identity(data, pid, window)
             if isinstance(hw.frequency_hz, int) and hw.frequency_hz > 0:
                 kw["requested_frequency_hz"] = hw.frequency_hz
@@ -2786,6 +2840,8 @@ class _Call:
             )
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
+                if isinstance(resolved_wins, _RecordedWindows) and gpu in resolved_wins.rejected:
+                    block["launch_detail"] = resolved_wins.rejected[gpu]
             elif _all_curves_empty(block):
                 aligned = None
                 block = {
@@ -2890,6 +2946,9 @@ class _Call:
                             sampling_error=err_msg, gpu_uuid=key,
                             sensor_kind=pdata.sensor_kinds.get(key), decoupled=decoupled,
                         )
+                        if isinstance(resolved_wins, _RecordedWindows):
+                            if gpu in resolved_wins.rejected:
+                                block["launch_detail"] = resolved_wins.rejected[gpu]
                 except Exception as gpu_err:  # noqa: BLE001
                     aligned = None
                     block = {

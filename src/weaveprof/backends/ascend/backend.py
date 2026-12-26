@@ -257,6 +257,7 @@ class Ascend:
         }
         found, samples, uuids, labels, rates, used_biu = [], {}, {}, [], [], False
         failed_metrics: dict[int, str] = {}
+        window_quality: dict[int, list[tuple[int, int, int, str | None]]] = {}
         device_dirs = sorted(root.glob("device_*"))
         origin = (
             _metrics._recorded_origin(raw_dir.parent, pid)
@@ -270,9 +271,18 @@ class Ascend:
             tasks = _metrics._kernel_tasks(dev_dir)
             found.extend((ordinal, name, s + offset, e + offset) for name, s, e in tasks)
             marked = [(n, s, e) for n, s, e in tasks if s + offset >= mark_ns] or tasks
+            checks: list[tuple[int, int, str | None]] = []
             rows, label, rate, is_biu = _metrics.read_metric_rows(
-                dev_dir, platform, hz, offset, marked, session_unix_ns, recorded_origin=origin
+                dev_dir, platform, hz, offset, marked, session_unix_ns,
+                recorded_origin=origin, window_quality=checks,
             )
+            if checks:
+                # Same clock and device as KERNEL. Keep duplicates so the
+                # launch resolver can reject a non-unique match.
+                window_quality[ordinal] = [
+                    (pid, s + offset - session_unix_ns, e + offset - session_unix_ns, error)
+                    for s, e, error in checks
+                ]
             # Bandwidth samples have their own clock. They cannot establish successful
             # collection of the requested compute counters, even when nonzero.
             if platform.metric_set == "BiuPerf" and not is_biu and tasks:
@@ -323,12 +333,18 @@ class Ascend:
                     else (f"{eff_hz} Hz" if eff_hz > 0 else "unknown rate")
                 )
             )
+            metadata: dict[str, Any] = {}
+            if failed_metrics or window_quality:
+                metadata["attempted_hz"] = hz
+            if failed_metrics:
+                metadata["failed_metrics"] = failed_metrics
+            if window_quality:
+                metadata["window_quality"] = window_quality
             hardware = HardwareData(
                 f"msprof {platform.metric_set} ({src_kind} {rate_str}) + "
                 + "; ".join(dict.fromkeys(labels)),
                 eff_hz, samples, uuids, missing, resolution="time_series",
-                metadata={"failed_metrics": failed_metrics, "attempted_hz": hz}
-                if failed_metrics else {},
+                metadata=metadata,
             )
         mono = time.monotonic_ns() - (time.time_ns() - session_unix_ns)
         return CaptureData(
