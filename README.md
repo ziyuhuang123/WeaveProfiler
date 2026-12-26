@@ -103,6 +103,14 @@
 
 > `Huawei Ascend 910B3 (dav-c220 · 60 Physical AI Cores: 20 AIC + 40 AIV)` · `catlass_peak_gemm_910b3 — 1,997.8 µs` · 34,856 条软件事件 · 核开销 **`+0.65%`** · 实测 **`280.4 TFLOPS`（95.1% 峰值）** · 5,999 点 3 MHz BIU Perf 硬件采样。**Panel A** 同轴呈现 3 MHz **AIC Cube 峰值 100.0% / 均值 95.0%**（清晰捕获 `0–150 µs` 初始预热爬坡阶段）、10 kHz **DRAM 带宽峰值 14.9% / 均值 11.6%**、20 kHz **AI Core 主频 1,800 MHz（100% Boost）**与 DCMI **板级功耗 93 W**；**Panel B** 直观展示 20 个 `AIC` 满载而 40 个 `AIV` 空闲的分离架构特征，**Panel C–D**（`AI Core 17 · Block 17`，`994.4–1035.5 µs` 局部放大）精确解析 `k_stage_issue` 与 `fixpipe_store_issue` 稳态节拍。
 
+**示例 9 · 昇腾 910B3 上的 4K FlashAttention（FP16 因果 GQA）**
+
+![昇腾 910B3 上的 FlashAttention 全景图，展示 20 个 AIC 与 40 个 AIV 的协作](docs/assets/example_ascend_910b3_flash_attention_4k.png)
+
+> `catlass_flash_attn_fp16` 处理一条 4,096 token 的序列，使用 32 个查询头、8 个 KV 头，头维度为 128。一次调用记录了 40,960 个软件区间和 8,035 个 AIV 硬件采样点。BIU 每 300 个周期采样一次，在 1,800 MHz 下标称 **6 MHz**。独立计时测得 kernel 插桩开销为 **6.71%**，插桩前后输出逐位一致。
+
+**怎么看尾部的空白？** [放大对照图](docs/assets/example_ascend_910b3_flash_attention_tail.png)中的早期录制在 253 个连续零值之后还有 207.375 µs 缺少 AIV 采样。改用单次调用录制并按设备时钟对齐后，最后一个采样点距软件窗口结束约 **0.157 µs**。两次录制的时间轴分别从各自的首个软件入口开始。缺样区间无法用来判断向量核是否空闲。
+
 **30 秒读懂 4 个面板：**
 - **Panel A（顶部硬件曲线 + 底部汇总卡片）**：同一时间窗口内，显卡到底忙不忙（Tensor 计算、HBM/DRAM 显存带宽、活跃 SM 占比，多卡含 NVLink TX/RX；多卡默认仅采主卡 GPU 0 满频曲线），底部硬件汇总卡片直接给出峰值与均值。
 - **Panel B（全卡瀑布图）**：把整张显卡所有物理 SM 的任务排布叠在一屏，采用柔和低饱和阶段色块加并发深浅编码（顶部附并发 CTA 数曲线），一眼揪出空闲 SM 空带、负载不均或尾部拖尾。
