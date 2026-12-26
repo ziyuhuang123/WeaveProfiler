@@ -71,6 +71,17 @@ def _files(layer: set[str]) -> list[Path]:
     return sorted(p for p in ROOT.rglob("*.py") if _owner(p) in layer)
 
 
+def test_no_module_silently_overwrites_a_function():
+    for path in ROOT.rglob("*.py"):
+        names = set()
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(isinstance(d, ast.Name) and d.id == "overload" for d in node.decorator_list):
+                    continue
+                assert node.name not in names, f"{path}:{node.lineno} redefines {node.name}"
+                names.add(node.name)
+
+
 def test_every_module_belongs_to_a_layer():
     def public(directory):
         # Switching branches can leave a cache in a directory Git no longer tracks.

@@ -821,8 +821,8 @@ def test_extract_signal_from_exit_codes_and_logs_ignoring_warnings(tmp_path):
         assert runner._extract_signal(1, warn_log) is None, text
 
 
-def test_crashed_processes_rejects_parent_and_leaf_symlinks(tmp_path):
-    """_crashed_processes refuses both symlinked process-* parent dirs and symlinked status.json
+def test_process_collection_rejects_parent_and_leaf_symlinks(tmp_path):
+    """The collector refuses both symlinked process-* parent dirs and symlinked status.json
     without reading outside files or querying result.json through a linked parent."""
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -867,7 +867,7 @@ def test_crashed_processes_rejects_parent_and_leaf_symlinks(tmp_path):
     # 9. Empty real process dir (no status.json or result.json) -> ignored.
     (out_dir / "process-9").mkdir()
 
-    crashed = runner._crashed_processes(out_dir)
+    _, crashed = runner._collect_process_outcomes(out_dir)
     assert crashed == (
         {"dir": "process-2", "stage": "unknown"},
         {"dir": "process-3", "stage": "unknown"},
@@ -878,7 +878,8 @@ def test_crashed_processes_rejects_parent_and_leaf_symlinks(tmp_path):
         {"dir": "process-8", "stage": "unknown"},
     )
     assert all(entry.get("stage") != "outside_secret" for entry in crashed)
-    assert runner._read_process_results(out_dir) == ({"pid": 1},)
+    results, _ = runner._collect_process_outcomes(out_dir)
+    assert results == ({"pid": 1},)
 
 
 def test_collect_process_outcomes_never_silently_drops_unreadable_or_symlinked_result(

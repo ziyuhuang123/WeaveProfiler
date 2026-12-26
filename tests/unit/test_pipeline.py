@@ -32,6 +32,7 @@ from weaveprof.engine.formats import paths, records
 from weaveprof.engine.formats import probe as probe_format
 from weaveprof.engine.formats.feedback import Rejected
 from weaveprof.engine.formats.seal import Status
+from weaveprof.engine.formats.summary import Summary
 from weaveprof.engine.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.engine.model import Instance, Op, RunOutcome
 from weaveprof.integrations import cli
@@ -190,6 +191,8 @@ def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
     assert result.code == ExitCode.PASS and result.read == "summary.json"
     assert result.flagged == 0
     summary = json.loads((out / "summary.json").read_text())
+    parsed = Summary.model_validate_json((out / "summary.json").read_bytes(), by_name=False)
+    assert parsed.model_dump(mode="json", by_alias=True, exclude_unset=True) == summary
     # The five blocking checks; hardware/power are request-scoped gates, not checks entries.
     assert set(summary["checks"]) == {"output", "records", "overhead", "structure", "occupancy"}
     assert all(c["pass"] for c in summary["checks"].values()), summary["checks"]

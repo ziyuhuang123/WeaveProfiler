@@ -134,8 +134,6 @@ _PairedIssue = namedtuple(
 
 @dataclass(frozen=True)
 class _AsyncAnalysis:
-    op_order: tuple[str, ...]
-    op_names: Mapping[str, str]
     issues: tuple[_PairedIssue, ...]
     valid_xwarp_ctas: Mapping[str, frozenset[int]]
     xwarp_by_op_cta: Mapping[tuple[str, int], tuple[frozenset[int], frozenset[int]]]
@@ -144,21 +142,6 @@ class _AsyncAnalysis:
     valid_all_ctas: frozenset[int]
     invalid_any_ctas: frozenset[int]
     local_op_ctas: frozenset[tuple[str, int]] = frozenset()
-
-    def xwarp_ops_for(
-        self, ctas: set[int]
-    ) -> list[tuple[str, str, tuple[int, ...], tuple[int, ...]]]:
-        prod_by_op: dict[str, set[int]] = {}
-        cons_by_op: dict[str, set[int]] = {}
-        for (op_ref, cta), (pw, cw) in self.xwarp_by_op_cta.items():
-            if cta in ctas:
-                prod_by_op.setdefault(op_ref, set()).update(pw)
-                cons_by_op.setdefault(op_ref, set()).update(cw)
-        return [
-            (r, self.op_names[r], tuple(sorted(prod_by_op[r])), tuple(sorted(cons_by_op[r])))
-            for r in self.op_order
-            if r in prod_by_op
-        ]
 
 
 def _analyze_async_ops(
@@ -169,14 +152,13 @@ def _analyze_async_ops(
         ref.split("/wait/", 1)[0] for ref in timeline.spans if "/wait/" in ref
     }
     if not target_ctas or not all_ops:
-        return _AsyncAnalysis((), {}, (), {}, {}, {}, {}, frozenset(), frozenset())
+        return _AsyncAnalysis((), {}, {}, {}, {}, frozenset(), frozenset())
     wpc = max(1, timeline.warps_per_cta)
     target_list = list(target_ctas)
     op_order = tuple(sorted(
         all_ops,
         key=lambda r: (int(t), r) if (t := r.rsplit("/", 1)[-1]).isdigit() else (10**9, r),
     ))
-    op_names = {ref: _async_op_name(probe, ref) for ref in op_order}
     paired_all: list[_PairedIssue] = []
     valid_xwarp: dict[str, set[int]] = {}
     xwarp_warps: dict[tuple[str, int], tuple[set[int], set[int]]] = {}
@@ -329,8 +311,6 @@ def _analyze_async_ops(
         if (rem := ws - invalid_local.get(c, set()))
     }
     return _AsyncAnalysis(
-        op_order,
-        op_names,
         tuple(paired_all),
         {k: frozenset(v) for k, v in valid_xwarp.items()},
         {k: (frozenset(p), frozenset(c)) for k, (p, c) in xwarp_warps.items()},
