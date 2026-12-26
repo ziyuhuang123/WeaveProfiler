@@ -260,7 +260,7 @@ class Ascend:
         device_dirs = sorted(root.glob("device_*"))
         origin = (
             _metrics._recorded_origin(raw_dir.parent, pid)
-            if platform.metric_set == "BiuPerf" and len(device_dirs) == 1 and marks else None
+            if platform.single_call_capture and len(device_dirs) == 1 and marks else None
         )
         for dev_dir in device_dirs:
             ordinal = _metrics._ordinal_of(int(dev_dir.name.rsplit("_", 1)[-1]), visible_devices)
