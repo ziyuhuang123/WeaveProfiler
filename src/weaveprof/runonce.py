@@ -38,10 +38,12 @@ PLAN = "WEAVEPROF_RUNONCE"
 _RUNTIMES = Path(__file__).parent / "backends" / "runtimes"
 _SOURCE = _RUNTIMES / "cuda" / "wp_runonce.c"
 _HIP_SOURCE = _RUNTIMES / "hip" / "wp_runonce_hip.c"
-_BACKEND_SOURCES = {"cuda": _SOURCE, "hip": _HIP_SOURCE}
+_ACL_SOURCE = _RUNTIMES / "ascend_c" / "wp_runonce_acl.c"
+_BACKEND_SOURCES = {"cuda": _SOURCE, "hip": _HIP_SOURCE, "acl": _ACL_SOURCE}
 _DEFAULT_BACKEND = "cuda"
 _OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 _ran = False  # wp.run runs once per process
+_active_core = None  # the _Core of the running wp.run, for buffer_ptr()
 
 
 class RunOnceError(RuntimeError):
@@ -84,9 +86,11 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
             core = _core(Path(plan["lib_dir"]))
         else:
             core = _core(Path(plan["lib_dir"]), backend)
+        global _active_core
+        _active_core = core
         result["device"] = core.open()
         _write_status(out, "opened")
-        label = "HIP" if backend == "hip" else "CUDA"
+        label = {"hip": "HIP", "acl": "ACL"}.get(backend, "CUDA")
         core.sync(
             f"a {label} error was already there when wp.run started: was the tested kernel "
             "launched outside `call`? (UI 1.2 rule 3)"
@@ -103,6 +107,7 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
         result["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
+        _active_core = None
         try:
             if core is not None:
                 if alloc is not None:
@@ -318,7 +323,9 @@ def _save_outputs(outputs: Mapping[str, Any], core, out: Path, number: int) -> d
 def _describe(name: str, array: Any) -> tuple[int, int, str, list[int]]:
     """Return `(device_ptr, nbytes, dtype_str, shape)` for a contiguous GPU output."""
     if hasattr(array, "data_ptr") and hasattr(array, "is_contiguous"):
-        if getattr(array, "is_cuda", True) is False:
+        on_gpu = getattr(array, "is_cuda", True) is not False
+        on_npu = getattr(array, "is_npu", False) is not False
+        if not (on_gpu or on_npu):
             raise RunOnceError(f"output {name!r} is not on the GPU")
         if not array.is_contiguous():
             raise RunOnceError(f"output {name!r} is not contiguous; pass a contiguous array")
@@ -409,6 +416,17 @@ def _core(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> _Core:
     return _Core(ctypes.CDLL(str(build(lib_dir, backend))))
 
 
+def buffer_ptr() -> int | None:
+    """The real device address of the mapped record buffer, or None when unmapped."""
+    core = _active_core
+    if core is None:
+        return None
+    try:
+        return int(core.base()) or None
+    except RunOnceError:
+        return None
+
+
 def build(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> Path:
     """Compile the backend's C core into `lib_dir` on first use using atomic rename."""
     if backend not in _BACKEND_SOURCES:
@@ -421,26 +439,29 @@ def build(lib_dir: Path, backend: str = _DEFAULT_BACKEND) -> Path:
     if target.exists():
         return target
     compiler = c_compiler()
+    include: Path | None = None
+    extra: list[str] = []
+    missing, hint = "", ""
     if backend == "cuda":
         include = _cuda_include()
-        extra = [] if include is not None else None
         missing = "cuda.h and cudaProfiler.h not found together"
         hint = "the CUDA toolkit's headers (set CUDA_HOME)"
-    else:
+    elif backend == "hip":
         include = _hip_include()
-        extra = ["-D__HIP_PLATFORM_AMD__"] if include is not None else None
+        extra = ["-D__HIP_PLATFORM_AMD__"]
         missing = "hip/hip_runtime_api.h not found"
         hint = "the HIP runtime headers (set ROCM_PATH or HIP_PATH)"
-    if compiler is None or include is None:
+    if compiler is None or (backend != "acl" and include is None):
         raise RunOnceError(
             "cannot compile the helper's C core: "
             + ("no C compiler (CC, cc or gcc) on PATH" if compiler is None else missing)
-            + f"; it needs a C compiler and {hint}"
+            + (f"; it needs a C compiler and {hint}" if hint else "")
         )
     lib_dir.mkdir(parents=True, exist_ok=True)
     partial = lib_dir / f".{target.name}.{os.getpid()}"
+    inc_flags = [f"-I{include}"] if include is not None else []
     command = [
-        compiler, "-O2", "-std=gnu99", "-shared", "-fPIC", *extra, f"-I{include}", str(source)
+        compiler, "-O2", "-std=gnu99", "-shared", "-fPIC", *extra, *inc_flags, str(source)
     ]
     done = subprocess.run(command + ["-o", str(partial), "-ldl"], capture_output=True, text=True)
     if done.returncode != 0:

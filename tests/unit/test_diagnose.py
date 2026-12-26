@@ -10,6 +10,7 @@ from weaveprof.engine import diagnose
 def _gpu(
     gid=0, *, curves=None, available=True, decoupled=False, same_exec=True,
     align="ok", phases=None, groups=None, async_ops=None, sm=None, window=(0.0, 1000.0),
+    warp_time=None,
 ):
     return {
         "gpu": gid,
@@ -19,6 +20,7 @@ def _gpu(
             else [{"name": "all", "warps": "0-7", "waiting_pct": 0.0}]
         ),
         "phases": phases or [],
+        **({"warp_time": warp_time} if warp_time is not None else {}),
         "async": async_ops or [],
         "sm": sm or {"busy_pct": {"min": 95.0, "median": 98.0, "max": 99.0}},
         "hardware": {
@@ -150,8 +152,27 @@ def test_detector_families_and_exclusions():
         curves={"aiv_vec_ratio": {"mean": 82.0}, "sm_clock_mhz": {"mean": 1800.0},
                 "sm_clock_max_mhz": {"mean": 1850.0}, "memory_bw_pct": {"mean": 25.0}},
         phases=[{"name": "vec_add", "category": "compute", "waiting": False, "self_pct": 85.0}],
+        warp_time={"total_ns": 100, "compute_exclusive_ns": 85, "waiting_union_ns": 0},
     )]))
     assert _find(r_vec, "compute_bound", "vector_compute_roof")
+
+
+def test_compute_needs_measured_time_and_reports_the_observed_curve():
+    gpu = _gpu(
+        curves={
+            "aiv_vec_pct": {"mean": 82.0}, "sm_clock_mhz": {"mean": 1800.0},
+            "sm_clock_max_mhz": {"mean": 1850.0},
+        },
+        phases=[{"name": "vec", "category": "compute", "self_pct": 90.0}],
+    )
+    unknown = diagnose.diagnose(_summary([gpu]))
+    assert not _find(unknown, "compute_bound")
+    assert unknown["observed_metrics"]["per_gpu"][0]["compute_share_pct"] is None
+    gpu["warp_time"] = {"total_ns": 100, "compute_exclusive_ns": 85, "waiting_union_ns": 0}
+    report = diagnose.diagnose(_summary([gpu]))
+    candidate = _find(report, "compute_bound", "vector_compute_roof")[0]
+    assert candidate["quantified_indicator"]["metric"] == "aiv_vec_pct"
+    assert candidate["evidence"]["compute_share_pct"] == 85.0
 
 
 def test_mixed_matrix_vector_isolation_and_suppression_fixes():
@@ -163,6 +184,7 @@ def test_mixed_matrix_vector_isolation_and_suppression_fixes():
             "sm_clock_mhz": {"mean": 1800.0}, "sm_clock_max_mhz": {"mean": 1850.0},
         },
         phases=[{"name": "vec_op", "category": "compute", "waiting": False, "self_pct": 80.0}],
+        warp_time={"total_ns": 100, "compute_exclusive_ns": 80, "waiting_union_ns": 0},
     )]))
     assert _find(r_mix, "compute_bound", "vector_compute_roof")
     assert not _find(r_mix, "memory_or_conflict_bound")
@@ -205,6 +227,7 @@ def test_mixed_matrix_vector_isolation_and_suppression_fixes():
         curves={"effective_tensor_pct": {"mean": 80.0}, "sm_clock_mhz": {"mean": 1800.0},
                 "sm_clock_max_mhz": {"mean": 1850.0}, "memory_bw_pct": {"mean": 20.0}},
         phases=[{"name": "mma", "category": "compute", "waiting": False, "self_pct": 85.0}],
+        warp_time={"total_ns": 100, "compute_exclusive_ns": 85, "waiting_union_ns": None},
     )]))
     cb = _find(r_nowait, "compute_bound", "compute_roof")
     assert cb and cb[0]["evidence"]["waiting_pct"] is None
@@ -217,11 +240,14 @@ def test_mixed_matrix_vector_isolation_and_suppression_fixes():
         curves={"effective_tensor_pct": {"mean": 80.0}, "sm_clock_mhz": {"mean": 1800.0},
                 "sm_clock_max_mhz": {"mean": 1850.0}},
         phases=[
-            {"name": "c0", "category": "compute", "warps": "0-3", "self_pct": 30.0},
-            {"name": "c1", "category": "compute", "warps": "4-7", "self_pct": 30.0},
+            {"name": "c0", "category": "compute", "warps": "0-3", "self_pct": 30.0,
+             "denominator_ns": 100, "exclusive_ns": 30},
+            {"name": "c1", "category": "compute", "warps": "4-7", "self_pct": 30.0,
+             "denominator_ns": 100, "exclusive_ns": 30},
         ],
     )]))
     assert not _find(r_two, "compute_bound")
+    assert r_two["observed_metrics"]["per_gpu"][0]["compute_share_pct"] == 30.0
 
 
 def test_security_schema_and_honesty_invariants():
@@ -289,6 +315,7 @@ def test_security_schema_and_honesty_invariants():
             curves={"effective_tensor_pct": {"mean": 80.0}, "sm_clock_mhz": {"mean": 1800.0},
                     "sm_clock_max_mhz": {"mean": 1850.0}, "memory_bw_pct": {"mean": 20.0}},
             phases=[{"name": "mma", "category": "compute", "waiting": False, "self_pct": 85.0}],
+            warp_time={"total_ns": 100, "compute_exclusive_ns": 85, "waiting_union_ns": None},
         )]))
         cb_part = _find(r_part, "compute_bound", "compute_roof")
         assert cb_part and all(

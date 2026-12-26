@@ -182,7 +182,7 @@ def _power_clock(m: Mapping[str, Any], sc: str) -> list[dict[str, Any]]:
 def _sync_wait(m: Mapping[str, Any], sc: str) -> list[dict[str, Any]]:
     gw, pw, aw, dp = m["gw_w"], m["pw"], m["aw"], m["adepth"]
     tr = [t for cond, t in (
-        (gw is not None and gw >= 20.0, f"warp-weighted group waiting {gw or 0:.1f}% >= 20%"),
+        (gw is not None and gw >= 20.0, f"global warp-time waiting {gw or 0:.1f}% >= 20%"),
         (pw is not None and pw >= 20.0, f"disjoint waiting-phase share {pw or 0:.1f}% >= 20%"),
         (aw is not None and aw >= 15.0, f"async exposed wait {aw or 0:.1f}% >= 15% (depth={dp})"),
     ) if cond]
@@ -283,7 +283,8 @@ def _compute(m: Mapping[str, Any], sc: str) -> list[dict[str, Any]]:
         m["eff"], m["vec"], m["peak_comp"], m["cratio"], m["bw"], m["wait_pct"]
     )
     if not (
-        m["cshare"] >= 50.0 and pk is not None and pk >= 65.0 and r is not None and r >= 0.90
+        m["cshare"] is not None and m["cshare"] >= 50.0
+        and pk is not None and pk >= 65.0 and r is not None and r >= 0.90
         and (wt is None or wt < 15.0) and (bw is None or bw < 65.0)
     ):
         return []
@@ -301,7 +302,7 @@ def _compute(m: Mapping[str, Any], sc: str) -> list[dict[str, Any]]:
     return [_cand(
         "compute_bound", "vector_compute_roof" if vec_dom else "compute_roof", "low", sc,
         _names(m["phases"], lambda p: p.get("category") == "compute"), ev, excl, 100.0 - pk,
-        "aiv_vec_ratio" if vec_dom else "effective_compute_pct", "unused_capacity_pct",
+        m["vec_unit"] if vec_dom else "effective_compute_pct", "unused_capacity_pct",
         "unused nominal compute capacity at near-boost clock",
         ["reduce algorithmic FLOPs or use higher-throughput math instructions"],
         "reduce math instruction count: runtime should scale down proportionally",

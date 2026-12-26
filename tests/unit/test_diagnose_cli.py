@@ -62,6 +62,22 @@ def _snap(d):
     }
 
 
+def test_cli_reports_global_warp_time_and_scaled_compute_curves(tmp_path, monkeypatch, capsys):
+    summary = _sample_summary()
+    gpu = summary["per_gpu"][0]
+    gpu["warp_time"] = {
+        "total_ns": 79_081_240, "compute_exclusive_ns": 57_934_340, "waiting_union_ns": 3_157_060,
+    }
+    gpu["hardware"]["curves"] = {"aic_cube_pct": {"mean": 37.4}, "aiv_vec_pct": {"mean": 62.2}}
+    out_dir, _ = _sealed_dir(tmp_path, monkeypatch, summary=summary)
+    assert cli.main(["diagnose", str(out_dir)]) == ExitCode.PASS
+    row = json.loads(capsys.readouterr().out)["observed_metrics"]["per_gpu"][0]
+    assert row["compute_share_pct"] == 73.26
+    assert row["waiting_pct"] == 3.99
+    assert row["compute_active_pct"] == 37.4
+    assert row["vec_active_pct"] == 62.2
+
+
 def test_cli_diagnose_immutability_and_out_guards(tmp_path, monkeypatch, capsys):
     out_dir, _ = _sealed_dir(tmp_path, monkeypatch)
     before = _snap(out_dir)

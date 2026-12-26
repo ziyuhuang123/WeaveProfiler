@@ -84,6 +84,8 @@ def _one_cta_zoom(
     selection: str,
     async_analysis: "_AsyncAnalysis | None" = None,
     unit_name: str = "SM",
+    block_name: str = "CTA",
+    lane_names: Sequence[str] = (),
 ) -> Panel:
     """Panel D: isolated single-CTA micro-zoom over `[z0, z1]`."""
     n = timeline.warps_per_cta
@@ -114,6 +116,7 @@ def _one_cta_zoom(
     rows_list, row_roles_list, unobs_set, _ = _build_warp_rows(
         timeline, probe, [cta], explicit, bars, strips,
         row_offset=0, cta_prefix=None, active_rows=cta_active_rows,
+        lane_names=lane_names,
     )
     window_drawn_rows: set[int] = set(bars["row"].tolist()) if len(bars) else set()
     if len(ticks):
@@ -149,13 +152,14 @@ def _one_cta_zoom(
     }
 
     title = (
-        f"(D) Micro-Zoom: CTA {cta} on {unit_name} {sm} "
+        f"(D) Micro-Zoom: {block_name} {cta} on {unit_name} {sm} "
         f"({_format_span_us(z0, z1)} · {reason})"
     )
     x_label = (
-        f"Zoomed time (µs) — sub-CTA slice of {_format_duration_us(cta_dur_us)} CTA {cta}"
+        f"Zoomed time (µs) — sub-{block_name} slice of {_format_duration_us(cta_dur_us)} "
+        f"{block_name} {cta}"
         if is_sub_cta
-        else "Zoomed time (µs) — isolated single-CTA detail"
+        else f"Zoomed time (µs) — isolated single-{block_name} detail"
     )
     return Panel(
         title=title, rows=tuple(rows_list), bars=bars, ticks=ticks, span=zoom_span, kind="zoom",
