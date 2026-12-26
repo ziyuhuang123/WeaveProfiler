@@ -8,8 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
+from weaveprof import backends
 from weaveprof.backends.ascend import _metrics
 from weaveprof.backends.base import HardwareCurve, Platform, UnitLimits
+from weaveprof.engine.formats import artifacts, records
 
 
 def _platform(metric_set: str = "BiuPerf", hz: int = 3_000_000) -> Platform:
@@ -27,6 +29,41 @@ def _platform(metric_set: str = "BiuPerf", hz: int = 3_000_000) -> Platform:
             shared=262144, shared_unit=128, shared_reserved=0,
         ),
     )
+
+
+def test_single_device_clock_uses_earliest_closed_segment_of_same_pid(tmp_path: Path) -> None:
+    proc = tmp_path / "process-71"
+    proc.mkdir()
+    path = proc / artifacts.RECORDS
+    raw = bytearray(records.buffer_bytes(3, 3))
+    data = np.frombuffer(raw, records.RECORD, count=24).reshape(3, 8)
+    np.frombuffer(raw, "<u4", count=6, offset=data.nbytes)[:] = (1, 1, 1, 3, 1, 1)
+    for seg, tick in zip(data, [10_010, 10_000, 10_020], strict=True):
+        seg[0] = (records.STATE_CLOSED | (5 << 32), 1, 0)
+        seg[1] = (tick * 20, records.TAG_OPEN, 0)
+        seg[2] = (tick, records.TAG_CLOCK, 0)
+    path.write_bytes(raw)
+    assert _metrics._recorded_origin(tmp_path, 71) == (10_000, True)
+    assert _metrics._recorded_origin(tmp_path, 72) is None
+    data[1, 2]["clock"] += 1
+    path.write_bytes(raw)
+    assert _metrics._recorded_origin(tmp_path, 71) is None
+    path.write_bytes(raw[:-1])
+    assert _metrics._recorded_origin(tmp_path, 71) is None
+
+
+def test_mix_rejects_an_entire_missing_family(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_metrics.ascend_biu, "has_biu_data", lambda _: True)
+    monkeypatch.setattr(_metrics, "_biu_clock_anchor", lambda _: (100, 10_000))
+    monkeypatch.setattr(
+        _metrics.ascend_biu, "read_biu_perf",
+        lambda *a, **kw: {"coverage": {"AIC": {"sampled": 20}}},
+    )
+    _, label, _, ok = _metrics.read_metric_rows(
+        tmp_path, backends.load("910b3"), 6_000_000, 0, [("k", 10_000, 11_000)], 0,
+        recorded_origin=(100, True),
+    )
+    assert not ok and "0/40 AIV" in label
 
 
 def test_kernel_tasks_falls_back_to_ascend_task_db(tmp_path: Path) -> None:
