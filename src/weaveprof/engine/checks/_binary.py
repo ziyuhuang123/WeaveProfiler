@@ -42,6 +42,8 @@ def compiled_kernel(
     Not exactly one: rejected with the candidates, never guessed.
     """
     tags = {_tag(site) for site in plan.sites}
+    original = _fold_engines(original, platform)
+    instrumented = _fold_engines(instrumented, platform)
     entry = [s for s in plan.scopes if s.is_kernel_entry]
     in_entry = {
         _tag(site)
@@ -393,6 +395,62 @@ _NONE_NEXT = (
 )
 
 
+def _fold_engines(instances: Sequence[Instance], platform: Platform) -> list[Instance]:
+    """One instance per logical kernel, where the compiler emits one binary per engine.
+
+    A heterogeneous block runs its lanes on different engines, and the compiler may
+    name each engine's binary after the kernel plus a suffix the description declares.
+    Those binaries are one computation: their instruction counts add up, their probe
+    tags unite, and the limits a launch must fit are the strictest of the group.
+    """
+    suffixes = platform.kernel_engine_suffixes
+    if not suffixes:
+        return list(instances)
+    kept: list[Instance] = []
+    groups: dict[tuple, list[tuple[str, Instance]]] = {}
+    for i in instances:
+        matched = next(((i.name[: -len(s)], s) for s in suffixes if i.name.endswith(s)), None)
+        if matched is None:
+            kept.append(i)
+        else:
+            base, suffix = matched
+            groups.setdefault((base, i.arch, i.file), []).append((suffix, i))
+    for (base, arch, file), tagged in groups.items():
+        if len(tagged) == 1:
+            kept.append(tagged[0][1])
+            continue
+        tagged.sort(key=lambda item: item[0])
+        parts = [p for _s, p in tagged]
+        instructions: dict[str, int] = {}
+        for p in parts:
+            for name, n in p.instructions.items():
+                instructions[name] = instructions.get(name, 0) + n
+        kept.append(Instance(
+            file=file, name=base, arch=arch,
+            registers=_max_known(p.registers for p in parts),
+            shared=_max_known(p.shared for p in parts),
+            instructions=instructions,
+            probes=frozenset().union(*(p.probes for p in parts)),
+            code=tuple(op for p in parts for op in p.code),
+            engine_parts=tuple((s, dict(p.instructions)) for s, p in tagged),
+            engine_resources=tuple((s, p.registers, p.shared) for s, p in tagged),
+        ))
+    return kept
+
+
+def _max_known(values) -> int | None:
+    """The strictest limit every engine really reported; None when any did not.
+
+    An unmeasured resource is not a zero: folding `[32, None]` into 32 would report a
+    measured limit for an engine that reported nothing, so the fold stays None unless
+    every engine reported a number. An empty group has no limit to report either.
+    """
+    known = list(values)
+    if not known or any(v is None for v in known):
+        return None
+    return max(known)
+
+
 def _tag(site) -> int:
     return site.id | (0 if site.before else TAG_END)
 
@@ -683,9 +741,48 @@ def structure(evidence: Evidence) -> _Found:
         if row["orig"] != row["inst"]
     }
     warnings: list[str] = []
+    orig_parts = dict(original.engine_parts)
+    inst_parts = dict(instrumented.engine_parts)
+    engine_mismatch = bool(
+        (orig_parts or inst_parts) and set(orig_parts) != set(inst_parts)
+    )
+    partial_engine_one_sided: list[str] = []
+    both_missing_engines: list[str] = []
+    per_engine_diffs: list[tuple[str, str, int, int]] = []
+    if orig_parts and inst_parts and not engine_mismatch:
+        for suf in sorted(orig_parts):
+            od, id_ = orig_parts[suf], inst_parts[suf]
+            o_ok = any(v > 0 for v in od.values())
+            i_ok = any(v > 0 for v in id_.values())
+            if o_ok != i_ok:
+                partial_engine_one_sided.append(suf)
+            elif not o_ok and not i_ok:
+                both_missing_engines.append(suf)
+            for name in evidence.platform.main_instructions:
+                oc, ic = od.get(name, 0), id_.get(name, 0)
+                if oc != ic:
+                    per_engine_diffs.append((suf, name, oc, ic))
+
+    decoded = (
+        any(v > 0 for v in original.instructions.values()),
+        any(v > 0 for v in instrumented.instructions.values()),
+    )
+    if engine_mismatch:
+        instruction_evidence = "engine_mismatch"
+    elif partial_engine_one_sided or (decoded[0] != decoded[1]):
+        instruction_evidence = "one_build_only"
+    elif both_missing_engines and any(decoded):
+        instruction_evidence = "partial_engines"
+    elif all(decoded):
+        instruction_evidence = "disassembled"
+    elif not evidence.platform.disassembly_available:
+        instruction_evidence = "unavailable_by_platform"
+    else:
+        instruction_evidence = "unavailable"
     if coverage == "none":
         warnings.append(
-            "no platform main instructions found in either build (coverage=none); "
+            "no platform main instructions were decoded from either build "
+            f"(coverage=none, instruction_evidence={instruction_evidence}); "
             "structural parity did not constrain scalar computation"
         )
     if sync_changes:
@@ -695,6 +792,7 @@ def structure(evidence: Evidence) -> _Found:
         warnings.append(f"synchronization instruction counts changed between builds: {changed}")
     summary: dict[str, Any] = {
         "coverage": coverage,
+        "instruction_evidence": instruction_evidence,
         "main_instructions": {
             "orig": orig_main,
             "inst": inst_main,
@@ -721,6 +819,55 @@ def structure(evidence: Evidence) -> _Found:
         for name, (o, i) in counts.items()
         if o != i
     ]
+    reported_main = {n for n, (o, i) in counts.items() if o != i}
+    for suf, name, oc, ic in per_engine_diffs:
+        if name not in reported_main:
+            problems.append(_problem(
+                Check.STRUCTURE,
+                f"engine {suf} has {ic} {name} instructions in the instrumented build, "
+                f"{oc} in the original",
+                Action.NONE,
+                "user",
+                measured={"engine": suf, "instruction": name, "orig": oc, "inst": ic},
+            ))
+    if instruction_evidence == "engine_mismatch":
+        problems.append(_problem(
+            Check.STRUCTURE,
+            "the two builds do not contain the same compiled engine binaries",
+            Action.NONE,
+            "user",
+            measured={"orig_engines": sorted(orig_parts), "inst_engines": sorted(inst_parts)},
+        ))
+    elif instruction_evidence == "one_build_only":
+        problems.append(_problem(
+            Check.STRUCTURE,
+            "only one of the two builds could be disassembled, so the instruction counts "
+            "are not comparable: structural parity is unverified",
+            Action.NONE,
+            "user",
+            measured={
+                "original_decoded": decoded[0],
+                "instrumented_decoded": decoded[1],
+                **({"engines": partial_engine_one_sided} if partial_engine_one_sided else {}),
+            },
+        ))
+    elif instruction_evidence == "partial_engines":
+        problems.append(_problem(
+            Check.STRUCTURE,
+            "one or more compiled engines could not be disassembled in either build, "
+            "so structural parity is incomplete",
+            Action.NONE,
+            "user",
+            measured={"missing_engines": both_missing_engines},
+        ))
+    elif instruction_evidence == "unavailable":
+        problems.append(_problem(
+            Check.STRUCTURE,
+            "neither build could be disassembled, so structural parity is unverified",
+            Action.NONE,
+            "user",
+            measured={"original_decoded": False, "instrumented_decoded": False},
+        ))
     then = (
         "Tell the user which main instructions the probes changed: the instrumented "
         "kernel is not the same computation, and moving probes is the user's call."
@@ -749,18 +896,53 @@ def occupancy(evidence: Evidence) -> _Found:
     block, dynamic = launch.block, launch.dynamic_shared
     threads = block[0] * block[1] * block[2]
     fits = [
-        _fits(evidence.platform, threads, k.registers, k.shared + dynamic)
+        _fits(
+            evidence.platform, threads, k.registers,
+            k.shared + dynamic if k.shared is not None else None,
+        )
         for k in (original, instrumented)
     ]
     before, after = (min(f.values()) for f in fits)
     used = {w: (getattr(original, w), getattr(instrumented, w)) for w in ("registers", "shared")}
-    summary = {
+    orig_res = {s: (r, sh) for s, r, sh in original.engine_resources}
+    inst_res = {s: (r, sh) for s, r, sh in instrumented.engine_resources}
+    asym_engines: dict[str, list[str]] = {"registers": [], "shared": []}
+    if orig_res or inst_res:
+        for suf in sorted(set(orig_res) | set(inst_res)):
+            o_r, o_s = orig_res.get(suf, (None, None))
+            i_r, i_s = inst_res.get(suf, (None, None))
+            if (o_r is None) != (i_r is None):
+                asym_engines["registers"].append(suf)
+            if (o_s is None) != (i_s is None):
+                asym_engines["shared"].append(suf)
+    evidence_kind = {
+        w: (
+            "one_build_only" if asym_engines[w]
+            else "measured" if o is not None and i is not None
+            else "not_reported_by_toolchain" if o is None and i is None
+            else "one_build_only"
+        )
+        for w, (o, i) in used.items()
+    }
+    summary: dict[str, Any] = {
         "ctas_per_sm": {"orig": before, "inst": after},
         **{w: {"orig": o, "inst": i} for w, (o, i) in used.items()},
         "dynamic_shared": dynamic,
+        "resource_evidence": evidence_kind,
+        "limits_applied": {"orig": sorted(fits[0]), "inst": sorted(fits[1])},
     }
-    # The counts are exact: fewer is fewer, and it is what grew.
-    grew = [(w, o, i) for w, (o, i) in used.items() if i > o] if after < before else []
+    if any(kind == "not_reported_by_toolchain" for kind in evidence_kind.values()):
+        summary["resource_note"] = (
+            "the compiled image reports no per-thread register allocation or on-chip "
+            "memory reservation for this architecture; residency is bounded by the "
+            "device description's thread and CTA limits, not by a measured resource"
+        )
+    # The counts are exact: fewer is fewer, and it is what grew. An asymmetric missing
+    # resource or zero residency is never allowed to pass silently.
+    grew = [
+        (w, o, i) for w, (o, i) in used.items()
+        if o is not None and i is not None and i > o
+    ] if after < before else []
     problems = [
         _problem(
             Check.OCCUPANCY,
@@ -777,6 +959,50 @@ def occupancy(evidence: Evidence) -> _Found:
         )
         for what, o, i in grew
     ]
+    for what, kind in evidence_kind.items():
+        if kind == "one_build_only":
+            o, i = used[what]
+            problems.append(_problem(
+                Check.OCCUPANCY,
+                f"only one build reported {what} ({o} before, {i} after): "
+                "residency cannot be compared safely",
+                Action.NONE,
+                "user",
+                measured={
+                    "resource": what,
+                    "orig": o,
+                    "inst": i,
+                    "ctas_per_sm": summary["ctas_per_sm"],
+                },
+            ))
+    if orig_res and inst_res:
+        for suf in sorted(set(orig_res) & set(inst_res)):
+            o_r, o_s = orig_res[suf]
+            i_r, i_s = inst_res[suf]
+            o_fit = min(_fits(
+                evidence.platform, threads, o_r,
+                o_s + dynamic if o_s is not None else None,
+            ).values())
+            i_fit = min(_fits(
+                evidence.platform, threads, i_r,
+                i_s + dynamic if i_s is not None else None,
+            ).values())
+            if i_fit < o_fit or i_fit <= 0:
+                problems.append(_problem(
+                    Check.OCCUPANCY,
+                    f"engine {suf} residency dropped ({o_fit} -> {i_fit} CTAs per compute unit)",
+                    Action.NONE,
+                    "user",
+                    measured={"engine": suf, "orig": o_fit, "inst": i_fit},
+                ))
+    if (after < before or before <= 0 or after <= 0) and not problems:
+        problems.append(_problem(
+            Check.OCCUPANCY,
+            f"residency dropped or became non-positive ({before} -> {after} CTAs per compute unit)",
+            Action.NONE,
+            "user",
+            measured={"ctas_per_sm": summary["ctas_per_sm"]},
+        ))
     return summary, problems, _OCCUPANCY_NEXT
 
 
@@ -786,15 +1012,20 @@ _OCCUPANCY_NEXT = (
 )
 
 
-def _fits(platform: Platform, threads: int, registers: int, shared: int) -> dict[str, int]:
-    """How many CTAs fit on one compute unit, by each limit."""
+def _fits(
+    platform: Platform, threads: int, registers: int | None, shared: int | None
+) -> dict[str, int]:
+    """How many CTAs fit on one compute unit, by each limit that was really measured."""
     unit, warp = platform.unit, platform.warp_size
     warps = ceil(threads / warp)
-    per_warp = ceil(registers * warp / unit.register_unit) * unit.register_unit
-    per_cta = ceil((shared + unit.shared_reserved) / unit.shared_unit) * unit.shared_unit
-    return {
+    limits = {
         "threads": unit.threads // (warps * warp),
         "ctas": unit.ctas,
-        "registers": (unit.registers // per_warp) // warps if per_warp else unit.ctas,
-        "shared": unit.shared // per_cta,
     }
+    if registers is not None:
+        per_warp = ceil(registers * warp / unit.register_unit) * unit.register_unit
+        limits["registers"] = (unit.registers // per_warp) // warps if per_warp else unit.ctas
+    if shared is not None:
+        per_cta = ceil((shared + unit.shared_reserved) / unit.shared_unit) * unit.shared_unit
+        limits["shared"] = unit.shared // per_cta if per_cta else unit.ctas
+    return limits

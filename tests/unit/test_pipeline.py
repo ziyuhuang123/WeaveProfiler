@@ -106,8 +106,8 @@ def call(tmp_path, monkeypatch):
         ids = [s.id | (0 if s.before else records.TAG_END) for s in plan.sites]
         tags["ids"] = ids
         name = "_Z1kPf"
-        orig = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"HGMMA": 0}, frozenset())
-        inst = Instance(Path("k.o"), name, "sm_90a", 32, 0, {}, frozenset(ids))
+        orig = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"FFMA": 1}, frozenset())
+        inst = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"FFMA": 1}, frozenset(ids))
         return orig, inst
 
     monkeypatch.setattr(checks, "compiled_kernel", given)
@@ -343,8 +343,8 @@ def test_a_passing_call_reports_both_levels_of_the_spill_flags(call, monkeypatch
         ids = [s.id | (0 if s.before else records.TAG_END) for s in plan.sites]
         orig_code, inst_code = _coded(ids)
         name = "_Z1kPf"
-        orig = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"HGMMA": 0}, frozenset(), orig_code)
-        inst = Instance(Path("k.o"), name, "sm_90a", 32, 0, {}, frozenset(ids), inst_code)
+        orig = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"FFMA": 1}, frozenset(), orig_code)
+        inst = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"FFMA": 1}, frozenset(ids), inst_code)
         return orig, inst
 
     monkeypatch.setattr(checks, "compiled_kernel", given)

@@ -2,7 +2,7 @@
 
 Responsible for: verifying summary byte digests against an authenticated digest
 from `seal.verify()`, normalizing cross-vendor software/hardware curves, and
-computing warp-weighted compute/wait shares, paired async depth, and skew.
+computing global warp-time shares, paired async depth, and skew.
 Not responsible for: calling sibling capabilities, reading disk files, ranking
 hypotheses, or CLI I/O.
 """
@@ -13,8 +13,10 @@ import hashlib
 import hmac
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
+
+from weaveprof.backends.base import MATRIX_ACTIVITY_PCT, VECTOR_ACTIVITY_PCT
 
 _STG_TOKS = frozenset({"load", "lds", "smem", "l1", "l0", "copy", "staging", "gather"})
 _STG_CATS = frozenset({"memory", "data"})
@@ -81,43 +83,35 @@ def is_staging(p: Mapping[str, Any]) -> bool:
     return bool({t for t in _SPLIT.split(str(p.get("name") or "").lower()) if t} & _STG_TOKS)
 
 
-def _is_uint(s: str) -> bool:
-    return bool(s) and s.isascii() and s.isdigit()
-
-
 def _warp_lanes(spec: Any) -> frozenset[int] | None:
+    """Parse a legacy lane scope only when every lane can be identified."""
     if not isinstance(spec, str) or not spec.strip():
         return None
     lanes: set[int] = set()
-    for part in (s.strip() for s in spec.split(",")):
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            lo_s, hi_s = lo.strip(), hi.strip()
-            if _is_uint(lo_s) and _is_uint(hi_s):
-                a, b = int(lo_s), int(hi_s)
-                if 0 <= a <= b and b - a < 4096:
-                    lanes.update(range(a, b + 1))
-                    continue
-                return None
-        if _is_uint(part):
-            lanes.add(int(part))
-    return frozenset(lanes) if lanes else None
+    for part in spec.split(","):
+        match = re.fullmatch(r"([0-9]{1,9})(?:-([0-9]{1,9}))?", part.strip())
+        if match is None:
+            return None
+        lo, hi = int(match[1]), int(match[2] or match[1])
+        if not 0 <= hi - lo < 4096 or not lanes.isdisjoint(range(lo, hi + 1)):
+            return None
+        lanes.update(range(lo, hi + 1))
+    return frozenset(lanes)
 
 
 def warps_count(spec: Any) -> int:
-    if not isinstance(spec, str) or not spec.strip():
-        return 1
-    tot = 0
-    for part in (s.strip() for s in spec.split(",")):
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            lo_s, hi_s = lo.strip(), hi.strip()
-            if _is_uint(lo_s) and _is_uint(hi_s):
-                tot += max(1, int(hi_s) - int(lo_s) + 1)
-                continue
-        if _is_uint(part):
-            tot += 1
-    return max(1, tot)
+    return len(_warp_lanes(spec) or ()) or 1
+
+
+def _activity(
+    curves: Mapping[str, Any], *names: str
+) -> tuple[float | None, float | None, str | None]:
+    # Summary curves are already scaled to percent, including legacy ratio names.
+    for name in names:
+        mean, peak = curve(curves, name)
+        if pct(mean) is not None:
+            return mean, pct(peak), name
+    return None, None, None
 
 
 def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, Any]:
@@ -128,12 +122,8 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
     usable = hw.get("available") is True and align != "rejected" and isinstance(raw_c, Mapping)
     cs: Mapping[str, Any] = raw_c if usable else {}
 
-    active, act_pk = curve(cs, "tensor_active_pct")
-    act_unit = "tensor_active_pct" if active is not None else None
-    if active is None:
-        active, act_pk = curve(cs, "aic_mac_ratio")
-        act_unit = "aic_mac_ratio" if active is not None else None
-    vec, vec_pk = curve(cs, "aiv_vec_ratio")
+    active, act_pk, act_unit = _activity(cs, *MATRIX_ACTIVITY_PCT)
+    vec, vec_pk, vec_unit = _activity(cs, *VECTOR_ACTIVITY_PCT)
 
     eff, eff_pk = curve(cs, "effective_tensor_pct")
     eff_prov = "measured" if eff is not None else None
@@ -170,13 +160,8 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
             win, dur = [s0, s1], s1 - s0
 
     phases = [p for p in as_seq(g.get("phases")) if isinstance(p, Mapping)]
-    raw_groups = as_seq(g.get("groups"))
-    groups = [x for x in raw_groups if isinstance(x, Mapping)]
-    gw_w, gw_m, gw_complete = _group_wait(groups, total_groups=len(raw_groups))
-    pw = _phase_share(phases, groups, lambda p: p.get("waiting") is True)
-    cshare = _phase_share(
-        phases, groups, lambda p: p.get("category") == "compute" and p.get("waiting") is not True
-    )
+    groups = [x for x in as_seq(g.get("groups")) if isinstance(x, Mapping)]
+    cshare, gw_w, gw_m, pw = _warp_shares(g, phases, groups)
     aw, adepth = _async_sig(g.get("async"))
     wait_pct = max((v for v in (gw_w, pw, aw) if v is not None), default=None)
 
@@ -200,75 +185,95 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
     return {
         "gpu": gpu_id, "dur": dur, "win": win, "active": active, "act_pk": act_pk,
         "act_unit": act_unit, "vec": vec, "vec_pk": vec_pk, "eff": eff, "eff_pk": eff_pk,
-        "eff_prov": eff_prov,
+        "eff_prov": eff_prov, "vec_unit": vec_unit,
         "peak_comp": max((v for v in (eff, vec) if v is not None), default=None),
         "peak_act": max((v for v in (active, vec) if v is not None), default=None),
         "sm_busy": sm_hw if sm_hw is not None else smed,
         "smin": smin, "smed": smed, "smax": smax, "bw": bw, "bw_pk": bw_pk, "ltx": ltx,
         "lrx": lrx, "clk": clk, "clk_pk": clk_pk, "cmax": cmax, "cmax_pk": cmax_pk,
         "cratio": cratio, "cdrop": ratio(clk, clk_pk), "gw_w": gw_w, "gw_m": gw_m, "pw": pw,
-        "cshare": cshare or 0.0, "aw": aw, "adepth": adepth, "wait_pct": wait_pct,
-        "wait_complete": gw_complete,
+        "cshare": cshare, "aw": aw, "adepth": adepth, "wait_pct": wait_pct,
+        "wait_complete": gw_w is not None,
+        "compute_ok": any(v is not None for v in (active, vec, eff)),
         "phases": phases, "groups": groups, "power": power, "hw_ok": hw_ok,
         "decoupled": hw.get("decoupled") is True, "same_exec": hw.get("same_execution"),
         "align": align,
     }
 
 
-def _group_wait(
-    groups: list[Mapping[str, Any]], *, total_groups: int | None = None
-) -> tuple[float | None, float | None, bool]:
-    expected = len(groups) if total_groups is None else total_groups
-    valid = [
-        (p, warps_count(x.get("warps")))
-        for x in groups
-        if (p := pct(x.get("waiting_pct"))) is not None
-    ]
-    if not valid:
-        return None, None, False
-    complete = expected > 0 and len(valid) == expected
-    mx = max(p for p, _ in valid)
-    if expected == 1:
-        return mx, mx, complete
-    tot = sum(w for _, w in valid) or 1
-    return sum(p * w for p, w in valid) / tot, mx, complete
+def _legacy_group_times(
+    phases: list[Mapping[str, Any]], groups: list[Mapping[str, Any]]
+) -> list[float] | None:
+    """Recover one consistent time per disjoint group from old per-phase scopes."""
+    scopes: dict[frozenset[int], float | None] = {}
+    seen: set[int] = set()
+    for group in groups:
+        lanes = _warp_lanes(group.get("warps"))
+        if not lanes or not lanes.isdisjoint(seen):
+            return None
+        seen.update(lanes)
+        scopes[lanes] = num(group.get("denominator_ns"))
+    for phase in phases:
+        lanes = _warp_lanes(phase.get("warps"))
+        duration = num(phase.get("denominator_ns"))
+        if not lanes or lanes not in scopes or duration is None or duration <= 0:
+            return None
+        if scopes[lanes] is not None and scopes[lanes] != duration:
+            return None
+        scopes[lanes] = duration
+    times = [v for v in scopes.values() if v is not None and v > 0]
+    return times if times and len(times) == len(groups) else None
 
 
-def _phase_share(
-    phases: list[Mapping[str, Any]],
-    groups: list[Mapping[str, Any]],
-    pred: Callable[[Mapping[str, Any]], bool],
-) -> float | None:
-    """Aggregate phase `self_pct` weighted by each phase's warp-lane share of the CTA."""
-    group_map = {
-        x["name"]: warps_count(x.get("warps"))
-        for x in groups
-        if isinstance(x.get("name"), str)
-    }
-    if groups:
-        tot_w = sum(warps_count(x.get("warps")) for x in groups)
+def _share(ns: float | None, total: float | None) -> float | None:
+    fraction = ratio(ns, total)
+    return pct(100 * fraction) if fraction is not None else None
+
+
+def _exclusive_ns(rows: list[Mapping[str, Any]]) -> float | None:
+    values = [num(p.get("exclusive_ns")) for p in rows]
+    if not values or any(v is None or v < 0 for v in values):
+        return None
+    return sum(v for v in values if v is not None)
+
+
+def _warp_shares(
+    gpu: Mapping[str, Any], phases: list[Mapping[str, Any]], groups: list[Mapping[str, Any]]
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Global compute, union wait, peak group wait and exclusive phase wait percentages."""
+    waits = [pct(row.get("waiting_pct")) for row in groups]
+    peak = max((v for v in waits if v is not None), default=None)
+    times = gpu.get("warp_time")
+    if "warp_time" in gpu:
+        # The decoder knows the actual segment set and unions nested and async waits.
+        # A missing measurement here must not be inferred from rounded legacy rows.
+        if not isinstance(times, Mapping):
+            return None, None, peak, None
+        total = num(times.get("total_ns"))
+        compute = _share(num(times.get("compute_exclusive_ns")), total)
+        wait = _share(num(times.get("waiting_union_ns")), total)
+        if wait is None:
+            return compute, None, peak, None
     else:
-        union: set[int] = set()
-        for p in phases:
-            if (ls := _warp_lanes(p.get("warps"))) is not None:
-                union.update(ls)
-        tot_w = len(union)
-    acc, seen = 0.0, False
-    for p in phases:
-        if not pred(p) or (sp := pct(p.get("self_pct"))) is None:
-            continue
-        seen = True
-        pw_spec = p.get("warps")
-        if isinstance(pw_spec, str) and pw_spec.strip() and tot_w > 0:
-            w = min(1.0, warps_count(pw_spec) / tot_w)
-        elif isinstance(p.get("group"), str) and p["group"] in group_map and tot_w > 0:
-            w = min(1.0, group_map[p["group"]] / tot_w)
-        elif p.get("denominator_scope") == "group" and len(groups) >= 2:
-            w = 1.0 / len(groups)
-        else:
-            w = 1.0
-        acc += sp * w
-    return min(100.0, acc) if seen else None
+        if (len(groups) != len(as_seq(gpu.get("groups")))
+                or len(phases) != len(as_seq(gpu.get("phases")))):
+            return None, None, peak, None
+        weights = _legacy_group_times(phases, groups)
+        if weights is None:
+            return None, peak if len(groups) == 1 else None, peak, None
+        total = num(sum(weights))
+        computing = [
+            p for p in phases if p.get("category") == "compute" and p.get("waiting") is not True
+        ]
+        compute = _share(_exclusive_ns(computing), total)
+        wait = None
+        if all(v is not None for v in waits):
+            waited = sum(
+                w * (v / 100) for w, v in zip(weights, waits, strict=True) if v is not None
+            )
+            wait = _share(waited, total)
+    phase_wait = _share(_exclusive_ns([p for p in phases if p.get("waiting") is True]), total)
+    return compute, wait, peak, phase_wait
 
 
 def _async_sig(ops: Any) -> tuple[float | None, float | None]:
@@ -349,6 +354,8 @@ def missing_signals(ms: list[dict[str, Any]]) -> list[str]:
     return [
         k for k, ok in (
             ("hardware_curves", any(m["hw_ok"] for m in ms)),
+            ("compute_activity", any(m["compute_ok"] for m in ms)),
+            ("compute_share_pct", any(m["cshare"] is not None for m in ms)),
             ("sm_clock_mhz", any(m["clk"] is not None for m in ms)),
             ("memory_bw_pct", any(m["bw"] is not None for m in ms)),
             ("effective_compute_pct", any(m["peak_comp"] is not None for m in ms)),

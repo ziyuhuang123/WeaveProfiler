@@ -42,6 +42,8 @@
 | NVIDIA H20、B200、B300（SM80–SM103） | CUDA C++、闭源 `.sass`（NVBit） | Nsight Systems（最高 200 kHz）+ NVML 板级功耗 |
 | AMD MI308X（`gfx942`） | HIP C++（`.hip`） | `rocprofv3` + 11 kHz DCS 动态硬件曲线（自动检测 `CAP_PERFMON`/`CAP_SYS_ADMIN`）+ `hwmon` 功耗 |
 | 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 的 CU 活跃度、Tensor/FP32、DRAM 读写计数器 + `ppu-smi` 功耗 |
+| 华为昇腾 910B3（`dav-c220`） | Ascend C（`.asc`） | `msprof` BIU Perf 默认 6 MHz（300 周期），采样缺失时以 3 MHz 重试一次。另采集 10 kHz `AIC_DAT_QOS` HBM 带宽、20 kHz AI Core 频率和 DCMI 板级功耗 |
+| 华为昇腾 910B1（`dav-c220`） | Ascend C（`.asc`） | `msprof` `PipeUtilization`（100 Hz）+ 10 kHz `AIC_DAT_QOS` HBM 带宽 + DCMI 板级功耗 |
 
 先运行 `weaveprof doctor` 检查设备和工具；对闭源 `.sass` 可先用 `weaveprof inspect` 离线提取控制流骨架与合法候选区。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐、绘图与签封；跨版本性能回归核验可运行 `weaveprof gate` 检查封签、探针对应关系与降频状态（输出 `pass` / `block` / `retest` / `inconclusive`）。无法核验插桩后二进制的运行不会生成已签封报告。
 
@@ -75,7 +77,7 @@
 
 > `NVIDIA Blackwell SM100 (152 SMs)` · `device_kernel — 195.2 µs` · 106,092 条事件 · 核开销 **`+7.62%`** · 0 溢出。**Panel B** 显示 144/152 个 SM 活跃（清晰露出 8 个空闲 SM 的白色空带）与 14 轮规则主循环波次；**Panel C**（SM 8 · CTA 8）完整呈现 8 条 Warp 的专业化分工（`mma`、`sched`、`main_load`、`idle`、`epilogue` 8-subtile 存储及绿色异步发射针与在途深度）；硬件汇总：**Tensor Active 峰值 85.0% / 均值 71.4%**、**DRAM 带宽峰值 60.0% / 均值 24.8%**、**SM 活跃均值 91.5%**。
 
-### 多卡 5 层钻取 & 跨厂商（AMD / PPU）真机实测
+### 多卡 5 层钻取 & 跨厂商（AMD / PPU / 昇腾）真机实测
 
 **示例 5：4× NVIDIA B300 SM103 MoE Sharded GEMM（5 面板严格自顶向下：全 4 卡偏斜 → 主卡 200.3 kHz 曲线 → 148 SM → 单 SM → 微秒放大）**
 
@@ -94,6 +96,20 @@
 ![T-Head ZW-M890P overview](docs/assets/example_ppu_zwm890p.png)
 
 > `T-Head ZW-M890P (ppu1.5 · 39 Physical SMs)` · `gemm_async — 4,287.1 µs` · 258,048 条事件 · 9.1 kHz 实采硬件曲线。硬件汇总：**Tensor Active 峰值 28.7% / 均值 26.1%**、**Active CU 均值 97.1%**、**DRAM 读峰值 19.0% / 均值 13.6%**、**板级功耗 220 W / 950 W**。
+
+**示例 8：华为昇腾 910B3 FP16 GEMM（3 MHz BIU Perf 矩阵核曲线 + 20 AIC / 40 AIV 分离架构全景）**
+
+![Huawei Ascend 910B3 3 MHz BIU Perf overview](docs/assets/example_ascend_910b3.png)
+
+> `Huawei Ascend 910B3 (dav-c220 · 60 Physical AI Cores: 20 AIC + 40 AIV)` · `catlass_peak_gemm_910b3 — 1,997.8 µs` · 34,856 条软件事件 · 核开销 **`+0.65%`** · 实测 **`280.4 TFLOPS`（95.1% 峰值）** · 5,999 点 3 MHz BIU Perf 硬件采样。**Panel A** 同轴呈现 3 MHz **AIC Cube 峰值 100.0% / 均值 95.0%**（清晰捕获 `0–150 µs` 初始预热爬坡阶段）、10 kHz **DRAM 带宽峰值 14.9% / 均值 11.6%**、20 kHz **AI Core 主频 1,800 MHz（100% Boost）**与 DCMI **板级功耗 93 W**；**Panel B** 直观展示 20 个 `AIC` 满载而 40 个 `AIV` 空闲的分离架构特征，**Panel C–D**（`AI Core 17 · Block 17`，`994.4–1035.5 µs` 局部放大）精确解析 `k_stage_issue` 与 `fixpipe_store_issue` 稳态节拍。
+
+**示例 9 · 昇腾 910B3 上的 4K FlashAttention（FP16 因果 GQA）**
+
+![昇腾 910B3 上的 FlashAttention 全景图，展示 20 个 AIC 与 40 个 AIV 的协作](docs/assets/example_ascend_910b3_flash_attention_4k.png)
+
+> `catlass_flash_attn_fp16` 处理一条 4,096 token 的序列，使用 32 个查询头、8 个 KV 头，头维度为 128。一次调用记录了 40,960 个软件区间和 8,035 个 AIV 硬件采样点。BIU 每 300 个周期采样一次，在 1,800 MHz 下标称 **6 MHz**。独立计时测得 kernel 插桩开销为 **6.71%**，插桩前后输出逐位一致。
+
+**怎么看尾部的空白？** [放大对照图](docs/assets/example_ascend_910b3_flash_attention_tail.png)中的早期录制在 253 个连续零值之后还有 207.375 µs 缺少 AIV 采样。改用单次调用录制并按设备时钟对齐后，最后一个采样点距软件窗口结束约 **0.157 µs**。两次录制的时间轴分别从各自的首个软件入口开始。缺样区间无法用来判断向量核是否空闲。
 
 **30 秒读懂 4 个面板：**
 - **Panel A（顶部硬件曲线 + 底部汇总卡片）**：同一时间窗口内，显卡到底忙不忙（Tensor 计算、HBM/DRAM 显存带宽、活跃 SM 占比，多卡含 NVLink TX/RX；多卡默认仅采主卡 GPU 0 满频曲线），底部硬件汇总卡片直接给出峰值与均值。

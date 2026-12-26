@@ -185,6 +185,7 @@ def _build_warp_rows(
     row_offset: int = 0,
     cta_prefix: str | None = None,
     active_rows: set[int] | None = None,
+    lane_names: Sequence[str] = (),
 ) -> tuple[list[str], list[str], set[int], list[str]]:
     """Shared warp-row / unobserved / role-summary builder for Panels C & D."""
     n = timeline.warps_per_cta
@@ -200,7 +201,11 @@ def _build_warp_rows(
     for w in range(n):
         r_idx = row_offset + w
         role = roles.get(w, "")
-        rows_out.append(_format_warp_row(w, role, cta_prefix=cta_prefix))
+        if lane_names and w < len(lane_names):
+            head = f"{cta_prefix} · {lane_names[w]}" if cta_prefix else lane_names[w]
+            rows_out.append(f"{head} · {role}" if role else head)
+        else:
+            rows_out.append(_format_warp_row(w, role, cta_prefix=cta_prefix))
         row_roles_out.append(role)
         exp_idle = w in explicit and _is_explicit_idle(explicit[w])
         if not exp_idle and (

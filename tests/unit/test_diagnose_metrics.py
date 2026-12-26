@@ -73,11 +73,13 @@ def test_extract_cross_vendor_and_rejection_guards():
 
 
 def test_group_weighted_compute_share_and_missing_waits():
-    # Two equally sized warp groups each reporting 30% compute -> 30%, NOT 60%
+    # Distinct group durations with the same compute share give the same global share.
     groups = [{"name": "g0", "warps": "0-3"}, {"name": "g1", "warps": "4-7"}]
     phases = [
-        {"name": "c0", "category": "compute", "warps": "0-3", "self_pct": 30.0},
-        {"name": "c1", "category": "compute", "warps": "4-7", "self_pct": 30.0},
+        {"name": "c0", "category": "compute", "warps": "0-3",
+         "exclusive_ns": 30, "denominator_ns": 100, "self_pct": 30.0},
+        {"name": "c1", "category": "compute", "warps": "4-7",
+         "exclusive_ns": 60, "denominator_ns": 200, "self_pct": 30.0},
     ]
     m = dm.extract_gpu(_gpu(groups=groups, phases=phases), {})
     assert m["cshare"] == 30.0
@@ -90,7 +92,7 @@ def test_group_weighted_compute_share_and_missing_waits():
     partial_groups = [{"name": "g0", "warps": "0-3", "waiting_pct": 0.0},
                       {"name": "g1", "warps": "4-7"}]
     mp = dm.extract_gpu(_gpu(groups=partial_groups, phases=phases), {})
-    assert mp["gw_w"] == 0.0 and mp["wait_complete"] is False
+    assert mp["gw_w"] is None and mp["wait_complete"] is False
     assert "waiting_pct" in dm.missing_signals([mp])
 
     malformed_groups = [{"name": "g0", "warps": "0-3", "waiting_pct": 0.0}, None]
@@ -103,7 +105,7 @@ def test_group_weighted_compute_share_and_missing_waits():
     m_uni = dm.extract_gpu(
         _gpu(groups=[], phases=[{"name": "c", "warps": "²", "self_pct": 10}]), {}
     )
-    assert m_uni["cshare"] == 0.0
+    assert m_uni["cshare"] is None
 
 
 def test_confidence_isolation_spread_and_malformed_nested_inputs():

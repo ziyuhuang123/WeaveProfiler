@@ -52,7 +52,8 @@ ACCESS_NOTE = (
 def doctor() -> dict[str, Any]:
     """Collect objective environment facts. Never runs sudo or modifies files."""
     detection = backends.detect()
-    by_role = {tool.role: tool for tool in backends.tools()}
+    vendor_name = detection.platform.vendor if detection.platform else None
+    by_role = {tool.role: tool for tool in backends.tools(vendor_name)}
     return {
         "schema": SCHEMA,
         "host": socket.gethostname(),
@@ -100,7 +101,10 @@ def _device(detection: Detection) -> dict[str, Any]:
         "compute_units": detection.platform.compute_units if detection.platform else None,
         "why": detection.why,
         "known": list(detection.known),
-        "gpus": [gpu.model_dump() for gpu in detection.gpus],
+        "gpus": [
+            {k: v for k, v in gpu.model_dump().items() if k != "processes_why" or v is not None}
+            for gpu in detection.gpus
+        ],
     }
 
 

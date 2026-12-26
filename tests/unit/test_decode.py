@@ -323,6 +323,9 @@ def test_a_region_inside_another_knows_its_parent():
 def test_summary_of_regions_groups_and_waits():
     t = decode.timeline_of(two_warps(), 2, PLAN)
     s = decode.summarize(t, PLAN, PROBE, None)
+    assert s["warp_time"] == {
+        "total_ns": 400.0, "compute_exclusive_ns": None, "waiting_union_ns": 58.0
+    }
     assert s["kernel_window_us"] == [0.0, 0.2]
     groups = {g["name"]: g for g in s["groups"]}
     assert groups["producer"]["warps"] == "0" and groups["producer"]["covered_pct"] == 40.0
@@ -338,6 +341,19 @@ def test_summary_of_regions_groups_and_waits():
     (consumer_waits,) = op["consumers"]
     assert consumer_waits["waits"] == 2 and consumer_waits["unpaired"] == 0
     assert consumer_waits["exposed_wait"]["mean_us"] == 0.013  # (18 + 8) ns / 2
+
+
+def test_warp_time_uses_disjoint_warps_and_exclusive_compute():
+    probe = PROBE.model_copy(update={
+        "regions": [r.model_copy(update={"category": "compute"}) for r in PROBE.regions]
+    })
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    totals = decode.summarize(t, PLAN, probe, None)["warp_time"]
+    # Two disjoint 200 ns lanes each do 80 ns of exclusive compute. A nested 50 ns
+    # wait contains an 18 ns async wait. Only the other 8 ns extends the union.
+    assert totals == {"total_ns": 400.0, "compute_exclusive_ns": 160.0, "waiting_union_ns": 58.0}
+    idle = decode.timeline_of(idle_beside_busy(), 2, PLAN)
+    assert decode.summarize(idle, PLAN, PROBE, None)["warp_time"]["waiting_union_ns"] is None
 
 
 def test_a_begin_without_its_end_is_counted_not_paired():
@@ -780,6 +796,39 @@ def test_the_launchs_shared_memory_is_carried_only_when_a_warp_opened():
 # --- hardware curves on the records' axis (PR 14) ------------------------------------
 
 HW = np.dtype([("time", "<i8"), ("tensor_active_pct", "<f8"), ("sm_active_pct", "<f8")])
+
+
+def test_interleaved_curves_have_their_own_cadence():
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    samples = np.zeros(20, HW)
+    samples["time"] = np.arange(20) * 10
+    samples["tensor_active_pct"][1::2] = np.nan
+    samples["sm_active_pct"][::2] = np.nan
+    _, block = decode.align_hardware(t, (0, 200), samples, "test")
+    assert block["merged_row_frequency_hz"] == 100_000_000
+    assert block["observed_kernel_frequency_hz"] == 50_000_000
+    samples["sm_active_pct"][3::4] = np.nan
+    _, block = decode.align_hardware(t, (0, 200), samples, "test")
+    assert block["observed_kernel_frequency_hz"] is None
+    assert block["curve_sampling"]["sm_active_pct"]["rate_hz"] == 25_000_000
+    _, block = decode.align_hardware(
+        t, (0, 200), samples, "test", reference_columns={"sm_active_pct"}
+    )
+    assert block["observed_kernel_frequency_hz"] == 50_000_000
+
+
+def test_boundary_windows_excluded_from_region_and_kernel_means():
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    samples = np.array([(25, 90., -5, 55), (45, 10., 35, 55)], dtype=[
+        ("time", "i8"), ("busy", "f8"),
+        ("counter_window_begin_ns", "i8"), ("counter_window_end_ns", "i8"),
+    ])
+    for subset, expected in [(samples, 10.), (samples[:1], None)]:
+        aligned, block = decode.align_hardware(t, (0, 200), subset, "test")
+        assert np.asarray(aligned)["busy"][0] == 90.
+        assert block["curves"]["busy"]["mean"] == expected
+        phase = decode.summarize(t, PLAN, PROBE, None, aligned)["phases"][0]
+        assert phase["hardware"]["busy"] == expected
 
 
 def test_hardware_samples_are_moved_onto_the_records_axis_within_the_kernel():
