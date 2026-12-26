@@ -738,6 +738,8 @@ def test_overhead_fails_only_when_beyond_the_limit_against_both_original_runs(tm
     result = checks.overhead(evidence(tmp_path, times=times))
     assert result.passed
     assert result.summary["by_gpu"]["0"]["against_each_run_pct"] == [13.0, 8.13]
+    assert "pooled median" in result.summary["near_limit_warning"]
+    assert "+13.00%, +8.13%" in result.summary["near_limit_warning"]
 
 
 def test_an_original_that_drifts_beyond_half_the_limit_is_not_judged(tmp_path):
