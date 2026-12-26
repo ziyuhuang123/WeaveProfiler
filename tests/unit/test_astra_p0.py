@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import replace as dc_replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -818,6 +819,55 @@ def test_two_gpus_sharing_one_pid_never_both_claim_the_same_trace_device(tmp_pat
     )
     assert problems
     assert out[0][0]["0"].kernel_ns is None and out[0][0]["1"].kernel_ns is None
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_single_marked_call_requires_the_recorded_number_of_launches(count):
+    base = [(2000, 4000), (12000, 14000)]
+    windows = {1: base[1:], 2: base, 3: [(500, 1500), *base]}[count]
+    rows = np.array([(42, 0, start, end, 0) for start, end in windows], dtype=_KERNEL_ROWS)
+    data = CaptureData("trace", None, rows, ("k",), ("k",), None)
+    timeline = SimpleNamespace(warps=np.array([(2,)], dtype=[("launches", "i8")]))
+    for i, expected in enumerate(base):
+        probe = SimpleNamespace(launch=i)
+        win = pipeline._recorded_window(data, "k", 42, probe, timeline, 1, 0, 0)
+        assert win == (expected if count == 2 else None)
+    # Legacy timelines without launch counters can still select a non-overlapping ordinal.
+    assert pipeline._recorded_window(
+        data, "k", 42, SimpleNamespace(launch=0), None, 1, 0, 0
+    ) == windows[0]
+
+
+def test_concurrent_windows_cannot_be_attributed_by_start_order_alone():
+    rows = np.array([(42, 0, 0, 300, 0), (42, 0, 200, 500, 0)], dtype=_KERNEL_ROWS)
+    data = CaptureData("trace", None, rows, ("k",), ("k",), None)
+    for i in (0, 1):
+        assert pipeline._recorded_window(
+            data, "k", 42, SimpleNamespace(launch=i), None, 1, 0, 0
+        ) is None
+
+
+def test_coincident_dispatches_are_distinguished_only_by_a_proven_device():
+    ids = np.array([(42, 0, 100, 400, 7, 8), (42, 1, 100, 400, 9, 10)], dtype=[
+        ("pid", "i8"), ("device", "i8"), ("start", "i8"), ("end", "i8"),
+        ("dispatch_id", "i8"), ("correlation_id", "i8"),
+    ])
+    data = SimpleNamespace(dispatch_ids=ids)
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=0) == (7, 8)
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=1) == (9, 10)
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=2) is None
+    assert pipeline._dispatch_identity(data, 42, (100, 400)) is None
+    data.dispatch_ids = ids[["pid", "start", "end", "dispatch_id", "correlation_id"]]
+    assert pipeline._dispatch_identity(data, 42, (100, 400), device=1) is None
+
+
+def test_window_assessment_requires_one_exact_match():
+    rows = [(42, 1, 2, None), (8, 3, 4, None)]
+    hw = SimpleNamespace(metadata={"window_quality": {0: rows}})
+    assert pipeline._window_quality_error(hw, 0, 42, (1, 2)) is None
+    assert "got 0" in pipeline._window_quality_error(hw, 0, 42, (3, 4))
+    rows.append(rows[0])
+    assert "got 2" in pipeline._window_quality_error(hw, 0, 42, (1, 2))
 
 
 def test_recorded_windows_refuse_a_device_two_gpus_would_share(tmp_path):
