@@ -11,6 +11,7 @@ import pytest
 
 from weaveprof import backends as platforms
 from weaveprof.backends.amd import backend as amd
+from weaveprof.engine import capture
 from weaveprof.engine.formats.feedback import Rejected
 
 CARD1 = {
@@ -598,6 +599,28 @@ def _two_cards():
     ]
 
 
+def test_power_sampling_covers_visible_cards_unless_explicitly_pinned(monkeypatch, tmp_path):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    monkeypatch.setattr(amd, "_hwmon_path", lambda card: (tmp_path / "power1_input", None))
+    monkeypatch.delenv(amd.HW_DEVICES_ENV, raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    vendor = amd.Amd()
+    first, second = [card["uuid"] for card in _two_cards()]
+
+    def targets(env, *, wide=False):
+        return set(vendor.power_sampler(vendor.power_scope(env, wide=wide))._targets)
+
+    assert vendor.hardware_devices({}) == [(0, first)]
+    assert targets({}) == {first, second}
+    assert targets({"HIP_VISIBLE_DEVICES": "1,0"}) == {first, second}
+    assert targets({"HIP_VISIBLE_DEVICES": "1,0", amd.HW_DEVICES_ENV: "first"}) == {second}
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert targets({amd.HW_DEVICES_ENV: "all"}) == {second}
+    assert targets({"HIP_VISIBLE_DEVICES": "0"}) == {first}
+    assert targets({"HIP_VISIBLE_DEVICES": ""}) == set()
+    assert targets({}, wide=True) == {first, second}
+
+
 def _write_trace(root: Path, agents: list[str], pid: int = 123):
     out = root / "host" / str(pid)
     out.mkdir(parents=True, exist_ok=True)
@@ -611,6 +634,65 @@ def _write_trace(root: Path, agents: list[str], pid: int = 123):
             f'{ts},{ts + 500},0,0,4,4,16,64,1,1,256,1,1\n'
         )
     (out / f"{pid}_kernel_trace.csv").write_text(TRACE_HEADER + "".join(rows))
+
+
+def test_dispatch_identity_tracks_the_sorted_trace_and_runtime_device(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    _write_trace(tmp_path, ["Agent 2", "Agent 3"])
+    path = next(tmp_path.rglob("*_kernel_trace.csv"))
+    header, first, second = path.read_text().splitlines(keepends=True)
+    path.write_text(header + second + first)
+    data = amd.Amd().read(tmp_path, _mi308x(), "1,0")
+    assert data.dispatch_ids["device"].tolist() == [1, 0]
+    for field in ("pid", "device", "start", "end"):
+        assert np.array_equal(data.dispatch_ids[field], data.kernels[field])
+    assert data.dispatch_ids["dispatch_id"].tolist() == [1, 2]
+
+
+def test_trace_only_without_a_visibility_list_matches_the_runtime_window(tmp_path, monkeypatch):
+    monkeypatch.setattr(amd, "_smi_cards", lambda: _two_cards()[:1])
+    _write_trace(tmp_path, ["Agent 2", "Agent 99"])
+    data = amd.Amd().read(tmp_path, _mi308x(), None, devices=())
+    assert data.hardware is None
+    assert data.kernels["device"].tolist() == [0, -1]
+    assert capture.profiled_windows(data, data.mangled[0], 123, device=0) == [
+        (5_000_000_000_000_000, 5_000_000_000_000_500)
+    ]
+
+
+@pytest.mark.parametrize(("visible", "expected"), [
+    (None, [0, 1]),
+    ("1,0", [1, 0]),
+    ("GPU-56a24e,0x9df375", [1, 0]),
+    ("1,0x9df375", [1, 0]),
+    ("", [-1, -1]),
+])
+def test_trace_ordinals_are_independent_of_the_hardware_subset(
+    tmp_path, monkeypatch, visible, expected
+):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    _write_trace(tmp_path, ["Agent 2", "Agent 3"])
+    vendor = amd.Amd()
+    sampled = vendor.hardware_devices({vendor.devices_variable: visible} if visible is not None else {})
+    for devices in ((), sampled):
+        data = vendor.read(tmp_path, _mi308x(), visible, devices)
+        assert data.kernels["device"].tolist() == expected
+
+
+def test_trace_does_not_guess_an_unknown_hidden_or_ambiguous_agent(tmp_path, monkeypatch):
+    cards = _two_cards()
+    cards[0]["node"] = 0
+    monkeypatch.setattr(amd, "_smi_cards", lambda: cards)
+    _write_trace(tmp_path, ["Agent 0", "", "Agent -0", "Agent 3", "Agent 99"])
+    vendor = amd.Amd()
+    sampled = [(1, cards[1]["uuid"])]
+    assert vendor.read(tmp_path, _mi308x(), "0", sampled).kernels["device"].tolist() == [
+        0, -1, -1, -1, -1
+    ]
+    for visible in ("1,1", "GPU-", "unknown"):
+        assert (vendor.read(tmp_path, _mi308x(), visible, sampled).kernels["device"] == -1).all()
+    cards[1]["node"] = 0
+    assert (vendor.read(tmp_path, _mi308x(), None, sampled).kernels["device"] == -1).all()
 
 
 def test_kernel_pid_is_the_filename_pid_and_unknown_agents_are_isolated(tmp_path, monkeypatch):
@@ -795,6 +877,48 @@ def test_frequency_override_reaches_the_dcs_poll_interval(tmp_path, monkeypatch)
         freq_override_hz=40000, output_dir=tmp_path,
     )
     assert "--pmc" not in cmd and env[amd.TOOL_LIB_ENV].endswith("libwp_rocm_dcs-abc.so")
+
+
+@pytest.mark.parametrize(("scope", "configured", "override", "requested"), [
+    ("first", "5000", None, 5000),
+    ("first", "", None, 11000),
+    ("all", "invalid", None, 5500),
+    ("all", "7000", None, 7000),
+    ("all", "7000", 40000, 40000),
+])
+def test_dcs_launch_metadata_uses_the_same_requested_frequency_as_the_plan(
+    tmp_path, monkeypatch, scope, configured, override, requested
+):
+    monkeypatch.setattr(amd, "_smi_cards", _two_cards)
+    monkeypatch.setattr(amd, "_find_rocprof", lambda: "mock-rocprof")
+    monkeypatch.setattr(amd, "_dcs_library", lambda: "mock-dcs")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1,0")
+    monkeypatch.setenv(amd.HW_DEVICES_ENV, scope)
+    monkeypatch.setenv(amd.HW_FREQ_ENV, configured)
+    monkeypatch.setenv("WEAVEPROF_COLLECTOR_ROOT", str(tmp_path))
+    raw = tmp_path / "raw"
+
+    def stop_before_exec(program, args, env):
+        assert int(env["WP_DCS_INTERVAL_US"]) == 1_000_000 // requested
+        assert len(env["WP_DCS_PCI"].split(",")) == (2 if scope == "all" else 1)
+        raise RuntimeError("stop before exec")
+
+    monkeypatch.setattr(capture.os, "execvpe", stop_before_exec)
+    with pytest.raises(RuntimeError, match="stop before exec"):
+        capture.launch(_mi308x(), amd.HardwareMode.DIRECT, False, raw, ["dummy"], override)
+    launch = json.loads((raw / capture.LAUNCH_FILE).read_text())
+    assert launch["frequency_hz"] == launch["capture_plan"]["freq_hz"] == requested
+    assert launch["capture_plan"]["configured_interval_ns"] == (1_000_000 // requested) * 1000
+
+
+def test_dcs_budget_respects_the_secondary_floor_and_the_primary_cap():
+    vendor, platform = amd.Amd(), _mi308x()
+    devices = [(i, str(i)) for i in range(4)]
+    env = {amd.HW_DEVICES_ENV: "all"}
+    assert vendor.effective_frequency_hz(platform, (), env) is None
+    assert vendor.effective_frequency_hz(platform, devices, env) == 5000
+    slow = platform.model_copy(update={"metric_frequency_hz": 4000})
+    assert vendor.effective_frequency_hz(slow, devices, env) == 4000
 
 
 def test_per_dispatch_aggregates_carry_their_exact_dispatch_identity():
