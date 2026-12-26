@@ -242,16 +242,15 @@ def _group_rows(facts: _Facts) -> list[dict]:
         in_group = np.isin(table["segment"], segments)
         length = table["end"] - table["start"]
         covered = length[top & in_group].sum()
-        mine_waiting = [x[np.isin(x["segment"], segments)] for x in spans]
-        waited = _union_length(np.concatenate(mine_waiting)) if spans else 0.0
-        any_wait = any(len(x) for x in mine_waiting)
+        joined = np.concatenate([x[np.isin(x["segment"], segments)] for x in spans])
+        waited = _union_length(joined)
+        any_wait = bool(len(joined))
         # When one of these fires nothing writes summary.json, so the message is all
         # the next reader gets: it carries what they would otherwise have to derive
         # from the file that was never written -- how many warps the whole is summed
         # over, and how long the parts are on their own.
         here = f"{name}, {_many(int(mine.sum()), 'warp')}"
         if any_wait:
-            joined = np.concatenate(mine_waiting)
             apart = float(np.maximum(0.0, joined["end"] - joined["start"]).sum())
             waiting_here = f"{here}, {_many(len(joined), 'waiting interval')}"
             # A union is never longer than what went into it, and each warp's waiting
@@ -286,10 +285,26 @@ def _group_rows(facts: _Facts) -> list[dict]:
                 "warps": _warp_list(warps),
                 "ctas": int(len(np.unique(t.warps["cta"][mine]))),
                 "covered_pct": _pct(covered, total),
+                "denominator_ns": float(total),
+                "waiting_union_ns": waited if any_wait else None,
                 "waiting_pct": _pct(waited, total) if any_wait else None,
             }
         )
     return rows
+
+
+def _warp_totals(facts: _Facts, phases: list[dict], groups: list[dict]) -> dict:
+    """Combine additive durations. Each warp belongs to exactly one group."""
+    compute = [
+        row["exclusive_ns"] for row in phases
+        if row["category"] == "compute" and not row["waiting"] and row["count"]
+    ]
+    waits = [g["waiting_union_ns"] for g in groups if g["waiting_union_ns"] is not None]
+    return {
+        "total_ns": float(facts.warp_time.sum()),
+        "compute_exclusive_ns": round(sum(compute), 3) if compute else None,
+        "waiting_union_ns": round(float(sum(waits)), 3) if waits else None,
+    }
 
 
 def _pct(part: float, whole: float) -> float | None:
