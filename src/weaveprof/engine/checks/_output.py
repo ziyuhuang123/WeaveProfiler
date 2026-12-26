@@ -96,64 +96,15 @@ def _evaluate_output(
 ) -> _Found:
     tolerance = evidence.tolerance
     mode = {"mode": "tolerance" if tolerance else "bitwise"}
-    problems = _absent(evidence, Check.OUTPUT) + _too_few(evidence)
-    if not evidence.original[0] and not problems:
-        problems.append(
-            _problem(
-                Check.OUTPUT,
-                "no GPU processes recorded outputs in any run",
-                Action.NONE,
-                "user",
-                measured={"gpus": []},
-            )
-        )
-    if recorded is not None and evidence.original[0]:
-        orig_gpus = set(evidence.original[0])
-        for gpu, msg in [
-            *((g, f"run 6 has no process for GPU {g}") for g in sorted(orig_gpus - set(recorded))),
-            *(
-                (g, f"run 6 has unexpected process for GPU {g}")
-                for g in sorted(set(recorded) - orig_gpus)
-            ),
-        ]:
-            problems.append(
-                _problem(Check.OUTPUT, msg, Action.NONE, "user", measured={"gpu": gpu, "run": 6})
-            )
-    non_finite_tol = tolerance is not None and not (
-        math.isfinite(tolerance.rtol) and math.isfinite(tolerance.atol)
-    )
-    if non_finite_tol:
-        problems.append(
-            _problem(
-                Check.OUTPUT,
-                "declared tolerance must have finite non-negative rtol and atol",
-                Action.DECLARE_TOLERANCE,
-                "user",
-                where="run.json:/tolerance",
-                measured=_tolerance_summary(tolerance),
-            )
-        )
+    problems, non_finite_tol = _early_output_problems(evidence, recorded)
     if problems:
-        unknown: dict[str, Any] = {
-            "orig_repeat_identical": None,
-            "orig_rerun_identical": None,
-        }
-        if tolerance is not None:
-            unknown["orig_repeat_within_tolerance"] = None
-            unknown["orig_rerun_within_tolerance"] = None
-            unknown["tolerance"] = _tolerance_summary(tolerance)
-        unknown["orig_vs_orig"] = None
-        unknown["inst_vs_orig"] = None
-        unknown["recorded_call_verified"] = False
-        unknown["verified_tensors"] = []
-        unknown["degenerate_outputs"] = []
         then = (
             "Stop and show the user the problems marked who: user. Set finite non-negative "
             "values for `rtol` and `atol` in run.json:/tolerance."
             if non_finite_tol and len(problems) == 1
             else _ENDED_EARLY
         )
-        return mode | unknown, problems, then
+        return mode | _unknown_summary(tolerance), problems, then
     repeat_identical = rerun_identical = True
     repeat_within_tol = rerun_within_tol = True
     orig_stats = _Stats()
@@ -325,56 +276,14 @@ def _evaluate_output(
         expected_rec_call = recorded_call if recorded_call is not None else a_calls[0]
         rec_target: dict[int, dict[str, _Saved]] | None = None
         if rec_saved is not None:
-            orig_has_rec_call = expected_rec_call in a
-            if not orig_has_rec_call:
-                recorded_ok = False
-                problems.append(
-                    _problem(
-                        Check.OUTPUT,
-                        f"original runs 1 and 5 did not save outputs for planned recorded call "
-                        f"{expected_rec_call} on GPU {gpu} (saved calls {a_calls})",
-                        Action.NONE,
-                        "user",
-                        measured={
-                            "gpu": gpu,
-                            "run": 6,
-                            "expected_call": expected_rec_call,
-                            "orig_calls": a_calls,
-                            "actual_calls": sorted(rec_saved),
-                        },
-                    )
-                )
-            if expected_rec_call not in rec_saved:
-                recorded_ok = False
-                problems.append(
-                    _problem(
-                        Check.OUTPUT,
-                        f"recorded run 6 did not save outputs for call {expected_rec_call} "
-                        f"on GPU {gpu}",
-                        Action.NONE,
-                        "user",
-                        measured={
-                            "gpu": gpu,
-                            "run": 6,
-                            "expected_call": expected_rec_call,
-                            "actual_calls": sorted(rec_saved),
-                        },
-                    )
-                )
-            elif orig_has_rec_call:
-                recorded_checked_gpus += 1
-            if (
-                extra_p := _extra_calls_problem(
-                    gpu, 6, "recorded", [expected_rec_call], rec_saved
-                )
-            ):
-                recorded_ok = False
-                problems.append(extra_p)
-            rec_target = (
-                {expected_rec_call: rec_saved[expected_rec_call]}
-                if orig_has_rec_call and expected_rec_call in rec_saved
-                else {}
+            call_problems, rec_target, call_ok = _validate_planned_call(
+                gpu, expected_rec_call, a, a_calls, rec_saved
             )
+            problems.extend(call_problems)
+            if not call_ok:
+                recorded_ok = False
+            if rec_target:
+                recorded_checked_gpus += 1
         early, late = a_calls[0], a_calls[1]
         key_problems, keys_repeat_ok, keys_rerun_ok, keys_rec_ok = _validate_gpu_keys(
             gpu, a, b, a_calls, inst_saved_runs, rec_target
@@ -610,6 +519,69 @@ def _evaluate_output(
 _ENDED_EARLY = "A run ended early or lost a GPU: read that run's run.log before calling again."
 
 
+def _early_output_problems(evidence: Evidence, recorded: Run | None) -> tuple[list, bool]:
+    """Rejections decided before any saved output is read: a run that never produced one, a
+    GPU run 6 does not cover, or a declared tolerance that cannot be applied. The boolean
+    reports the last case, which the stopping advice has to name."""
+    problems = _absent(evidence, Check.OUTPUT) + _too_few(evidence)
+    if not evidence.original[0] and not problems:
+        problems.append(
+            _problem(
+                Check.OUTPUT,
+                "no GPU processes recorded outputs in any run",
+                Action.NONE,
+                "user",
+                measured={"gpus": []},
+            )
+        )
+    if recorded is not None and evidence.original[0]:
+        orig_gpus = set(evidence.original[0])
+        for gpu, msg in [
+            *((g, f"run 6 has no process for GPU {g}") for g in sorted(orig_gpus - set(recorded))),
+            *(
+                (g, f"run 6 has unexpected process for GPU {g}")
+                for g in sorted(set(recorded) - orig_gpus)
+            ),
+        ]:
+            problems.append(
+                _problem(Check.OUTPUT, msg, Action.NONE, "user", measured={"gpu": gpu, "run": 6})
+            )
+    tolerance = evidence.tolerance
+    non_finite_tol = tolerance is not None and not (
+        math.isfinite(tolerance.rtol) and math.isfinite(tolerance.atol)
+    )
+    if non_finite_tol:
+        problems.append(
+            _problem(
+                Check.OUTPUT,
+                "declared tolerance must have finite non-negative rtol and atol",
+                Action.DECLARE_TOLERANCE,
+                "user",
+                where="run.json:/tolerance",
+                measured=_tolerance_summary(tolerance),
+            )
+        )
+    return problems, non_finite_tol
+
+
+def _unknown_summary(tolerance: Tolerance | None) -> dict[str, Any]:
+    """Verdicts for a run rejected before any output was compared: every one is unknown."""
+    unknown: dict[str, Any] = {
+        "orig_repeat_identical": None,
+        "orig_rerun_identical": None,
+    }
+    if tolerance is not None:
+        unknown["orig_repeat_within_tolerance"] = None
+        unknown["orig_rerun_within_tolerance"] = None
+        unknown["tolerance"] = _tolerance_summary(tolerance)
+    unknown["orig_vs_orig"] = None
+    unknown["inst_vs_orig"] = None
+    unknown["recorded_call_verified"] = False
+    unknown["verified_tensors"] = []
+    unknown["degenerate_outputs"] = []
+    return unknown
+
+
 def _unusable_output_problem(
     gpu: str, run_number: int, call: int, name: str, one: _Saved, why: str, **extra: Any
 ):
@@ -793,6 +765,62 @@ def _extra_calls_problem(
             "extra_calls": extra_calls,
         },
     )
+
+
+def _validate_planned_call(
+    gpu: str,
+    expected_call: int,
+    orig: Mapping[int, dict[str, _Saved]],
+    orig_calls: list[int],
+    rec_saved: Mapping[int, dict[str, _Saved]],
+) -> tuple[list, dict[int, dict[str, _Saved]], bool]:
+    """Run 6 has to save the planned call on a GPU whose two original runs saved it too, and
+    no other call. Returns the problems, the saved outputs that are worth comparing against
+    the original's, and whether the recorded call stayed verifiable."""
+    found: list = []
+    orig_has_call = expected_call in orig
+    if not orig_has_call:
+        found.append(
+            _problem(
+                Check.OUTPUT,
+                f"original runs 1 and 5 did not save outputs for planned recorded call "
+                f"{expected_call} on GPU {gpu} (saved calls {orig_calls})",
+                Action.NONE,
+                "user",
+                measured={
+                    "gpu": gpu,
+                    "run": 6,
+                    "expected_call": expected_call,
+                    "orig_calls": orig_calls,
+                    "actual_calls": sorted(rec_saved),
+                },
+            )
+        )
+    if expected_call not in rec_saved:
+        found.append(
+            _problem(
+                Check.OUTPUT,
+                f"recorded run 6 did not save outputs for call {expected_call} "
+                f"on GPU {gpu}",
+                Action.NONE,
+                "user",
+                measured={
+                    "gpu": gpu,
+                    "run": 6,
+                    "expected_call": expected_call,
+                    "actual_calls": sorted(rec_saved),
+                },
+            )
+        )
+    extra_p = _extra_calls_problem(gpu, 6, "recorded", [expected_call], rec_saved)
+    if extra_p is not None:
+        found.append(extra_p)
+    target = (
+        {expected_call: rec_saved[expected_call]}
+        if orig_has_call and expected_call in rec_saved
+        else {}
+    )
+    return found, target, orig_has_call and expected_call in rec_saved and extra_p is None
 
 
 def _mismatch_problem(
