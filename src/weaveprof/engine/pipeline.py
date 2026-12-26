@@ -1583,6 +1583,24 @@ def _export_calibration(
     return dict(card["offsets_ticks"]), card["uncertainty_ns"]
 
 
+def _recording_plan(
+    record_call: int, size: int, backend: str | None, traced: bool,
+) -> tuple[RunPlan, int, int | None]:
+    """Keep the collector marker range and the recorded call index together."""
+    record = RunPlan(
+        calls=record_call,
+        save_outputs=(record_call,),
+        record_call=record_call,
+        mark_calls=(max(1, record_call - 1), record_call) if traced else None,
+        buffer_bytes=size,
+        backend=backend,
+    )
+    if record.mark_calls is None:
+        return record, 1, None
+    first, last = record.mark_calls
+    return record, last - first + 1, record_call - first
+
+
 class _Call:
     """State for one profile call across its build, run, decode, check, and export steps."""
 
@@ -1631,18 +1649,7 @@ class _Call:
             )
         vendor = vendor_of(platform)
         backend = getattr(vendor, "runonce_backend", None)
-        traced, why = capture.available(platform, HardwareMode.OFF)
-        if traced and getattr(preflight, "runtime_injection", False):
-            traced = False
-            why = "runtime injection keeps device driver callbacks exclusive"
-        if not traced:
-            self.notices.append(f"no collector trace ({why}): overhead on the call basis")
-        hardware_why = None
-        if self.hardware != HardwareMode.OFF:
-            ok, why_not = capture.available(platform, self.hardware)
-            hardware_why = None if ok else f"not collected: {why_not}"
-            if ok:
-                self._timed_hardware = self.hardware
+        traced, hardware_why = self._capture_modes(platform, preflight)
         plan = inject.plan(probe, self.source)
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
@@ -1707,40 +1714,20 @@ class _Call:
         )
         self._keep_evidence("run4-inst", vendor, inst, run4[0], final, WARMUP + TIMED)
         run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
-        record = RunPlan(
-            calls=record_call,
-            save_outputs=(record_call,),
-            record_call=record_call,
-            mark_calls=(max(1, record_call - 1), record_call) if traced else None,
-            buffer_bytes=size,
-            backend=backend,
+        record, marked_calls, recorded_offset = _recording_plan(record_call, size, backend, traced)
+
+        def launch(name: str, sampling: HardwareMode, frequency: int | None):
+            options = self._inst_env(frontend, plan, inst, spec, final)
+            if frequency is not None:
+                options["freq_override_hz"] = frequency
+            return self._run(
+                inst, spec, record, name, platform, traced, original=False, mode=sampling,
+                **options,
+            )
+
+        run6, hardware_why = self._capture_recording(
+            launch, "run6-record", record_mode, why=hardware_why
         )
-        if record.mark_calls is not None:
-            marked_calls = record.mark_calls[1] - record.mark_calls[0] + 1
-            recorded_offset = (
-                record.record_call - record.mark_calls[0]
-                if record.record_call is not None
-                else None
-            )
-        else:
-            marked_calls, recorded_offset = 1, None
-        try:
-            run6 = self._run(
-                inst, spec, record, "run6-record", platform, traced, original=False,
-                mode=record_mode, **self._inst_env(frontend, plan, inst, spec, final),
-            )
-        except Rejected as failed:
-            if record_mode == HardwareMode.OFF:
-                raise
-            hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
-            self.hardware_measured = {k: v for p in failed.problems for k, v in p.measured.items()}
-            try:
-                run6 = self._run(
-                    inst, spec, record, "run6-record-again", platform, traced, original=False,
-                    **self._inst_env(frontend, plan, inst, spec, final),
-                )
-            except Rejected as retry_failed:
-                raise _fallback_failure("run6-record", failed, retry_failed) from retry_failed
         self._keep_evidence("run6-record", vendor, inst, run6[0], final, record_call)
         self._bind_runtime_evidence()
 
@@ -1806,33 +1793,9 @@ class _Call:
                 f"hardware sampling at {prev_hz} Hz missed the kernel window on one or more GPUs; "
                 f"retried once at {fallback_hz} Hz ({retry_missing[0]})"
             )
-            try:
-                run6 = self._run(
-                    inst,
-                    spec,
-                    record,
-                    "run6-record-lowfreq",
-                    platform,
-                    traced,
-                    original=False,
-                    mode=mode,
-                    freq_override_hz=fallback_hz,
-                    **self._inst_env(frontend, plan, inst, spec, final),
-                )
-            except Rejected as failed:
-                hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
-                self.hardware_measured = {
-                    k: v for p in failed.problems for k, v in p.measured.items()
-                }
-                try:
-                    run6 = self._run(
-                        inst, spec, record, "run6-record-again", platform, traced, original=False,
-                        **self._inst_env(frontend, plan, inst, spec, final),
-                    )
-                except Rejected as retry_failed:
-                    raise _fallback_failure(
-                        "run6-record-lowfreq", failed, retry_failed
-                    ) from retry_failed
+            run6, hardware_why = self._capture_recording(
+                launch, "run6-record-lowfreq", mode, frequency=fallback_hz
+            )
             if getattr(frontend, "runtime_injection", False):
                 self._keep_evidence("run6-record", vendor, inst, run6[0], final, record_call)
                 self._bind_runtime_evidence()
@@ -1868,49 +1831,24 @@ class _Call:
                     who="user",
                 )
             )
-        power_rows, power_summary, power_payload = self._power(
-            run6, self._power_box, timelines, kernel[1].name, probe,
-            marked_calls=marked_calls, recorded_offset=recorded_offset,
-            windows=recorded_windows,
-        )
-        power_rows, power_summary = _commit_power_artifact(
-            self.artifacts, timelines, power_rows, power_summary, power_payload
-        )
         if decoupled:
             hardware_rows, power_rows, power_summary, power_payload = self._decoupled_hardware(
                 spec, platform, orig, run1, run6, final, timelines, kernel[1].name, probe,
                 traced=traced, marked_calls=marked_calls, recorded_offset=recorded_offset,
                 mode=mode, recorded_windows=recorded_windows,
             )
-            power_rows, power_summary = _commit_power_artifact(
-                self.artifacts, timelines, power_rows, power_summary, power_payload
+        else:
+            power_rows, power_summary, power_payload = self._power(
+                run6, self._power_box, timelines, kernel[1].name, probe,
+                marked_calls=marked_calls, recorded_offset=recorded_offset,
+                windows=recorded_windows,
             )
-        # Requested curves are blocking evidence. The renderer owns renderability, but
-        # checks owns the gate: pass its predicates in rather than importing export there.
-        requested_problems = [
-            *checks.hardware_gate(
-                self.hardware,
-                hardware_rows,
-                renderable=lambda aligned, _block: figure.has_panel_a_curves(aligned, platform),
-                expected=tuple(timelines.keys()),
-            ),
-            *checks.utilization_gate(
-                self.hardware, hardware_rows, records=timelines, curves=platform.curves,
-            ),
-            *checks.power_gate(
-                self.hardware,
-                power_rows,
-                supported=callable(getattr(vendor, "power_sampler", None)),
-                renderable=lambda aligned, block: (
-                    figure._prepare_power_strip(aligned) is not None
-                    or figure._prepare_run_power_strip(block) is not None
-                ),
-                skipped={
-                    gpu for gpu, (_, block) in hardware_rows.items() if _is_skipped_first(block)
-                },
-                expected=tuple(timelines.keys()),
-            ),
-        ]
+        power_rows, power_summary = _commit_power_artifact(
+            self.artifacts, timelines, power_rows, power_summary, power_payload
+        )
+        requested_problems = self._requested_gates(
+            timelines, hardware_rows, power_rows, platform, vendor
+        )
         extra.extend(requested_problems)
         if requested_problems:
             self._refuse_requested_figure(requested_problems[0])
@@ -2628,6 +2566,69 @@ class _Call:
                         "will be refused if the records span domains"
                     )
         return self._timer_calibration
+
+    def _capture_modes(self, platform, preflight) -> tuple[bool, str | None]:
+        """Check trace and counter availability before preparing the timed runs."""
+        traced, why = capture.available(platform, HardwareMode.OFF)
+        if traced and getattr(preflight, "runtime_injection", False):
+            traced = False
+            why = "runtime injection keeps device driver callbacks exclusive"
+        if not traced:
+            self.notices.append(f"no collector trace ({why}): overhead on the call basis")
+        hardware_why = None
+        if self.hardware != HardwareMode.OFF:
+            ok, why_not = capture.available(platform, self.hardware)
+            hardware_why = None if ok else f"not collected: {why_not}"
+            if ok:
+                self._timed_hardware = self.hardware
+        return traced, hardware_why
+
+    def _capture_recording(
+        self, launch: Callable, name: str, mode: HardwareMode, *,
+        why: str | None = None, frequency: int | None = None,
+    ):
+        """Retry a failed counter launch once with software recording only."""
+        try:
+            return launch(name, mode, frequency), why
+        except Rejected as failed:
+            if mode == HardwareMode.OFF:
+                raise
+            why = f"not collected: run 6 with the hardware counters failed: {failed}"
+            self.hardware_measured = {k: v for p in failed.problems for k, v in p.measured.items()}
+            try:
+                return launch("run6-record-again", HardwareMode.OFF, None), why
+            except Rejected as retry_failed:
+                raise _fallback_failure(name, failed, retry_failed) from retry_failed
+
+    def _requested_gates(
+        self, timelines, hardware_rows, power_rows, platform, vendor,
+    ) -> list[Problem]:
+        # Requested curves are blocking evidence. The renderer owns renderability, but
+        # checks owns the gate: pass its predicates in rather than importing export there.
+        return [
+            *checks.hardware_gate(
+                self.hardware,
+                hardware_rows,
+                renderable=lambda aligned, _block: figure.has_panel_a_curves(aligned, platform),
+                expected=tuple(timelines.keys()),
+            ),
+            *checks.utilization_gate(
+                self.hardware, hardware_rows, records=timelines, curves=platform.curves,
+            ),
+            *checks.power_gate(
+                self.hardware,
+                power_rows,
+                supported=callable(getattr(vendor, "power_sampler", None)),
+                renderable=lambda aligned, block: (
+                    figure._prepare_power_strip(aligned) is not None
+                    or figure._prepare_run_power_strip(block) is not None
+                ),
+                skipped={
+                    gpu for gpu, (_, block) in hardware_rows.items() if _is_skipped_first(block)
+                },
+                expected=tuple(timelines.keys()),
+            ),
+        ]
 
     def _decode_recording_run(
         self,
