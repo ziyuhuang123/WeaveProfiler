@@ -123,7 +123,7 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
     cs: Mapping[str, Any] = raw_c if usable else {}
 
     active, act_pk, act_unit = _activity(cs, *MATRIX_ACTIVITY_PCT)
-    vec, vec_pk, _ = _activity(cs, *VECTOR_ACTIVITY_PCT)
+    vec, vec_pk, vec_unit = _activity(cs, *VECTOR_ACTIVITY_PCT)
 
     eff, eff_pk = curve(cs, "effective_tensor_pct")
     eff_prov = "measured" if eff is not None else None
@@ -185,7 +185,7 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
     return {
         "gpu": gpu_id, "dur": dur, "win": win, "active": active, "act_pk": act_pk,
         "act_unit": act_unit, "vec": vec, "vec_pk": vec_pk, "eff": eff, "eff_pk": eff_pk,
-        "eff_prov": eff_prov,
+        "eff_prov": eff_prov, "vec_unit": vec_unit,
         "peak_comp": max((v for v in (eff, vec) if v is not None), default=None),
         "peak_act": max((v for v in (active, vec) if v is not None), default=None),
         "sm_busy": sm_hw if sm_hw is not None else smed,
