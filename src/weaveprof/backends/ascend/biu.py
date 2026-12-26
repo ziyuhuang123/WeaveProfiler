@@ -148,9 +148,8 @@ def _assign_bursts_uniquely(
 ) -> dict[int, tuple[int, int, int]]:
     """Assign each raw burst to at most one launch window, chronologically and unambiguously.
 
-    Returns `{win_idx: (i0, i1, drift_ns)}` using one consistent crystal-drift estimate
-    across the stream so a ring-buffer overflow cannot duplicate an earlier launch into a
-    missing later launch.
+    Returns `{win_idx: (i0, i1, drift_ns)}` with a unique assignment for each burst.
+    Drift accumulates during the (potentially very long) gap between launches.
     """
     if not bursts or not windows:
         return {}
@@ -206,8 +205,11 @@ def _assign_bursts_uniquely(
         if full_drifts:
             if abs(drift - shared_drift) > max(50_000, int(0.05 * max_drift)):
                 continue
-            use_drift = shared_drift if (
-                abs(shared_drift) <= max_drift and burst_dur >= int(0.8 * task_dur)
+            # The median is a consistency check, not a correction. At 20 ppm two
+            # calls 30 s apart need offsets differing by 600 us. Applying their
+            # average would clip 300 us from opposite ends of the two calls.
+            use_drift = drift if (
+                abs(drift) <= max_drift and burst_dur >= int(0.8 * task_dur)
             ) else 0
         else:
             use_drift = 0
@@ -280,15 +282,16 @@ def _decode_assigned_burst(
 
 
 def _decode_stream(
-    paths: Sequence[Path], core_type: str, group_id: int, freq: int,
+    paths: Sequence[Path] | bytes, core_type: str, group_id: int, freq: int,
     dev_cntvct: int, host_mon: int, ref_mhz: float, task_windows: Sequence[tuple[int, int]],
+    *, shared_clock: bool = False,
 ) -> BiuCoreTrace | None:
     """Decode one physical core's slices and assign bursts uniquely across launches."""
     if freq <= 0 or freq > MAX_SAFE_PERIOD_CYCLES or not task_windows:
         return None
     is_aic = core_type == "aic"
     stride32 = 3 if is_aic else 2
-    blob = b"".join(p.read_bytes() for p in paths)
+    blob = paths if isinstance(paths, bytes) else b"".join(p.read_bytes() for p in paths)
     n32 = len(blob) // 32
     if n32 < stride32:
         return None
@@ -323,6 +326,10 @@ def _decode_stream(
     bursts = _segment_raw_bursts(seq_all, ts_all, host_all)
     sorted_wins = sorted((int(lo), int(hi)) for lo, hi in task_windows)
     assigned = _assign_bursts_uniquely(bursts, sorted_wins, int(host_mon))
+    if shared_clock:
+        # BIU can start before kernel entry. Moving each core's first sample to
+        # entry would destroy real cross-core phase differences on this clock.
+        assigned = {idx: (start, end, 0) for idx, (start, end, _) in assigned.items()}
     parts = [
         part for w_i, (w_lo, w_hi) in enumerate(sorted_wins)
         if (m := assigned.get(w_i)) is not None
@@ -358,6 +365,43 @@ def has_biu_data(dev_dir: Path) -> bool:
     return any(_FILE_RE.match(p.name) for p in data_dir.iterdir() if p.is_file())
 
 
+def _recorded_coverage(
+    traces: Sequence[BiuCoreTrace], seen: int, window: tuple[int, int], period_ns: float,
+) -> dict[str, int | float]:
+    """Measure valid time per stream before a surviving core can mask missing peers.
+
+    Count intervals, including idle intervals, in the recorded launch only. A hole
+    is time with no valid pair of consecutive packets, independent of the counter
+    values. Per-stream times avoid mistaking tick quantization at bin edges for loss.
+    """
+    lo, hi = window
+    duration = max(1, hi - lo)
+    sampled, min_valid, max_gap = 0, duration, 0
+    for tr in traces:
+        mask = (tr.host_ns > lo) & (tr.host_ns <= hi)
+        ends = tr.host_ns[mask]
+        if not ends.size:
+            continue
+        starts = np.maximum(lo, ends - tr.dt_ticks[mask] * CNTVCT_TICK_NS)
+        sampled += 1
+        min_valid = min(min_valid, int((ends - starts).sum()))
+        max_gap = max(
+            max_gap, int(starts[0]) - lo, hi - int(ends[-1]),
+            int((starts[1:] - ends[:-1]).max(initial=0)),
+        )
+    if sampled < seen:
+        min_valid, max_gap = 0, duration
+    # Allow several lost packets on short tasks. On long tasks enforce both
+    # cumulative loss and consecutive missing time, including either boundary.
+    slack = 8 * period_ns
+    return {
+        "sampled": sampled, "seen": seen, "min_valid_pct": 100.0 * min_valid / duration,
+        "max_gap_ns": max_gap,
+        "ok": sampled == seen and duration - min_valid <= max(slack, 0.10 * duration)
+        and max_gap <= max(slack, 0.02 * duration),
+    }
+
+
 def read_biu_perf(
     dev_dir: Path,
     dev_cntvct: int,
@@ -366,8 +410,9 @@ def read_biu_perf(
     hi_ns: int,
     ref_mhz: float = 1800.0,
     task_windows: Sequence[tuple[int, int]] | None = None,
+    *, recorded_tick: int | None = None,
 ) -> dict[str, Any] | None:
-    """Decode all physical AIC and AIV BIU Perf streams across every window in `task_windows`."""
+    """Decode BIU streams. Rows with a coverage_error are diagnostic only."""
     data_dir = dev_dir / "data"
     if not data_dir.is_dir():
         return None
@@ -384,20 +429,31 @@ def read_biu_perf(
         return None
 
     freq = _biu_period_cycles(dev_dir)
-    if freq is None:
-        first_path = next(iter(grouped.values()))[0][1]
-        freq = _detect_period_from_header(first_path.read_bytes()[: 256 * 32])
-    if freq is None or freq <= 0 or freq > MAX_SAFE_PERIOD_CYCLES:
-        return None
-
     windows = sorted((int(w[0]), int(w[1])) for w in (task_windows or [(lo_ns, hi_ns)]))
+    if recorded_tick is not None:
+        if len(windows) != 1:
+            raise ValueError("one recorded origin requires a single launch")
+        # align_hardware subtracts the dispatch start. Express the shared device
+        # clock on that axis, with t=0 at the first recorder entry on any core.
+        dev_cntvct, host_mon = recorded_tick, windows[0][0]
     aic_traces: list[BiuCoreTrace] = []
     aiv_traces: list[BiuCoreTrace] = []
     aic_streams_seen = sum(1 for ctype, _gid in grouped if ctype == "aic")
     aiv_streams_seen = sum(1 for ctype, _gid in grouped if ctype != "aic")
+    zero_streams = 0
     for (ctype, gid), items in sorted(grouped.items()):
-        paths = [p for _idx, p in sorted(items)]
-        tr = _decode_stream(paths, ctype, gid, freq, dev_cntvct, host_mon, ref_mhz, windows)
+        blob = b"".join(p.read_bytes() for _idx, p in sorted(items))
+        if not np.frombuffer(blob, dtype=np.uint8).any():
+            zero_streams += 1
+            continue
+        if freq is None:
+            freq = _detect_period_from_header(blob)
+        if freq is None or freq <= 0 or freq > MAX_SAFE_PERIOD_CYCLES:
+            continue
+        tr = _decode_stream(
+            blob, ctype, gid, freq, dev_cntvct, host_mon, ref_mhz, windows,
+            shared_clock=recorded_tick is not None,
+        )
         if tr is None:
             continue
         if ctype == "aic":
@@ -405,7 +461,16 @@ def read_biu_perf(
         else:
             aiv_traces.append(tr)
 
-    if not aic_traces and not aiv_traces:
+    if zero_streams == len(grouped):
+        return {
+            "coverage_error": f"all-zero BIU data in all {zero_streams} raw streams",
+            "period_cycles": freq, "nominal_hz": 0,
+            "aic_rows": [], "aiv_rows": [], "clock_rows": [],
+            "aic_cores_covered": 0, "aiv_cores_covered": 0,
+            "aic_streams_seen": aic_streams_seen, "aiv_streams_seen": aiv_streams_seen,
+            "aic_physical_ids": [], "dropped_intervals": 0,
+        }
+    if freq is None or (not aic_traces and not aiv_traces):
         return None
 
     bin_ns = max(100, int(round(freq * 1e3 / max(ref_mhz, 500.0))))
@@ -475,12 +540,25 @@ def read_biu_perf(
         if fs_l:
             clock_rows.append((float(np.mean(ts_l)), {"aicore_mhz": float(np.median(fs_l))}))
 
-    lo_f, hi_f = windows[-1]
-    rec = lambda ts: sum(1 for tr in ts if ((tr.host_ns >= lo_f) & (tr.host_ns <= hi_f)).any())  # noqa: E731
+    coverage = {
+        name: _recorded_coverage(traces, seen, windows[-1], 1e9 / nominal_hz)
+        for name, traces, seen in (
+            ("AIC", aic_traces, aic_streams_seen), ("AIV", aiv_traces, aiv_streams_seen)
+        ) if seen
+    }
+    errors = [
+        f"{name} {info['sampled']}/{info['seen']} streams, "
+        f"min valid {info['min_valid_pct']:.2f}%, max gap {info['max_gap_ns']} ns"
+        for name, info in coverage.items() if not info["ok"]
+    ]
+    if zero_streams:
+        errors.append(f"{zero_streams} all-zero raw streams")
     return {
         "period_cycles": freq, "nominal_hz": nominal_hz,
+        "coverage": coverage, "coverage_error": "; ".join(errors) or None,
         "aic_rows": aic_rows, "aiv_rows": aiv_rows, "clock_rows": clock_rows,
-        "aic_cores_covered": rec(aic_traces), "aiv_cores_covered": rec(aiv_traces),
+        "aic_cores_covered": coverage.get("AIC", {}).get("sampled", 0),
+        "aiv_cores_covered": coverage.get("AIV", {}).get("sampled", 0),
         "aic_streams_seen": aic_streams_seen, "aiv_streams_seen": aiv_streams_seen,
         "aic_physical_ids": [tr.physical_id for tr in aic_traces],
         "dropped_intervals": sum(tr.dropped_intervals for tr in [*aic_traces, *aiv_traces]),

@@ -1,4 +1,4 @@
-"""Ascend NPU vendor backend: 910B1/910B3 detection, msprof + 3 MHz BIU Perf, DCMI power."""
+"""Ascend NPU vendor backend: 910B1/910B3 detection, msprof + BIU Perf, DCMI power."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ KERNEL = np.dtype(
 
 
 class Ascend:
-    """Ascend NPU `Vendor` implementation (910B1 PMU/QoS and 910B3 3 MHz BIU Perf)."""
+    """Ascend NPU `Vendor` implementation (910B1 PMU/QoS and 910B3 BIU Perf)."""
 
     name = "ascend"
     environment = ("ASCEND_",)
@@ -256,7 +256,13 @@ class Ascend:
             o: u for o, _p, u in _devices._runtime_devices(os.environ)
         }
         found, samples, uuids, labels, rates, used_biu = [], {}, {}, [], [], False
-        for dev_dir in sorted(root.glob("device_*")):
+        failed_metrics: dict[int, str] = {}
+        device_dirs = sorted(root.glob("device_*"))
+        origin = (
+            _metrics._recorded_origin(raw_dir.parent, pid)
+            if platform.metric_set == "BiuPerf" and len(device_dirs) == 1 and marks else None
+        )
+        for dev_dir in device_dirs:
             ordinal = _metrics._ordinal_of(int(dev_dir.name.rsplit("_", 1)[-1]), visible_devices)
             if ordinal == _devices._UNKNOWN_DEVICE:
                 continue
@@ -265,9 +271,13 @@ class Ascend:
             found.extend((ordinal, name, s + offset, e + offset) for name, s, e in tasks)
             marked = [(n, s, e) for n, s, e in tasks if s + offset >= mark_ns] or tasks
             rows, label, rate, is_biu = _metrics.read_metric_rows(
-                dev_dir, platform, hz, offset, marked, session_unix_ns
+                dev_dir, platform, hz, offset, marked, session_unix_ns, recorded_origin=origin
             )
-            if len(rows):
+            # Bandwidth samples have their own clock. They cannot establish successful
+            # collection of the requested compute counters, even when nonzero.
+            if platform.metric_set == "BiuPerf" and not is_biu and tasks:
+                failed_metrics[ordinal] = f"missing BIU Perf samples on device {ordinal}: {label}"
+            if len(rows) or ordinal in failed_metrics:
                 samples[ordinal] = rows
                 uuids[ordinal] = identity.get(
                     ordinal, _devices._device_identity(os.environ, ordinal).uuid
@@ -317,6 +327,8 @@ class Ascend:
                 f"msprof {platform.metric_set} ({src_kind} {rate_str}) + "
                 + "; ".join(dict.fromkeys(labels)),
                 eff_hz, samples, uuids, missing, resolution="time_series",
+                metadata={"failed_metrics": failed_metrics, "attempted_hz": hz}
+                if failed_metrics else {},
             )
         mono = time.monotonic_ns() - (time.time_ns() - session_unix_ns)
         return CaptureData(

@@ -126,9 +126,8 @@ __aicore__ static inline void check_held(uint32_t held, uint32_t cur) {
 }
 
 // Two records tying this core's counter to wall time and naming its physical unit.
-__aicore__ static inline uint32_t anchor(uint32_t cur, uint32_t tag) {
+__aicore__ static inline uint32_t anchor(uint32_t cur, uint32_t tag, uint64_t cnt) {
 #ifndef WP_COUNT_ONLY
-    const uint64_t cnt = get_sys_cnt();
     const uint64_t wall = cnt * 20ULL;
     __gm__ uint32_t *r = wp_buf_ptr + 4ull * (uint64_t)cur;
     r[0] = (uint32_t)wall; r[1] = (uint32_t)(wall >> 32);
@@ -152,6 +151,8 @@ struct KernelScope {
     uint32_t cur;
     uint32_t held = WP_INERT;
     __aicore__ inline KernelScope(__gm__ uint64_t *buf) : cur(WP_INERT) {
+        // Timestamp entry before the first read of the recorder's GM header.
+        const uint64_t entry = get_sys_cnt();
         wp_buf_ptr = (__gm__ uint32_t *)buf;
         const uint32_t seg = segment();
         if (seg == WP_INERT) return;
@@ -166,14 +167,17 @@ struct KernelScope {
             info[6] = 0u;   // dynamic shared memory: none on this device
         }
         h[3] = 0u;
-        cur = anchor(WP_CURSOR_(seg, 1u), WP_TAG_OPEN);
+        cur = anchor(WP_CURSOR_(seg, 1u), WP_TAG_OPEN, entry);
         h[1] = WP_INDEX_(cur);
         h[0] = WP_STATE_OPEN;
     }
     __aicore__ inline ~KernelScope() {
+        // Include outstanding async kernel work in the exit anchor. Keep the
+        // cache writeback after the final header and clock stores.
+        pipe_barrier(PIPE_ALL);
         if (cur != WP_INERT) {
             __gm__ uint32_t *h = header(WP_SEGMENT_OF_(cur));
-            if (WP_HAS_ROOM_(cur, 2u)) cur = anchor(cur, WP_TAG_CLOSE);
+            if (WP_HAS_ROOM_(cur, 2u)) cur = anchor(cur, WP_TAG_CLOSE, get_sys_cnt());
             else h[3] += 2u;
             h[1] = WP_INDEX_(cur);
             h[0] = WP_STATE_CLOSED | (h[0] & WP_FLAGS_);

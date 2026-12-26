@@ -1,4 +1,4 @@
-"""Ascend msprof SQLite + BIU Perf metrics reader (3 MHz BIU, 10 kHz QoS, HBM & PMU)."""
+"""Ascend msprof SQLite + BIU Perf metrics reader (up to 6 MHz BIU, QoS, HBM & PMU)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import numpy as np
 from weaveprof.backends.ascend import biu as ascend_biu
 from weaveprof.backends.ascend._devices import _float, _ints
 from weaveprof.backends.base import Platform
+from weaveprof.engine.formats import artifacts, records
 
 MAX_AIC_FREQ_HZ = 100
 QOS_EVENT = "AIC_DAT_QOS"
@@ -334,9 +335,42 @@ def _biu_clock_anchor(dev_dir: Path) -> tuple[int, int] | None:
     return None
 
 
+def _recorded_origin(run: Path, pid: int) -> tuple[int, bool] | None:
+    """Get the first entry tick and MIX flag from this process's single-device recorder."""
+    proc = run / f"process-{pid}"
+    path = proc / artifacts.RECORDS
+    if pid <= 0 or proc.is_symlink() or path.is_symlink() or not path.is_file():
+        return None
+    trailer = records.buffer_bytes(0, 0)
+    with suppress(OSError, ValueError):
+        raw = np.memmap(path, dtype=np.uint8, mode="r")
+        if len(raw) <= trailer:
+            return None
+        dims = np.frombuffer(raw, "<u4", count=6, offset=len(raw) - trailer)
+        segments = math.prod(map(int, dims))  # one lane per segment on Ascend
+        slots = (len(raw) - trailer) // (max(1, segments) * records.RECORD.itemsize)
+        log2 = slots.bit_length() - 1
+        if log2 < 2 or records.buffer_bytes(log2, segments) != len(raw):
+            return None
+        buf = records.split(raw, log2, segments)
+        live = buf.state == records.STATE_CLOSED
+        if buf.mixed_launch or not live.any() or (buf.state[~live] != 0).any():
+            return None
+        entry, clock = buf.records[live, 1], buf.records[live, 2]
+        if (
+            np.all(entry["tag"] == records.TAG_OPEN)
+            and np.all(clock["tag"] == records.TAG_CLOCK)
+            and np.all(clock["clock"] > 0)
+            and np.all(entry["clock"] == clock["clock"] * ascend_biu.CNTVCT_TICK_NS)
+        ):
+            return int(clock["clock"].min()), buf.block[0] > 1
+    return None
+
+
 def read_metric_rows(
     dev_dir: Path, platform: Platform, hz: int, offset: int,
     tasks: Sequence[tuple[str, int, int]], session_ns: int,
+    *, recorded_origin: tuple[int, bool] | None = None,
 ) -> tuple[np.ndarray, str, int | None, bool]:
     """Decode BIU Perf when present and valid for the recorded launch, else PMU/QoS/HBM."""
     dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
@@ -348,10 +382,23 @@ def read_metric_rows(
     lo, hi = min(s for _n, s, _e in tasks), max(e for _n, _s, e in tasks)
     boost = _boost_mhz(dev_dir)
     ref_mhz = boost if math.isfinite(boost) and boost > 0 else 1800.0
+    tick, mixed = recorded_origin if recorded_origin and len(tasks) == 1 else (None, False)
     biu = ascend_biu.read_biu_perf(
         dev_dir, anchor[0], anchor[1], lo, hi, ref_mhz=ref_mhz,
-        task_windows=[(s, e) for _n, s, e in tasks],
+        task_windows=[(s, e) for _n, s, e in tasks], recorded_tick=tick,
     )
+    error = biu.get("coverage_error") if biu else None
+    if mixed and biu and not error:
+        for group in platform.unit_groups:
+            seen = biu["coverage"].get(group.name, {}).get("sampled", 0)
+            if seen != group.count:
+                error = f"missing MIX streams: {seen}/{group.count} {group.name}"
+                break
+    if error:
+        arr, lbl, rate, _ = _metric_rows_pmu(dev_dir, platform, hz, offset, tasks, session_ns)
+        kind = "invalid" if "all-zero" in error else "overflowed/truncated"
+        reason = f"BIU Perf {kind} recorded launch: {error}"
+        return arr, f"{lbl} ({reason})", rate, False
     if biu is None or (not biu["aic_rows"] and not biu["aiv_rows"]):
         arr, lbl, rate, _ = _metric_rows_pmu(dev_dir, platform, hz, offset, tasks, session_ns)
         return arr, f"{lbl} (BIU Perf had no unambiguous recorded-launch samples)", rate, False
@@ -390,5 +437,11 @@ def read_metric_rows(
         if cov_n or seen_n:
             cov_parts.append(f"{cov_n}/{seen_n} {fam}" if seen_n != cov_n else f"{cov_n} {fam}")
     cov = ", ".join(cov_parts) or "0 cores"
-    lbl = f"BIU Perf {biu['period_cycles']} cyc ({cov}); {bw_label}"
+    quality = ", ".join(
+        f"{name} min {item['min_valid_pct']:.2f}%" for name, item in biu.get("coverage", {}).items()
+    )
+    if quality:
+        quality = f"; {quality}, {biu['dropped_intervals']} discarded intervals"
+    origin = "; shared CNTVCT" if tick is not None else ""
+    lbl = f"BIU Perf {biu['period_cycles']} cyc ({cov}{origin}{quality}); {bw_label}"
     return arr, lbl, int(biu["nominal_hz"]), True

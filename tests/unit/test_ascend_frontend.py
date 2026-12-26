@@ -55,6 +55,11 @@ def test_recorder_text_emits_mix_and_counting_macros():
     assert "#define WP_SEGMENT_LOG2 13" in final_txt
     assert "#define WP_SEGMENT_BYTES 131072" in final_txt
     assert "dcci(wp_buf_ptr, ENTIRE_DATA_CACHE, CACHELINE_OUT);" in final_txt
+    scope = final_txt.split("struct KernelScope", 1)[1]
+    assert scope.index("get_sys_cnt()") < scope.index("launch = h[2]")
+    close = scope.split("~KernelScope()", 1)[1]
+    assert close.index("pipe_barrier(PIPE_ALL)") < close.index("WP_TAG_CLOSE")
+    assert close.index("WP_TAG_CLOSE") < close.index("dcci(")
     assert "WP_AIV_BASE" in final_txt
 
 

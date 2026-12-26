@@ -1781,7 +1781,10 @@ class _Call:
         )
         retry_missing = _retryable_hardware_missing(hardware_rows)
         hw_data = run6[1].hardware if run6[1] is not None else None
-        prev_hz = hw_data.frequency_hz if hw_data is not None else None
+        prev_hz = (
+            getattr(hw_data, "metadata", {}).get("attempted_hz", hw_data.frequency_hz)
+            if hw_data is not None else None
+        )
         fallback_hz = platform.metric_frequency_secondary_hz
         if (
             mode != HardwareMode.OFF
@@ -1793,7 +1796,7 @@ class _Call:
         ):
             self.notices.append(
                 f"hardware sampling at {prev_hz} Hz missed the kernel window on one or more GPUs; "
-                f"retried once at {fallback_hz} Hz"
+                f"retried once at {fallback_hz} Hz ({retry_missing[0]})"
             )
             try:
                 run6 = self._run(
@@ -2735,6 +2738,13 @@ class _Call:
         for gpu, timeline in timelines.items():
             index = indices[gpu]
             if index not in hw.samples:
+                continue
+            failure = getattr(hw, "metadata", {}).get("failed_metrics", {}).get(index)
+            if failure:
+                matched[gpu] = (None, {
+                    "available": False, "not_collected": True, "why": str(failure),
+                    "source": hw.source, "requested_frequency_hz": hw.metadata["attempted_hz"],
+                })
                 continue
             window = resolved_wins.get(gpu)
             s_arr = hw.samples[index]

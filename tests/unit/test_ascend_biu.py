@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from weaveprof.backends.ascend import biu
 
@@ -64,6 +65,23 @@ def _pack_aic_record(
         body[16 * k : 16 * k + 8] = flow32[8 * k : 8 * k + 8]
         body[16 * k + 8 : 16 * k + 16] = cyc32[8 * k : 8 * k + 8]
     return hdr + bytes(body)
+
+
+def test_shared_device_ticks_preserve_cross_core_phase_and_trim_leading_samples() -> None:
+    def times(lead: int) -> list[int]:
+        blob = b"".join(
+            _pack_aic_record(i, 300, 10_000 - lead + 8 * i, cube=i * 30)
+            for i in range(16)
+        )
+        tr = biu._decode_stream(
+            blob, "aic", 0, 300, 10_000, 1_000_000, 1800, [(1_000_000, 1_001_600)],
+            shared_clock=True,
+        )
+        assert tr is not None
+        return (tr.host_ns - 1_000_000).tolist()
+
+    assert times(8) == list(range(0, 1601, 160))
+    assert times(11) == list(range(100, 1601, 160))
 
 
 def test_resync_across_256b_dma_padding_and_12bit_wrap(tmp_path: Path) -> None:
@@ -270,6 +288,7 @@ def test_one_burst_cannot_be_duplicated_or_stolen_by_missing_second_launch(
     assert all(w1[0] <= r[0] <= w1[1] for r in res_far["aic_rows"])
     assert not any(w2_far[0] <= r[0] <= w2_far[1] for r in res_far["aic_rows"])
     assert res_far["aic_cores_covered"] == 0  # 0 cores covered the final launch
+    assert "AIC 0/1" in res_far["coverage_error"]
 
 
 def test_idle_zero_aiv_core_is_retained_so_pair_averages_50_pct(tmp_path: Path) -> None:
@@ -297,3 +316,79 @@ def test_idle_zero_aiv_core_is_retained_so_pair_averages_50_pct(tmp_path: Path) 
     assert res is not None
     assert res["aiv_cores_covered"] == 2
     assert abs(np.mean([r[1]["aiv_vec"] for r in res["aiv_rows"]]) - 0.50) < 1e-6
+
+
+def test_all_zero_slices_are_not_idle_samples(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    for role in ("aic", "aiv0", "aiv1"):
+        (data / f"instr.group_1_{role}.5.slice_0").write_bytes(bytes(4096))
+    res = biu.read_biu_perf(tmp_path, 1, 0, 0, 10_000)
+    assert res is not None
+    assert "all-zero" in res["coverage_error"]
+    assert not res["aic_rows"] and not res["aiv_rows"]
+    assert res["nominal_hz"] == 0
+
+
+@pytest.mark.parametrize("loss", ["all", "tail", "hole", "scattered"])
+def test_healthy_peers_do_not_hide_packet_loss(tmp_path: Path, loss: str) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (tmp_path / "sample.json").write_text(json.dumps({"instr_profiling_freq": 1800}))
+    packets = [_pack_aiv_record(i, 1800, 100 + i * 50, vec=i * 900) for i in range(1001)]
+    (data / "instr.group_0_aiv0.0.slice_0").write_bytes(b"".join(packets))
+    if loss == "tail":
+        damaged = b"".join(packets[:841])
+    elif loss == "hole":
+        damaged = b"".join(packets[:500] + packets[540:])
+    elif loss == "scattered":
+        damaged = b"".join(p for i, p in enumerate(packets) if i % 16 != 8)
+    else:
+        damaged = bytes(64 * len(packets))
+    (data / "instr.group_0_aiv1.0.slice_0").write_bytes(damaged)
+    res = biu.read_biu_perf(tmp_path, 100, 0, 0, 1_000_000)
+    assert res is not None and len(res["aiv_rows"]) == 1000
+    assert "AIV" in res["coverage_error"]
+    cov = res["coverage"]["AIV"]
+    if loss == "tail":
+        assert cov["min_valid_pct"] == 84 and cov["max_gap_ns"] == 160_000
+    elif loss == "hole":
+        assert cov["min_valid_pct"] > 90 and cov["max_gap_ns"] == 41_000
+    elif loss == "scattered":
+        assert cov["min_valid_pct"] < 90 and cov["max_gap_ns"] == 2_000
+    else:
+        assert cov["sampled"] == 1 and cov["seen"] == 2
+
+
+def test_six_mhz_idle_stream_tolerates_tick_rounding_and_isolated_loss(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    packets = b"".join(
+        _pack_aiv_record(i, 300, 100 + round(i * 50 / 6))
+        for i in range(6001) if i not in {300, 301, 302}
+    )
+    (data / "instr.group_1_aiv0.0.slice_0").write_bytes(packets)
+    res = biu.read_biu_perf(tmp_path, 100, 0, 0, 1_000_000)
+    assert res is not None and res["coverage_error"] is None
+    assert res["nominal_hz"] == 6_000_000
+    assert res["dropped_intervals"] == 1
+    assert 99 < res["coverage"]["AIV"]["min_valid_pct"] < 100
+    assert all(row["aiv_vec"] == 0 for _, row in res["aiv_rows"])
+
+
+def test_long_interlaunch_delay_uses_each_launch_clock_offset(tmp_path: Path) -> None:
+    """Two complete recordings, 30 seconds apart, with a steady 20 ppm crystal drift."""
+    data = tmp_path / "data"
+    data.mkdir()
+    windows, blob = [], bytearray()
+    for seconds, busy in [(60, 1800), (90, 0)]:
+        lo = seconds * 1_000_000_000
+        windows.append((lo, lo + 1_000_000))
+        anchor = 100 + seconds * (50_000_000 - 1000)
+        for i in range(1001):
+            blob += _pack_aic_record(i, 1800, anchor + i * 50, cube=i * busy)
+    (data / "instr.group_1_aic.0.slice_0").write_bytes(blob)
+    res = biu.read_biu_perf(tmp_path, 100, 0, windows[0][0], windows[1][1], task_windows=windows)
+    assert res is not None and res["coverage_error"] is None
+    assert len(res["aic_rows"]) == 2000
+    assert [row["aic_mac"] for _, row in res["aic_rows"]] == [1.0] * 1000 + [0.0] * 1000

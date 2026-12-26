@@ -81,9 +81,11 @@ def test_ascend_read_parses_synthetic_prof_dir_with_qos_and_task_db(tmp_path: Pa
     assert cap.hardware is not None and 0 in cap.hardware.samples
     assert cap.hardware.uuids[0] == "ascend-0"
     assert "AIC_DAT_QOS" in cap.hardware.source
-    # Astra P1 #5: QoS-only fallback MUST NOT advertise the requested 3 MHz BIU rate.
+    # The observed rate is not the requested rate on the retry path.
     assert cap.hardware.frequency_hz == 10_000
     assert "3 MHz" not in cap.hardware.source and "QoS/HBM" in cap.hardware.source
+    assert cap.hardware.metadata["attempted_hz"] == 3_000_000
+    assert "missing BIU" in cap.hardware.metadata["failed_metrics"][0]
 
 
 def test_override_compute_units_respects_unit_groups() -> None:
