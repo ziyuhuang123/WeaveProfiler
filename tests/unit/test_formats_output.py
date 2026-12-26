@@ -81,8 +81,10 @@ def test_files_use_the_keys_of_the_format_not_python_names():
         Feedback.model_validate_json(json.dumps(doc), by_name=False)
 
 
-def test_summary_has_no_shape_beyond_what_is_produced_today():
+def test_summary_accepts_legacy_minimal_files_and_rejects_unknown_or_misshaped_sections():
     assert Summary.model_validate({"schema": 1, "code": 0}).code is ExitCode.PASS
+    with pytest.raises(ValidationError):
+        Summary.model_validate({"schema": 1, "code": 0, "per_gpu": {"gpu": 1}})
     with pytest.raises(ValidationError):
         Summary.model_validate({"schema": 1, "code": 0, "verdict": "fast"})
 

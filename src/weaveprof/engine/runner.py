@@ -507,16 +507,6 @@ def _collect_process_outcomes(out_dir: Path) -> tuple[tuple[dict, ...], tuple[di
     return tuple(completed), tuple(crashed)
 
 
-def _read_process_results(out_dir: Path) -> tuple[dict, ...]:
-    """Read completed result.json dicts from real process-* dirs without following symlinks."""
-    return _collect_process_outcomes(out_dir)[0]
-
-
-def _crashed_processes(out_dir: Path) -> tuple[dict, ...]:
-    """Collect abnormal/incomplete process-* entries without following symlinks."""
-    return _collect_process_outcomes(out_dir)[1]
-
-
 def _clause_before(line: str, pos: int) -> str:
     clause = re.split(r"[.;\n]", line[:pos])[-1]
     clause = _LOG_PREFIX_RE.sub("", clause)
