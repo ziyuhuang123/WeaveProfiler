@@ -103,6 +103,14 @@ All four figures below were produced directly by WeaveProfiler on real GPUs (sin
 
 > `Huawei Ascend 910B3 (dav-c220 · 60 Physical AI Cores: 20 AIC + 40 AIV)` · `catlass_peak_gemm_910b3 — 1,997.8 µs` · 34,856 software events · kernel overhead **`+0.65%`** · **`280.4 TFLOPS` (95.1% peak)** · 5,999 BIU Perf samples at 3 MHz. **Panel A** aligns 3 MHz **AIC Cube peak 100.0% / mean 95.0%** (visibly resolving the `0–150 µs` initial warm-up ramp), 10 kHz **DRAM BW peak 14.9% / mean 11.6%**, 20 kHz **AI Core Clock 1,800 MHz (100% of boost)**, and DCMI **Board Power 93 W**; **Panel B** shows all 20 `AIC` cores active while 40 `AIV` cores remain idle for pure Cube GEMM, and **Panels C–D** (`AI Core 17 · Block 17`, `994.4–1035.5 µs` micro-zoom) expose individual `k_stage_issue` and `fixpipe_store_issue` stages.
 
+**Example 9 · FlashAttention 4K on Ascend 910B3 (FP16 causal GQA)**
+
+![FlashAttention overview showing 20 AIC and 40 AIV cores on Ascend 910B3](docs/assets/example_ascend_910b3_flash_attention_4k.png)
+
+> `catlass_flash_attn_fp16` processes one sequence of 4,096 tokens with 32 query heads, 8 KV heads and a head dimension of 128. A single launch yielded 40,960 software intervals and 8,035 AIV samples. BIU samples every 300 cycles, a nominal **6 MHz** at 1,800 MHz. Separate timing runs measured **6.71%** kernel overhead. Outputs matched bit for bit.
+
+**How do you read a gap at the end of a trace?** In the [tail comparison](docs/assets/example_ascend_910b3_flash_attention_tail.png), the earlier capture has 253 consecutive zero values followed by 207.375 µs without AIV samples. With single-launch capture and device-clock alignment, the last AIV sample falls within **0.157 µs** of the end of the software window. Each run starts at its own first software entry. Missing samples leave vector activity unknown.
+
 **How to read the 4 panels in 30 seconds:**
 - **Panel A (Top hardware curves + bottom summary card)**: Shows how busy the GPU hardware actually is over the exact same window (Tensor compute, HBM/DRAM memory bandwidth, active SMs, plus NVLink TX/RX on multi-GPU — sampled on primary GPU 0 at full rate by default), summarized in the peak/mean Hardware Summary card at the bottom.
 - **Panel B (All-SM waterfall)**: Stacks every physical SM on one timeline using soft low-saturation stage hues and concurrency depth shading (plus a top CTA concurrency strip) so idle SM bands, load imbalance, or tail stragglers jump out immediately.
