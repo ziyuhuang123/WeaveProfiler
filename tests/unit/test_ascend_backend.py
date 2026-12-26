@@ -18,7 +18,8 @@ def test_ascend_profiles_load_and_register_vendor() -> None:
     assert "910b3" in backends.known()
     p3 = backends.load("910b3")
     assert p3.vendor == "ascend" and p3.compute_units == 60
-    assert p3.metric_set == "BiuPerf" and p3.metric_frequency_hz == 3_000_000
+    assert p3.metric_set == "BiuPerf" and p3.metric_frequency_hz == 6_000_000
+    assert p3.metric_frequency_secondary_hz == 3_000_000 and p3.single_call_capture
     assert backends.vendor_of(p3).runonce_backend == "acl"
     p1 = backends.load("910b1")
     assert p1.compute_units == 72 and p1.metric_set == "PipeUtilization"
@@ -35,12 +36,17 @@ def test_collector_command_selects_biu_perf_for_run6_and_task_based_for_trace(
     assert cmd_trace[-2] == "-" and cmd_trace[-1] == "/usr/bin/msprof"
 
     cmd_biu = vendor.collector_command(HardwareMode.DIRECT, False, {}, tmp_path, p3)
-    assert cmd_biu[-3] == "600"  # 1800 MHz / 3 MHz = 600 cycles
+    assert cmd_biu[-3] == "300"  # 1800 MHz / 6 MHz = 300 cycles
+    retry = vendor.collector_command(
+        HardwareMode.DIRECT, False, {}, tmp_path, p3,
+        freq_override_hz=p3.metric_frequency_secondary_hz,
+    )
+    assert retry[-3] == "600"
     assert cmd_biu[-2] == "BiuPerf"
     assert "--instr-profiling=on" in cmd_biu[2] and "--type=db" in cmd_biu[2]
 
     chk = vendor.check_metric_set(p3)
-    assert chk["supported"] is True and "600" in chk["why"] and "3 MHz" in chk["why"]
+    assert chk["supported"] is True and "300" in chk["why"] and "6 MHz" in chk["why"]
 
 
 def test_ascend_read_parses_synthetic_prof_dir_with_qos_and_task_db(tmp_path: Path) -> None:
@@ -83,8 +89,8 @@ def test_ascend_read_parses_synthetic_prof_dir_with_qos_and_task_db(tmp_path: Pa
     assert "AIC_DAT_QOS" in cap.hardware.source
     # The observed rate is not the requested rate on the retry path.
     assert cap.hardware.frequency_hz == 10_000
-    assert "3 MHz" not in cap.hardware.source and "QoS/HBM" in cap.hardware.source
-    assert cap.hardware.metadata["attempted_hz"] == 3_000_000
+    assert "6 MHz" not in cap.hardware.source and "QoS/HBM" in cap.hardware.source
+    assert cap.hardware.metadata["attempted_hz"] == 6_000_000
     assert "missing BIU" in cap.hardware.metadata["failed_metrics"][0]
 
 

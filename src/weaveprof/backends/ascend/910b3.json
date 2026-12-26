@@ -19,8 +19,9 @@
   "sync_instructions": ["pipe_barrier", "set_flag", "wait_flag", "dcci", "icc"],
   "stack_instructions": ["stack_ld", "stack_st", "spill_ld", "spill_st"],
   "metric_set": "BiuPerf",
-  "metric_frequency_hz": 3000000,
-  "metric_frequency_secondary_hz": 1000000,
+  "metric_frequency_hz": 6000000,
+  "metric_frequency_secondary_hz": 3000000,
+  "single_call_capture": true,
   "power_min_refresh_ns": 1000000,
   "curves": [
     {"name": "aic_cube_pct", "metrics": ["aic_mac"], "scale": 100.0, "label": "AIC Cube Compute % (20 AIC)", "short": "AIC Cube"},

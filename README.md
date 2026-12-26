@@ -42,7 +42,7 @@
 | NVIDIA H20、B200、B300（SM80–SM103） | CUDA C++、闭源 `.sass`（NVBit） | Nsight Systems（最高 200 kHz）+ NVML 板级功耗 |
 | AMD MI308X（`gfx942`） | HIP C++（`.hip`） | `rocprofv3` + 11 kHz DCS 动态硬件曲线（自动检测 `CAP_PERFMON`/`CAP_SYS_ADMIN`）+ `hwmon` 功耗 |
 | 平头哥 ZW-M890P | CUDA C++ 兼容源码 | Asight 的 CU 活跃度、Tensor/FP32、DRAM 读写计数器 + `ppu-smi` 功耗 |
-| 华为昇腾 910B3（`dav-c220`） | Ascend C（`.asc`） | `msprof` 3 MHz BIU Perf 矩阵核采样 + 10 kHz `AIC_DAT_QOS` HBM 带宽 + 20 kHz AI Core 频率 + DCMI 板级功耗 |
+| 华为昇腾 910B3（`dav-c220`） | Ascend C（`.asc`） | `msprof` BIU Perf 默认 6 MHz（300 周期），采样缺失时以 3 MHz 重试一次。另采集 10 kHz `AIC_DAT_QOS` HBM 带宽、20 kHz AI Core 频率和 DCMI 板级功耗 |
 | 华为昇腾 910B1（`dav-c220`） | Ascend C（`.asc`） | `msprof` `PipeUtilization`（100 Hz）+ 10 kHz `AIC_DAT_QOS` HBM 带宽 + DCMI 板级功耗 |
 
 先运行 `weaveprof doctor` 检查设备和工具；对闭源 `.sass` 可先用 `weaveprof inspect` 离线提取控制流骨架与合法候选区。模型根据源码写 `probe.json`，项目用 `run.json` 指定构建与运行命令。`weaveprof plan --diff` 预览改动，`weaveprof profile` 在隔离副本中完成插桩、六次运行、输出核对、采样对齐、绘图与签封；跨版本性能回归核验可运行 `weaveprof gate` 检查封签、探针对应关系与降频状态（输出 `pass` / `block` / `retest` / `inconclusive`）。无法核验插桩后二进制的运行不会生成已签封报告。

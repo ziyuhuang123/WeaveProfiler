@@ -133,6 +133,8 @@ class Platform(Strict):
     metric_set: str
     metric_frequency_hz: int
     metric_frequency_secondary_hz: int = 20000
+    # Limit the hardware recording pass to one call for collectors with a finite buffer.
+    single_call_capture: bool = False
     metric_config: str | None = None
     # Empirically verified minimum board-power sensor refresh period (ns); None when unverified.
     power_min_refresh_ns: int | None = None
