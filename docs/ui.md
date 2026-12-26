@@ -177,6 +177,8 @@ WeaveProfiler 不内置任何特定集群传输或远程代理协议。任何远
 
 核心顶层字段：`schema`、`code`、`kernel`、`env`、`time`、`per_gpu`、`shown_in_figure`、`notices`、`checks`、`flags`、`not_done`、`probes`、`inputs`、`files`。
 - `per_gpu[]` 每卡一项，含 `kernel_window_us`、`groups`（未覆盖任何阶段的空闲 warp 组显示为 `(no phase)`）、`phases`（含 `first_line`/`last_line` 原文回显、`total_pct`/`self_pct`、延迟分布及每阶段 `flags` 寄存器溢出标记）、`async`（消费端不满足全量配对时 `in_flight` 可为 `null`）、`sm`、`hardware`（多卡默认仅采主卡且主卡匹配指标时，其余卡标 `skipped_first: true`）。
+  - `warp_time.total_ns` 为所有已记录 warp 的运行时长之和。`compute_exclusive_ns` 合计标为 compute 且非等待阶段的排他时间。`waiting_union_ns` 先在同一 warp 内合并等待阶段与异步等待的重叠区间，再跨 warp 求和。未观测到相应区间时分子记为 `null`。各阶段 `self_pct` 的分母可能不同，不能直接相加。
+  - `hardware.curve_sampling` 按曲线给出有效点数和间距。可测的非参考曲线频率一致时，`observed_kernel_frequency_hz` 才有值。`merged_row_frequency_hz` 是合表行频。若后端提供量化后的采样间隔，`configured_interval_ns` 和 `configured_frequency_hz` 记录配置值，`requested_frequency_hz` 记录请求值。跨越内核边界的计数窗口保留供绘图，在内核和阶段统计中均剔除。
 - `shown_in_figure`（顶层字段）记录 `overview.png` 实际展示的 `gpu`、`sm`、`cta`，以及 Panel D 重选放大 CTA 时的 `zoom_cta` 与 `zoom_reason`。
 - `notices`（顶层字段，并同步在 CLI 摘要输出）记录非阻断运行提示；例如硬件曲线采集成功但因与核窗对齐偏差 >1% 而从图表与 Perfetto 省略时，会在 `notices` 与 CLI 摘要显式说明原因与实际偏差。
 - `checks` 包含 5 项科学门禁：`output`、`records`、`overhead`、`structure`、`occupancy`。

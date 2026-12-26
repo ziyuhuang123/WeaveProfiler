@@ -31,7 +31,8 @@ IN_KERNEL = {"runtimes", "runonce"}
 SPECIFIC_NAMES = re.compile(
     r"cuda|cupti|cuobjdump|nvidia|nvcc|nvdisasm|nsys|h20|b300|sm_90|hgmma|qgmma|tree.?sitter"
     r"|triton|cutedsl|rocm|rocprof|mi308|\b(amd|hip|ptx|sass|ppu|asys)\b"
-    r"|\bzw[-_]?m890p\b|\bt[- ]?head\b",
+    r"|\bzw[-_]?m890p\b|\bt[- ]?head\b"
+    r"|\bascend\b|msprof|bisheng|\bcann\b|\bnpu[-_]?smi\b|davinci|\b910b[0-9]?\b",
     re.IGNORECASE,
 )
 
