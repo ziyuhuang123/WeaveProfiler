@@ -177,25 +177,51 @@ int wp_map(unsigned long long bytes) {
                     "already uses that address range",
                     WP_BASE, (unsigned long long)span, (unsigned long long)got);
     }
-    r = p_cuMemCreate(&g_handle, size, &prop, 0);
+    CUmemGenericAllocationHandle handle;
+    r = p_cuMemCreate(&handle, size, &prop, 0);
     if (r != CUDA_SUCCESS) {
         p_cuMemAddressFree(got, span);
         return fail(r, "cannot allocate %llu bytes of device memory for the record buffer",
                     (unsigned long long)size);
     }
-    g_buffer = got;
-    g_size = size;
-    g_span = span;
-    WP_CHECK(p_cuMemMap(g_buffer, g_size, 0, g_handle, 0), "cannot map the record buffer");
+    r = p_cuMemMap(got, size, 0, handle, 0);
+    if (r != CUDA_SUCCESS) {
+        fail(r, "cannot map the record buffer");
+        goto release;
+    }
     CUmemAccessDesc access;
     memset(&access, 0, sizeof access);
     access.location = prop.location;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    WP_CHECK(p_cuMemSetAccess(g_buffer, g_size, &access, 1), "cannot give access to the record buffer");
-    WP_CHECK(p_cuPointerGetAttribute(&g_buffer_id, WP_POINTER_ATTRIBUTE_BUFFER_ID, g_buffer),
-             "cannot identify the record buffer allocation");
-    WP_CHECK(p_cuMemsetD8(g_buffer, 0, g_size), "cannot clear the record buffer");
+    r = p_cuMemSetAccess(got, size, &access, 1);
+    if (r != CUDA_SUCCESS) {
+        fail(r, "cannot give access to the record buffer");
+        goto unmap;
+    }
+    unsigned long long buffer_id = 0;
+    r = p_cuPointerGetAttribute(&buffer_id, WP_POINTER_ATTRIBUTE_BUFFER_ID, got);
+    if (r != CUDA_SUCCESS) {
+        fail(r, "cannot identify the record buffer allocation");
+        goto unmap;
+    }
+    r = p_cuMemsetD8(got, 0, size);
+    if (r != CUDA_SUCCESS) {
+        fail(r, "cannot clear the record buffer");
+        goto unmap;
+    }
+    g_buffer = got;
+    g_size = size;
+    g_span = span;
+    g_handle = handle;
+    g_buffer_id = buffer_id;
     return 0;
+
+unmap:
+    p_cuMemUnmap(got, size);
+release:
+    p_cuMemRelease(handle);
+    p_cuMemAddressFree(got, span);
+    return (int)r;
 }
 
 /* Clear the whole buffer: the recorder counts launches from the last clear. */
