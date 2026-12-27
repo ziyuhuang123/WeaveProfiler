@@ -176,7 +176,7 @@ class Ascend:
         freq_override_hz: int | None = None, output_dir: Path | None = None,
     ) -> list[str]:
         dest = output_dir if output_dir is not None else raw_dir
-        hz = _metrics._sample_hz(platform, freq_override_hz)
+        hz = _metrics._sample_hz(platform, freq_override_hz, env)
         found = _devices._msprof() or "msprof"
         shim = (
             "import sys,os,shlex;"
@@ -213,7 +213,8 @@ class Ascend:
         )
         return CapturePlan(
             command=tuple(cmd), environment={}, devices=tuple(devices), mode=mode,
-            freq_hz=freq_override_hz, output_id=str(output_dir if output_dir else raw_dir),
+            freq_hz=self.effective_frequency_hz(platform, devices, env, freq_override_hz),
+            output_id=str(output_dir if output_dir else raw_dir),
         )
 
     def check_metric_set(self, platform: Platform) -> dict[str, Any]:
@@ -236,7 +237,7 @@ class Ascend:
         self, platform: Platform, devices: Sequence[tuple[int, str]],
         env: Mapping[str, str], freq_override_hz: int | None = None,
     ) -> int:
-        return _metrics._sample_hz(platform, freq_override_hz)
+        return _metrics._sample_hz(platform, freq_override_hz, env)
 
     def read(
         self, raw_dir: Path, platform: Platform, visible_devices: str | None,
