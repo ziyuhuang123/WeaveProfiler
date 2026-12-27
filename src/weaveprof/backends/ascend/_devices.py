@@ -123,6 +123,10 @@ def _runtime_devices(env: Mapping[str, str]) -> list[tuple[int, int, str]]:
     return [(d.runtime_ordinal, d.physical_device_id, d.uuid) for d in _device_identities(env)]
 
 
+def _all_devices(env: Mapping[str, str]) -> bool:
+    return (env.get(HW_DEVICES_ENV) or "first").strip().lower() == "all"
+
+
 def _smi_devices() -> list[dict]:
     """Parse `npu-smi info` into per-card rows (id, name, bus, power)."""
     text = _ask([SMI, "info"])

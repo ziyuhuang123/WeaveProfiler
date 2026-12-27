@@ -149,10 +149,11 @@ class Ascend:
             and not _devices._ints(env.get("ASCEND_RT_VISIBLE_DEVICES", ""))
             else ()
         )
-        return [
+        devices = [
             (d.runtime_ordinal, d.uuid)
             for d in _devices._device_identities(env, host_cards=host_cards)
         ]
+        return devices if _devices._all_devices(env) else devices[:1]
 
     def power_scope(
         self, env: Mapping[str, str] | None = None, *, wide: bool = False
@@ -176,7 +177,7 @@ class Ascend:
         freq_override_hz: int | None = None, output_dir: Path | None = None,
     ) -> list[str]:
         dest = output_dir if output_dir is not None else raw_dir
-        hz = _metrics._sample_hz(platform, freq_override_hz)
+        hz = _metrics._sample_hz(platform, freq_override_hz, env)
         found = _devices._msprof() or "msprof"
         shim = (
             "import sys,os,shlex;"
@@ -213,7 +214,8 @@ class Ascend:
         )
         return CapturePlan(
             command=tuple(cmd), environment={}, devices=tuple(devices), mode=mode,
-            freq_hz=freq_override_hz, output_id=str(output_dir if output_dir else raw_dir),
+            freq_hz=self.effective_frequency_hz(platform, devices, env, freq_override_hz),
+            output_id=str(output_dir if output_dir else raw_dir),
         )
 
     def check_metric_set(self, platform: Platform) -> dict[str, Any]:
@@ -236,7 +238,7 @@ class Ascend:
         self, platform: Platform, devices: Sequence[tuple[int, str]],
         env: Mapping[str, str], freq_override_hz: int | None = None,
     ) -> int:
-        return _metrics._sample_hz(platform, freq_override_hz)
+        return _metrics._sample_hz(platform, freq_override_hz, env)
 
     def read(
         self, raw_dir: Path, platform: Platform, visible_devices: str | None,
@@ -255,6 +257,10 @@ class Ascend:
         identity = {int(o): u for o, u in devices} or {
             o: u for o, _p, u in _devices._runtime_devices(os.environ)
         }
+        # Metric attribution follows the selected devices (WEAVEPROF_HW_DEVICES first/all);
+        # kernel windows below still span every collected card so MIX multi-card scheduling
+        # and the output check keep seeing all devices. An empty selection attributes all.
+        attributed = {int(o) for o, _ in devices} if devices else None
         found, samples, uuids, labels, rates, used_biu = [], {}, {}, [], [], False
         failed_metrics: dict[int, str] = {}
         window_quality: dict[int, list[tuple[int, int, int, str | None]]] = {}
@@ -270,6 +276,8 @@ class Ascend:
             offset = _metrics._unix_offset_ns(dev_dir)
             tasks = _metrics._kernel_tasks(dev_dir)
             found.extend((ordinal, name, s + offset, e + offset) for name, s, e in tasks)
+            if attributed is not None and ordinal not in attributed:
+                continue
             marked = [(n, s, e) for n, s, e in tasks if s + offset >= mark_ns] or tasks
             checks: list[tuple[int, int, str | None]] = []
             rows, label, rate, is_biu = _metrics.read_metric_rows(
@@ -365,7 +373,7 @@ class Ascend:
     ) -> _devices._PowerSampler:
         scope = dict(env or os.environ)
         identities = _devices._device_identities(scope)
-        if scope.get(_devices.HW_DEVICES_ENV, "first") == "all":
+        if _devices._all_devices(scope):
             visible = _devices._ints(scope.get("ASCEND_VISIBLE_DEVICES", ""))
             selected = _devices._ints(scope.get("ASCEND_RT_VISIBLE_DEVICES", ""))
             cards = visible or [d["id"] for d in _devices._smi_devices()]
@@ -378,7 +386,7 @@ class Ascend:
                 )
                 for card in cards
             ]
-        elif len(identities) > 1 and scope.get(_devices.HW_DEVICES_ENV, "first") == "first":
+        else:
             identities = identities[:1]
         identities = [_devices._with_board_identity(d) for d in identities]
         devs = [(d.runtime_ordinal, d.physical_device_id, d.uuid) for d in identities]

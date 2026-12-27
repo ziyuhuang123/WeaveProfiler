@@ -7,7 +7,7 @@ import math
 import sqlite3
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from operator import itemgetter
 from pathlib import Path
@@ -21,6 +21,7 @@ from weaveprof.backends.base import Platform
 from weaveprof.engine.formats import artifacts, records
 
 MAX_AIC_FREQ_HZ = 100
+HW_FREQ_ENV = "WEAVEPROF_HW_FREQ_HZ"
 QOS_EVENT = "AIC_DAT_QOS"
 QOS_TABLE = "QosBwData"
 AIC_REGISTERS = (
@@ -46,7 +47,18 @@ def _biu_cycles(hz: int, ref_mhz: float = 1800.0) -> int:
     return max(300, min(ascend_biu.MAX_SAFE_PERIOD_CYCLES, cyc))
 
 
-def _sample_hz(platform: Platform, override: int | None) -> int:
+def _env_hz(env: Mapping[str, str] | None) -> int | None:
+    try:
+        hz = int((env or {}).get(HW_FREQ_ENV, ""))
+    except (TypeError, ValueError):
+        return None
+    return hz if hz > 0 else None
+
+
+def _sample_hz(
+    platform: Platform, override: int | None, env: Mapping[str, str] | None = None
+) -> int:
+    override = override or _env_hz(env)
     if platform.metric_set == "BiuPerf":
         hz = override or platform.metric_frequency_hz or 3_000_000
         return max(440_000, min(6_000_000, int(hz)))
