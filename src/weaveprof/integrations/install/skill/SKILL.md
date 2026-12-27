@@ -19,8 +19,8 @@ picking GPUs, queueing or locking devices, and deciding whether to authorize
 
 ## 1. Setup and interface choice
 
-- **Local GPU machine**: MCP (`profile`, `doctor`, `verify`, `export_trace`) is
-  recommended, and the CLI works identically. If the tools are not registered:
+- **Local GPU machine**: MCP exposes only `profile`, `doctor`, `verify`,
+  `export_trace`; the CLI also has `plan`, `inspect`, `gate`, `trace`, `diagnose`, `clean`, `install`. If not registered:
 
   ```
   uv tool install "weaveprof[mcp] @ <the repository>"

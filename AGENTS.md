@@ -10,7 +10,7 @@ Every component under `src/weaveprof/` belongs to exactly one layer. Dependencie
 | --- | --- | --- |
 | **L1 Access** | `integrations/{cli.py,mcp_server.py,install/}` | CLI, optional stdio MCP server, and AI-host registration. Allows same-layer L1 imports plus L2–L4. |
 | **L2 Orchestration** | `engine/{pipeline.py,doctor.py}` | End-to-end profiling workflow (`profile`, `plan_inputs`, `export_trace`, `clean`) and read-only machine probe. Imports ONLY L3 and L4 (never L1 or L5). |
-| **L3 Capabilities** | `engine/{inject.py,runner.py,capture.py,decode/,checks/,export/,seal.py}` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
+| **L3 Capabilities** | `engine/{inject.py,runner.py,capture.py,decode/,checks/,export/,seal.py,diagnose/}` | Independent single-purpose stages. Allows intra-package imports within its own capability plus L4; NEVER imports sibling L3 capabilities, L1, L2, or L5. |
 | **L4 Descriptions** | `engine/{formats/,model.py,frontends/}`, `backends/` except runtimes, `integrations/hosts/` | Schemas, data models, language frontends, GPU/platform profiles, and host descriptors. Allows same-layer L4 imports plus L5. |
 | **L5 In-Kernel** | `backends/runtimes/`, `runonce.py` | Device-side recorder templates and target-process runtime helper. Imports NOTHING from `weaveprof`. |
 
@@ -29,7 +29,7 @@ Every component under `src/weaveprof/` belongs to exactly one layer. Dependencie
    - Never place loose files or undocumented folders directly under `src/weaveprof/`; `test_every_module_belongs_to_a_layer` checks the three package roots, the public run helper and component ownership.
 
 2. **Hardware, vendor, and frontend isolation**:
-   - `test_no_device_or_frontend_names_above_the_descriptions` scans the Python (`*.py`) source text of `L1–L3` plus `model.py` (excluding L5 In-Kernel and other L4 packages), case-insensitively with word boundaries on short tokens, forbidding vendor, GPU SKU, tool, and kernel-language names (`cuda`, `cupti`, `cuobjdump`, `nvidia`, `nvcc`, `nvdisasm`, `nsys`, `h20`, `b300`, `sm_90`, `hgmma`, `qgmma`, `tree-sitter`, `triton`, `cutedsl`, `rocm`, `rocprof`, `mi308`, `amd`, `hip`, `ptx`, `sass`).
+   - `test_no_device_or_frontend_names_above_the_descriptions` scans the Python (`*.py`) source text of `L1–L3` plus `model.py` (excluding L5 In-Kernel and other L4 packages), case-insensitively with word boundaries on short tokens, forbidding vendor, GPU SKU, tool, and kernel-language names (`cuda`, `cupti`, `cuobjdump`, `nvidia`, `nvcc`, `nvdisasm`, `nsys`, `h20`, `b300`, `sm_90`, `hgmma`, `qgmma`, `tree-sitter`, `triton`, `cutedsl`, `rocm`, `rocprof`, `mi308`, `amd`, `hip`, `ptx`, `sass`, `ppu`, `asys`, `zw-m890p`, `t-head`, `ascend`, `msprof`, `bisheng`, `cann`, `npu-smi`, `davinci`, `910b`).
    - Keep all target-specific knowledge encapsulated behind L4 protocols (`backends/`, `frontends/`) and L5 (`backends/runtimes/`).
 
 3. **In-kernel purity**:
@@ -73,10 +73,15 @@ CLI subcommands (`weaveprof --version`):
 
 - `profile <source_dir> <input_dir> --hardware <mode> [--out <dir>]`: full six-run profiling workflow.
 - `plan <source_dir> <input_dir> [--diff]`: offline input validation and read-only AST probe planning.
+- `inspect <source_dir> [--file <rel>] [--kernel <name>]`: offline `.sass` loop/branch skeleton and closed probe candidates.
 - `doctor`: read-only machine capability probe (single compact JSON line).
 - `verify <out_dir> <source_dir>`: verify `seal.json` against both produced artifacts and declared source hashes.
+- `gate <out_dir> <source_dir> [--baseline <dir>] [--baseline-source <dir>] [--policy <file>] [--markdown <file>]`: CI correctness/performance gate verdict from sealed artifacts.
 - `trace <out_dir> (--sm <list> | --cta <list>) [--gpu <n>] [--out <path>]`: post-hoc Perfetto trace export.
+- `diagnose <out_dir> [--source <dir>] [--allow-unsealed] [--out <file>]`: deterministic read-only bottleneck guidance from a sealed artifact directory.
 - `clean`, `mcp`, `install --agent <host>`: working-directory cleanup, optional stdio MCP server, and user-level host setup.
+
+The optional stdio MCP server exposes only four tools (`profile`, `doctor`, `verify`, `export_trace`); `diagnose` is CLI-only.
 
 | Exit Code | Constant (`formats/vocab.py`, `cli.py`) | Meaning |
 | --- | --- | --- |
