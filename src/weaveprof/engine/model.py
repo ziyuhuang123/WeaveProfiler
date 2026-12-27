@@ -100,6 +100,7 @@ class CapturePlan:
     mode: HardwareMode
     freq_hz: int | None
     output_id: str  # the one output directory this plan's command and environment name
+    configured_interval_ns: int | None = None  # quantized collector interval, when specified
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command", tuple(self.command))
@@ -130,7 +131,8 @@ class CaptureData:
     session_start_mono_ns: int | None = None
     session_start_unix_ns: int | None = None
     # The kernel trace's own dispatch identity, one row per launch of `kernels`:
-    # pid, start, end, dispatch_id, correlation_id. A per-dispatch counter aggregate is
+    # pid, device, start, end, dispatch_id, correlation_id (older tables omit device).
+    # A per-dispatch counter aggregate is
     # only adopted for the launch whose identity it carries, so alignment verifies these
     # instead of trusting a time window alone. None when the collector reports no ids.
     dispatch_ids: Any = None

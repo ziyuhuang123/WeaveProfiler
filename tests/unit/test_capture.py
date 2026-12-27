@@ -1042,11 +1042,13 @@ def test_command_prefix_launch_and_read_propagate_actual_frequency(tmp_path, too
                 "visible_devices": "4",
                 "hardware_devices": [[4, "GPU-aaaa0000-1111"]],
                 "frequency_hz": 50000,
+                "capture_plan": {"configured_interval_ns": 20_000},
             }
         )
     )
     data = capture.read(H20, read_out)
     assert data.hardware is not None
+    assert data.hardware.metadata["configured_interval_ns"] == 20_000
     assert data.hardware.frequency_hz == 50000
     assert "50000 Hz" in data.hardware.source
 

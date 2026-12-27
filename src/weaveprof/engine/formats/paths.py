@@ -113,18 +113,6 @@ def left_by_a_call(out_dir: Path | None) -> tuple[Path, ...]:
     return (engine_dir(),) if out_dir is None else (engine_dir(), Path(out_dir))
 
 
-def chosen_drawing_cache() -> str | None:
-    """What `MPLCONFIGDIR` says, when the person set it themselves rather than the
-    engine. None when the engine's own choice is in force, which is the ordinary case.
-
-    Here and not in `export.figure` because the exception in `left_by_a_call` above is
-    about this fact, and a check that wants to allow for it reads it from the same place
-    the definition does.
-    """
-    chosen = os.environ.get("MPLCONFIGDIR")
-    return chosen if chosen and chosen != str(drawing_cache()) else None
-
-
 def is_inside(target: Path, directory: Path) -> bool:
     """Return True if `target` lies inside `directory` (lexically or via symlinks)."""
     dir_resolved = directory.resolve()

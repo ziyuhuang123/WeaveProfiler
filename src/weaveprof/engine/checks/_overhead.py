@@ -110,8 +110,15 @@ def overhead(evidence: Evidence) -> _Found:
     ]
     if not beyond:
         if raw_by_gpu[worst_gpu]["near_limit"]:
+            comparison = f"is close to the ±{LIMIT_PCT:g}% limit"
+            if abs(raw_by_gpu[worst_gpu]["overhead_pct"]) > LIMIT_PCT:
+                comparison = (
+                    f"exceeds ±{LIMIT_PCT:g}% against the pooled median. The check passes "
+                    f"because at least one original run is within the limit "
+                    f"({', '.join(f'{v:+.2f}%' for v in worst['against_each_run_pct'])})"
+                )
             summary["near_limit_warning"] = (
-                f"overhead ({worst['overhead_pct']:+.2f}%) is close to the ±{LIMIT_PCT:g}% limit "
+                f"overhead ({worst['overhead_pct']:+.2f}%) {comparison} "
                 f"(instrumented run drift {inst_drift['inst_drift_pct']:+.2f}%); "
                 "consider verifying stability or splitting into multi-pass profiling"
             )

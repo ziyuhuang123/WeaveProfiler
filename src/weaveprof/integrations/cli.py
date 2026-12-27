@@ -187,25 +187,6 @@ def _plan(args: argparse.Namespace) -> int:
     return ExitCode.PASS
 
 
-def _inspect(args: argparse.Namespace) -> int:
-    """Extract an offline structural skeleton and pre-verified probe candidates."""
-    try:
-        answer = pipeline.inspect_sources(
-            args.source_dir, rel_files=args.files, kernel=args.kernel
-        )
-    except Rejected as refused:
-        code = (
-            ExitCode.STOP
-            if any(problem.who == "user" for problem in refused.problems)
-            else ExitCode.AGENT_CAN_FIX
-        )
-        feedback = Feedback(code=code, problems=refused.problems, next=refused.next)
-        print(feedback.model_dump_json(by_alias=True))
-        return code
-    print(json.dumps(answer, separators=(",", ":")))
-    return ExitCode.PASS
-
-
 def _doctor(args: argparse.Namespace) -> int:
     print(doctor.line(doctor.doctor()))
     return ExitCode.PASS

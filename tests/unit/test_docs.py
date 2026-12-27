@@ -304,11 +304,14 @@ def test_readme_and_docs_assets_and_local_links_exist():
         for name in (
             "architecture_zh.png",
             "architecture_en.png",
-            "benchmark_4x6.png",
-            "example_sglang_topk.png",
-            "example_fabwd.png",
-            "example_megamoe_h20.png",
-            "example_cutlass.png",
+            "benchmark_4b_models.png",
+            "benchmark_4c_kernels.png",
+            "benchmark_4d_hardware.png",
+            "benchmark_4e_effort.png",
+            "example_b300_cublas_power.png",
+            "example_amd_mi308x.png",
+            "example_ascend_910b1_power.png",
+            "example_ppu_zwm890p.png",
         )
     }
     assert expected_assets <= assets_seen

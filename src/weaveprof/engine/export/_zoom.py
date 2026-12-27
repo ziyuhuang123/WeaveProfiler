@@ -7,7 +7,7 @@ Not responsible for: choosing which SM/CTA the caller asked for (the package doe
 
 import bisect
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -642,6 +642,160 @@ def _pick_micro_zoom_window(
     return None, "single CTA already fills window without >32 iterations"
 
 
+def _draw_tile_separators(
+    ax: Any,
+    panel: Panel,
+    probe: ProbeSpec,
+    bars: np.ndarray,
+    dense_rows: set[int],
+    px_per_us: float,
+    *,
+    is_zoom: bool,
+    has_sub_strip: Callable[[int], bool],
+) -> None:
+    """Draw crisp anti-fusion white dividers between adjacent unfolded tiles."""
+    from matplotlib.collections import LineCollection
+
+    x0_ax, x1_ax = panel.span
+    top_bars = bars[(bars["level"] == 0) & (bars["kind"] >= 0)]
+    t_sep_wide: list[list[tuple[float, float]]] = []
+    t_sep_med: list[list[tuple[float, float]]] = []
+    t_sep_compact: list[list[tuple[float, float]]] = []
+    for row_id in np.unique(top_bars["row"]).tolist() if len(top_bars) else ():
+        if row_id in dense_rows:
+            continue
+        sub_t = top_bars[top_bars["row"] == row_id]
+        if len(sub_t) < 2:
+            continue
+        ord_t = np.argsort(sub_t["start"], kind="mergesort")
+        s_arr = sub_t["start"][ord_t].tolist()
+        e_arr = sub_t["end"][ord_t].tolist()
+        k_arr = sub_t["kind"][ord_t].tolist()
+        clipped = [
+            (max(x0_ax, s), min(x1_ax, e), k)
+            for s, e, k in zip(s_arr, e_arr, k_arr, strict=True)
+            if min(x1_ax, e) > max(x0_ax, s)
+            and (
+                (min(x1_ax, e) - max(x0_ax, s)) * px_per_us >= 1.2
+                or not bool(probe.regions[int(k)].waiting)
+            )
+        ]
+        if len(clipped) < 2:
+            continue
+        has_s = has_sub_strip(row_id)
+        h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
+        y_lo, y_hi = yc - h / 2.0, yc + h / 2.0
+        last_x = -math.inf
+        for (ps, pe, pk), (ns, ne, nk) in zip(clipped, clipped[1:], strict=False):
+            gap_px = (ns - pe) * px_per_us
+            if not (-1e-6 <= gap_px < 2.2):
+                continue
+            if pk != nk and not is_zoom:
+                continue
+            local_px = min(pe - ps, ne - ns) * px_per_us
+            if local_px < 3.4:
+                continue
+            x_cut = min(max(0.5 * (pe + ns), x0_ax), x1_ax)
+            if local_px >= 12.0:
+                min_gap, bkt = 6.0, t_sep_wide
+            elif local_px >= 5.5:
+                min_gap, bkt = 4.2, t_sep_med
+            else:
+                min_gap, bkt = 3.4, t_sep_compact
+            if (x_cut - last_x) * px_per_us >= min_gap:
+                bkt.append([(x_cut, y_lo), (x_cut, y_hi)])
+                last_x = x_cut
+    if t_sep_wide:
+        ax.add_collection(LineCollection(
+            t_sep_wide, colors="#FFFFFF",
+            linewidths=1.55 if is_zoom else 1.35, zorder=2.085,
+        ))
+    if t_sep_med:
+        ax.add_collection(LineCollection(
+            t_sep_med, colors="#FFFFFF",
+            linewidths=1.05 if is_zoom else 0.90, zorder=2.085,
+        ))
+    if t_sep_compact:
+        ax.add_collection(LineCollection(
+            t_sep_compact, colors="#FFFFFF",
+            linewidths=0.65, alpha=0.88, zorder=2.085,
+        ))
+
+
+def _draw_folded_envelopes(
+    ax: Any,
+    panel: Panel,
+    px_per_us: float,
+    *,
+    has_sub_strip: Callable[[int], bool],
+) -> None:
+    """Draw folded Panel C CTA capsule outlines and anti-fusion wave separators."""
+    from matplotlib.collections import LineCollection
+
+    x0_ax, x1_ax = panel.span
+    by_row_env: dict[int, list[tuple[float, float]]] = {}
+    capsule_segs_by_row: dict[int, list[tuple[float, float]]] = {}
+    for row_r, _cid, c_s, c_e in panel.cta_envelopes:
+        a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
+        if b_c <= a_c:
+            continue
+        by_row_env.setdefault(row_r, []).append((a_c, b_c))
+        if (b_c - a_c) * px_per_us >= 6.0:
+            capsule_segs_by_row.setdefault(row_r, []).append((a_c, b_c - a_c))
+
+    for row_r, segs_r in capsule_segs_by_row.items():
+        has_s = has_sub_strip(row_r)
+        eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
+        ax.broken_barh(
+            segs_r, (ey - eh / 2.0, eh),
+            facecolors="none", edgecolors="#334155", linewidth=0.68, zorder=3.55,
+        )
+
+    sep_wide: list[list[tuple[float, float]]] = []
+    sep_narrow: list[list[tuple[float, float]]] = []
+    sep_dense: list[list[tuple[float, float]]] = []
+    for row_r, env_list in by_row_env.items():
+        if len(env_list) < 2:
+            continue
+        env_list.sort(key=lambda iv: (iv[0], iv[1]))
+        has_s = has_sub_strip(row_r)
+        eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
+        y_lo, y_hi = ey - eh / 2.0 - 0.02, ey + eh / 2.0 + (0.005 if has_s else 0.02)
+        last_x = -math.inf
+        for (prev_s, prev_e), (next_s, next_e) in zip(env_list, env_list[1:], strict=False):
+            if (next_s - prev_e) * px_per_us >= 6.0:
+                continue
+            x_cut = min(max(0.5 * (prev_e + next_s), x0_ax), x1_ax)
+            local_px = min(prev_e - prev_s, next_e - next_s) * px_per_us
+            if local_px >= 10.0:
+                min_gap_px, bucket = 6.0, sep_wide
+            elif local_px >= 4.5:
+                min_gap_px, bucket = 4.0, sep_narrow
+            else:
+                min_gap_px, bucket = 3.0, sep_dense
+            if (x_cut - last_x) * px_per_us >= min_gap_px:
+                bucket.append([(x_cut, y_lo), (x_cut, y_hi)])
+                last_x = x_cut
+    if sep_wide:
+        ax.add_collection(LineCollection(
+            sep_wide, colors="#FFFFFF", linewidths=2.0, zorder=3.65,
+        ))
+        ax.add_collection(LineCollection(
+            sep_wide, colors="#0F172A", linewidths=0.95, zorder=3.75,
+        ))
+    if sep_narrow:
+        ax.add_collection(LineCollection(
+            sep_narrow, colors="#FFFFFF", linewidths=1.1, zorder=3.65,
+        ))
+        ax.add_collection(LineCollection(
+            sep_narrow, colors="#0F172A", linewidths=0.65, zorder=3.75,
+        ))
+    if sep_dense:
+        ax.add_collection(LineCollection(
+            sep_dense, colors="#0F172A", linewidths=0.50, alpha=0.75, zorder=3.75,
+        ))
+
+
 def _draw_warp_panel(
     ax: Any, panel: Panel, probe: ProbeSpec, colours: list[tuple[float, float, float]],
     *, is_zoom: bool, yt_fs: float, plot_w_px: float,
@@ -912,69 +1066,10 @@ def _draw_warp_panel(
 
         # 1a. Crisp per-tile anti-fusion white dividers on unfolded rows (Panel C & Panel D)
         if not panel.folded and x1_ax > x0_ax:
-            top_bars = bars[(bars["level"] == 0) & (bars["kind"] >= 0)]
-            t_sep_wide: list[list[tuple[float, float]]] = []
-            t_sep_med: list[list[tuple[float, float]]] = []
-            t_sep_compact: list[list[tuple[float, float]]] = []
-            for row_id in np.unique(top_bars["row"]).tolist() if len(top_bars) else ():
-                if row_id in dense_rows:
-                    continue
-                sub_t = top_bars[top_bars["row"] == row_id]
-                if len(sub_t) < 2:
-                    continue
-                ord_t = np.argsort(sub_t["start"], kind="mergesort")
-                s_arr = sub_t["start"][ord_t].tolist()
-                e_arr = sub_t["end"][ord_t].tolist()
-                k_arr = sub_t["kind"][ord_t].tolist()
-                clipped = [
-                    (max(x0_ax, s), min(x1_ax, e), k)
-                    for s, e, k in zip(s_arr, e_arr, k_arr, strict=True)
-                    if min(x1_ax, e) > max(x0_ax, s)
-                    and (
-                        (min(x1_ax, e) - max(x0_ax, s)) * px_per_us >= 1.2
-                        or not bool(probe.regions[int(k)].waiting)
-                    )
-                ]
-                if len(clipped) < 2:
-                    continue
-                has_s = _has_sub_strip(row_id)
-                h, yc = (0.42, row_id - 0.18) if has_s else (0.72, float(row_id))
-                y_lo, y_hi = yc - h / 2.0, yc + h / 2.0
-                last_x = -math.inf
-                for (ps, pe, pk), (ns, ne, nk) in zip(clipped, clipped[1:], strict=False):
-                    gap_px = (ns - pe) * px_per_us
-                    if not (-1e-6 <= gap_px < 2.2):
-                        continue
-                    if pk != nk and not is_zoom:
-                        continue
-                    local_px = min(pe - ps, ne - ns) * px_per_us
-                    if local_px < 3.4:
-                        continue
-                    x_cut = min(max(0.5 * (pe + ns), x0_ax), x1_ax)
-                    if local_px >= 12.0:
-                        min_gap, bkt = 6.0, t_sep_wide
-                    elif local_px >= 5.5:
-                        min_gap, bkt = 4.2, t_sep_med
-                    else:
-                        min_gap, bkt = 3.4, t_sep_compact
-                    if (x_cut - last_x) * px_per_us >= min_gap:
-                        bkt.append([(x_cut, y_lo), (x_cut, y_hi)])
-                        last_x = x_cut
-            if t_sep_wide:
-                ax.add_collection(LineCollection(
-                    t_sep_wide, colors="#FFFFFF",
-                    linewidths=1.55 if is_zoom else 1.35, zorder=2.085,
-                ))
-            if t_sep_med:
-                ax.add_collection(LineCollection(
-                    t_sep_med, colors="#FFFFFF",
-                    linewidths=1.05 if is_zoom else 0.90, zorder=2.085,
-                ))
-            if t_sep_compact:
-                ax.add_collection(LineCollection(
-                    t_sep_compact, colors="#FFFFFF",
-                    linewidths=0.65, alpha=0.88, zorder=2.085,
-                ))
+            _draw_tile_separators(
+                ax, panel, probe, bars, dense_rows, px_per_us,
+                is_zoom=is_zoom, has_sub_strip=_has_sub_strip,
+            )
 
         waits = bars[bars["kind"] == WAIT]
         if len(waits):
@@ -995,67 +1090,7 @@ def _draw_warp_panel(
 
     # 1b. Foreground CTA capsule outlines & anti-fusion wave separators on folded Panel C
     if panel.folded and panel.cta_envelopes:
-        by_row_env: dict[int, list[tuple[float, float]]] = {}
-        capsule_segs_by_row: dict[int, list[tuple[float, float]]] = {}
-        for row_r, _cid, c_s, c_e in panel.cta_envelopes:
-            a_c, b_c = max(x0_ax, c_s), min(x1_ax, c_e)
-            if b_c <= a_c:
-                continue
-            by_row_env.setdefault(row_r, []).append((a_c, b_c))
-            if (b_c - a_c) * px_per_us >= 6.0:
-                capsule_segs_by_row.setdefault(row_r, []).append((a_c, b_c - a_c))
-
-        for row_r, segs_r in capsule_segs_by_row.items():
-            has_s = _has_sub_strip(row_r)
-            eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
-            ax.broken_barh(
-                segs_r, (ey - eh / 2.0, eh),
-                facecolors="none", edgecolors="#334155", linewidth=0.68, zorder=3.55,
-            )
-
-        sep_wide: list[list[tuple[float, float]]] = []
-        sep_narrow: list[list[tuple[float, float]]] = []
-        sep_dense: list[list[tuple[float, float]]] = []
-        for row_r, env_list in by_row_env.items():
-            if len(env_list) < 2:
-                continue
-            env_list.sort(key=lambda iv: (iv[0], iv[1]))
-            has_s = _has_sub_strip(row_r)
-            eh, ey = (0.46, row_r - 0.17) if has_s else (0.74, float(row_r))
-            y_lo, y_hi = ey - eh / 2.0 - 0.02, ey + eh / 2.0 + (0.005 if has_s else 0.02)
-            last_x = -math.inf
-            for (prev_s, prev_e), (next_s, next_e) in zip(env_list, env_list[1:], strict=False):
-                if (next_s - prev_e) * px_per_us >= 6.0:
-                    continue
-                x_cut = min(max(0.5 * (prev_e + next_s), x0_ax), x1_ax)
-                local_px = min(prev_e - prev_s, next_e - next_s) * px_per_us
-                if local_px >= 10.0:
-                    min_gap_px, bucket = 6.0, sep_wide
-                elif local_px >= 4.5:
-                    min_gap_px, bucket = 4.0, sep_narrow
-                else:
-                    min_gap_px, bucket = 3.0, sep_dense
-                if (x_cut - last_x) * px_per_us >= min_gap_px:
-                    bucket.append([(x_cut, y_lo), (x_cut, y_hi)])
-                    last_x = x_cut
-        if sep_wide:
-            ax.add_collection(LineCollection(
-                sep_wide, colors="#FFFFFF", linewidths=2.0, zorder=3.65,
-            ))
-            ax.add_collection(LineCollection(
-                sep_wide, colors="#0F172A", linewidths=0.95, zorder=3.75,
-            ))
-        if sep_narrow:
-            ax.add_collection(LineCollection(
-                sep_narrow, colors="#FFFFFF", linewidths=1.1, zorder=3.65,
-            ))
-            ax.add_collection(LineCollection(
-                sep_narrow, colors="#0F172A", linewidths=0.65, zorder=3.75,
-            ))
-        if sep_dense:
-            ax.add_collection(LineCollection(
-                sep_dense, colors="#0F172A", linewidths=0.50, alpha=0.75, zorder=3.75,
-            ))
+        _draw_folded_envelopes(ax, panel, px_per_us, has_sub_strip=_has_sub_strip)
 
     # 2. Lower async depth strip + adaptive LOD indigo ▼ issue pins
     pin_stems, pin_x, pin_y, tick_segs = [], [], [], []

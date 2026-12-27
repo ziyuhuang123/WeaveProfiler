@@ -6,8 +6,10 @@ import json
 import math
 import sqlite3
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from contextlib import suppress
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -367,12 +369,44 @@ def _recorded_origin(run: Path, pid: int) -> tuple[int, bool] | None:
     return None
 
 
+def _biu_launch_error(
+    biu: dict, platform: Platform, mixed: bool, start: int, end: int,
+    coverage: dict, error: str | None,
+) -> str | None:
+    """Validate one candidate without certifying or rejecting any sibling launch."""
+    if mixed and not error:
+        for group in platform.unit_groups:
+            seen = coverage.get(group.name, {}).get("sampled", 0)
+            if seen != group.count:
+                error = f"missing MIX streams: {seen}/{group.count} {group.name}"
+                break
+    if error:
+        kind = "invalid" if "all-zero" in error else "overflowed/truncated"
+        return f"BIU Perf {kind} recorded launch: {error}"
+    # Also check the actual binned series in each active family. A short
+    # dispatch may have too few raw intervals for a percentage check.
+    duration = max(0, end - start)
+    period_ns = max(1.0, 1e9 / max(int(biu["nominal_hz"]), 1))
+    for rows in (biu["aic_rows"], biu["aiv_rows"]):
+        if not rows:
+            continue
+        first = bisect_left(rows, start, key=itemgetter(0))
+        stop = bisect_right(rows, end, key=itemgetter(0))
+        if first == stop or (
+            duration >= 10.0 * period_ns and rows[stop - 1][0] - rows[first][0] < 0.70 * duration
+        ):
+            cycles = biu["period_cycles"]
+            return f"BIU Perf buffer overflowed/truncated recorded launch at {cycles} cyc"
+    return None
+
+
 def read_metric_rows(
     dev_dir: Path, platform: Platform, hz: int, offset: int,
     tasks: Sequence[tuple[str, int, int]], session_ns: int,
     *, recorded_origin: tuple[int, bool] | None = None,
+    window_quality: list[tuple[int, int, str | None]] | None = None,
 ) -> tuple[np.ndarray, str, int | None, bool]:
-    """Decode BIU Perf when present and valid for the recorded launch, else PMU/QoS/HBM."""
+    """Decode BIU or fall back to PMU/QoS/HBM. Defer multi-task checks to the launch resolver."""
     dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
     if not tasks:
         return np.zeros(0, dtype=dtype), "no dispatch in the traced range", None, False
@@ -382,44 +416,27 @@ def read_metric_rows(
     lo, hi = min(s for _n, s, _e in tasks), max(e for _n, _s, e in tasks)
     boost = _boost_mhz(dev_dir)
     ref_mhz = boost if math.isfinite(boost) and boost > 0 else 1800.0
-    tick, mixed = recorded_origin if recorded_origin and len(tasks) == 1 else (None, False)
+    tick, mixed = recorded_origin or (None, False)
     biu = ascend_biu.read_biu_perf(
         dev_dir, anchor[0], anchor[1], lo, hi, ref_mhz=ref_mhz,
         task_windows=[(s, e) for _n, s, e in tasks], recorded_tick=tick,
     )
-    error = biu.get("coverage_error") if biu else None
-    if mixed and biu and not error:
-        for group in platform.unit_groups:
-            seen = biu["coverage"].get(group.name, {}).get("sampled", 0)
-            if seen != group.count:
-                error = f"missing MIX streams: {seen}/{group.count} {group.name}"
-                break
-    if error:
-        arr, lbl, rate, _ = _metric_rows_pmu(dev_dir, platform, hz, offset, tasks, session_ns)
-        kind = "invalid" if "all-zero" in error else "overflowed/truncated"
-        reason = f"BIU Perf {kind} recorded launch: {error}"
-        return arr, f"{lbl} ({reason})", rate, False
+    if biu:
+        audits = biu.get("window_coverage") or [
+            (s, e, biu.get("coverage", {}), biu.get("coverage_error")) for _, s, e in tasks
+        ]
+        checks = [
+            (s, e, _biu_launch_error(biu, platform, mixed, s, e, coverage, error))
+            for s, e, coverage, error in audits
+        ]
+        if window_quality is not None and len(tasks) > 1 and biu.get("window_coverage"):
+            window_quality.extend(checks)
+        elif reason := next((err for _, _, err in checks if err), None):
+            arr, lbl, rate, _ = _metric_rows_pmu(dev_dir, platform, hz, offset, tasks, session_ns)
+            return arr, f"{lbl} ({reason})", rate, False
     if biu is None or (not biu["aic_rows"] and not biu["aiv_rows"]):
         arr, lbl, rate, _ = _metric_rows_pmu(dev_dir, platform, hz, offset, tasks, session_ns)
         return arr, f"{lbl} (BIU Perf had no unambiguous recorded-launch samples)", rate, False
-    # Guard against BIU ring-buffer overflow dropping or truncating the final (recorded) launch
-    # in ANY active engine family (AIC or AIV).
-    last_s, last_e = tasks[-1][1], tasks[-1][2]
-    last_dur = max(0, last_e - last_s)
-    period_ns = max(1.0, 1e9 / max(int(biu["nominal_hz"]), 1))
-    families = [rows for rows in (biu["aic_rows"], biu["aiv_rows"]) if rows]
-    truncated = False
-    for fam_rows in families:
-        fam_ts = [ts for ts, _v in fam_rows if last_s <= ts <= last_e]
-        if not fam_ts or (
-            last_dur >= 10.0 * period_ns and (max(fam_ts) - min(fam_ts)) < 0.70 * last_dur
-        ):
-            truncated = True
-            break
-    if truncated:
-        arr, lbl, rate, _ = _metric_rows_pmu(dev_dir, platform, hz, offset, tasks, session_ns)
-        why = f"BIU Perf buffer overflowed/truncated recorded launch at {biu['period_cycles']} cyc"
-        return arr, f"{lbl} ({why})", rate, False
     bandwidth, bw_label = _bandwidth_samples(dev_dir, lo, hi)
     merged: dict[int, dict[str, list[float]]] = {}
     for ts, vals in [*biu["aic_rows"], *biu["aiv_rows"], *biu["clock_rows"], *bandwidth]:
@@ -427,6 +444,10 @@ def read_metric_rows(
         for name, value in vals.items():
             row.setdefault(name, []).append(float(value))
     arr = _pack_merged_rows(merged, platform, boost, offset, session_ns, dtype)
+    origin = "; shared CNTVCT" if tick is not None else ""
+    if len(tasks) > 1:
+        lbl = f"BIU Perf {biu['period_cycles']} cyc (per-launch coverage{origin}); {bw_label}"
+        return arr, lbl, int(biu["nominal_hz"]), True
     cov_parts: list[str] = []
     for fam, cov_k, seen_k in (
         ("AIC", "aic_cores_covered", "aic_streams_seen"),
@@ -442,6 +463,5 @@ def read_metric_rows(
     )
     if quality:
         quality = f"; {quality}, {biu['dropped_intervals']} discarded intervals"
-    origin = "; shared CNTVCT" if tick is not None else ""
     lbl = f"BIU Perf {biu['period_cycles']} cyc ({cov}{origin}{quality}); {bw_label}"
     return arr, lbl, int(biu["nominal_hz"]), True

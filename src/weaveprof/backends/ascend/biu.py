@@ -27,9 +27,7 @@ import numpy as np
 
 # Hardware constants for Ascend 910B (dav-c220) BIU Perf.
 CNTVCT_TICK_NS = 20  # 50 MHz system counter (exact same clock as get_sys_cnt()).
-FLOW_MAX_CYCLES = 4096  # 12-bit busy-cycle counters -> period must be <= 4095.
-MAX_SAFE_PERIOD_CYCLES = 4095
-DEFAULT_BIU_FREQ_CYCLES = 600  # Nominal 3 MHz (333 ns) at 1,800 MHz boost.
+MAX_SAFE_PERIOD_CYCLES = 4095  # 12-bit busy-cycle counters.
 CLOCK_WINDOW_US = 50.0  # 50 us window -> 0.04% (0.72 MHz) tick-quantization floor.
 _FLUX_MASK = 0xFFFFFF  # 24-bit cumulative byte counters in FlowBean.
 _CYCLE_MASK = 0xFFF  # 12-bit cumulative busy-cycle counters in CyclesBean.
@@ -284,7 +282,7 @@ def _decode_assigned_burst(
 def _decode_stream(
     paths: Sequence[Path] | bytes, core_type: str, group_id: int, freq: int,
     dev_cntvct: int, host_mon: int, ref_mhz: float, task_windows: Sequence[tuple[int, int]],
-    *, shared_clock: bool = False,
+    *, shared_clock: bool = False, recorded_ns: int | None = None,
 ) -> BiuCoreTrace | None:
     """Decode one physical core's slices and assign bursts uniquely across launches."""
     if freq <= 0 or freq > MAX_SAFE_PERIOD_CYCLES or not task_windows:
@@ -329,7 +327,12 @@ def _decode_stream(
     if shared_clock:
         # BIU can start before kernel entry. Moving each core's first sample to
         # entry would destroy real cross-core phase differences on this clock.
-        assigned = {idx: (start, end, 0) for idx, (start, end, _) in assigned.items()}
+        # Keep the one-to-one assignment above. Test each candidate against
+        # the recorder using *only its own burst*, never a neighbour's samples.
+        assigned = {
+            idx: (start, end, sorted_wins[idx][0] - recorded_ns if recorded_ns is not None else 0)
+            for idx, (start, end, _) in assigned.items()
+        }
     parts = [
         part for w_i, (w_lo, w_hi) in enumerate(sorted_wins)
         if (m := assigned.get(w_i)) is not None
@@ -367,6 +370,7 @@ def has_biu_data(dev_dir: Path) -> bool:
 
 def _recorded_coverage(
     traces: Sequence[BiuCoreTrace], seen: int, window: tuple[int, int], period_ns: float,
+    *, ordered: bool,
 ) -> dict[str, int | float]:
     """Measure valid time per stream before a surviving core can mask missing peers.
 
@@ -378,7 +382,11 @@ def _recorded_coverage(
     duration = max(1, hi - lo)
     sampled, min_valid, max_gap = 0, duration, 0
     for tr in traces:
-        mask = (tr.host_ns > lo) & (tr.host_ns <= hi)
+        # Avoid rescanning the entire high-rate series for every launch.
+        if ordered:
+            mask = slice(*tr.host_ns.searchsorted([lo, hi], side="right"))
+        else:
+            mask = (tr.host_ns > lo) & (tr.host_ns <= hi)
         ends = tr.host_ns[mask]
         if not ends.size:
             continue
@@ -412,7 +420,7 @@ def read_biu_perf(
     task_windows: Sequence[tuple[int, int]] | None = None,
     *, recorded_tick: int | None = None,
 ) -> dict[str, Any] | None:
-    """Decode BIU streams. Rows with a coverage_error are diagnostic only."""
+    """Decode BIU streams and audit each launch before merging the samples."""
     data_dir = dev_dir / "data"
     if not data_dir.is_dir():
         return None
@@ -430,12 +438,15 @@ def read_biu_perf(
 
     freq = _biu_period_cycles(dev_dir)
     windows = sorted((int(w[0]), int(w[1])) for w in (task_windows or [(lo_ns, hi_ns)]))
-    if recorded_tick is not None:
-        if len(windows) != 1:
-            raise ValueError("one recorded origin requires a single launch")
+    recorded_ns = None
+    if recorded_tick is not None and len(windows) == 1:
         # align_hardware subtracts the dispatch start. Express the shared device
         # clock on that axis, with t=0 at the first recorder entry on any core.
         dev_cntvct, host_mon = recorded_tick, windows[0][0]
+    elif recorded_tick is not None:
+        # Keep the independent time.db anchor for assigning bursts. The recorder
+        # tick has no launch ordinal and cannot be used to select a task here.
+        recorded_ns = host_mon + (recorded_tick - dev_cntvct) * CNTVCT_TICK_NS
     aic_traces: list[BiuCoreTrace] = []
     aiv_traces: list[BiuCoreTrace] = []
     aic_streams_seen = sum(1 for ctype, _gid in grouped if ctype == "aic")
@@ -452,7 +463,7 @@ def read_biu_perf(
             continue
         tr = _decode_stream(
             blob, ctype, gid, freq, dev_cntvct, host_mon, ref_mhz, windows,
-            shared_clock=recorded_tick is not None,
+            shared_clock=recorded_tick is not None, recorded_ns=recorded_ns,
         )
         if tr is None:
             continue
@@ -540,22 +551,43 @@ def read_biu_perf(
         if fs_l:
             clock_rows.append((float(np.mean(ts_l)), {"aicore_mhz": float(np.median(fs_l))}))
 
+    ordered = len(windows) > 1 and all(
+        np.all(tr.host_ns[1:] >= tr.host_ns[:-1]) for tr in (*aic_traces, *aiv_traces)
+    )
+    window_coverage = []
+    latest_end = windows[0][0]
+    for idx, window in enumerate(windows):
+        coverage = {
+            name: _recorded_coverage(traces, seen, window, 1e9 / nominal_hz, ordered=ordered)
+            for name, traces, seen in (
+                ("AIC", aic_traces, aic_streams_seen), ("AIV", aiv_traces, aiv_streams_seen)
+            ) if seen
+        }
+        errors = [
+            f"{name} {info['sampled']}/{info['seen']} streams, "
+            f"min valid {info['min_valid_pct']:.2f}%, max gap {info['max_gap_ns']} ns"
+            for name, info in coverage.items() if not info["ok"]
+        ]
+        if zero_streams:
+            errors.append(f"{zero_streams} all-zero raw streams")
+        # A sampled time series has no task ID with which to separate concurrent dispatches.
+        if window[0] < latest_end or (idx + 1 < len(windows) and windows[idx + 1][0] < window[1]):
+            errors.append("overlapping launch windows")
+        latest_end = max(latest_end, window[1])
+        window_coverage.append((*window, coverage, "; ".join(errors) or None))
+    # Callers without a resolved launch must not treat a good sibling as proof
+    # of coverage. Keep the original single-launch fields conservative.
     coverage = {
-        name: _recorded_coverage(traces, seen, windows[-1], 1e9 / nominal_hz)
-        for name, traces, seen in (
-            ("AIC", aic_traces, aic_streams_seen), ("AIV", aiv_traces, aiv_streams_seen)
-        ) if seen
+        name: min(
+            (cov[name] for _, _, cov, _ in window_coverage),
+            key=lambda c: (c["sampled"], c["ok"], c["min_valid_pct"]),
+        )
+        for name in window_coverage[0][2]
     }
-    errors = [
-        f"{name} {info['sampled']}/{info['seen']} streams, "
-        f"min valid {info['min_valid_pct']:.2f}%, max gap {info['max_gap_ns']} ns"
-        for name, info in coverage.items() if not info["ok"]
-    ]
-    if zero_streams:
-        errors.append(f"{zero_streams} all-zero raw streams")
     return {
         "period_cycles": freq, "nominal_hz": nominal_hz,
-        "coverage": coverage, "coverage_error": "; ".join(errors) or None,
+        "window_coverage": window_coverage, "coverage": coverage,
+        "coverage_error": next((err for _, _, _, err in window_coverage if err), None),
         "aic_rows": aic_rows, "aiv_rows": aiv_rows, "clock_rows": clock_rows,
         "aic_cores_covered": coverage.get("AIC", {}).get("sampled", 0),
         "aiv_cores_covered": coverage.get("AIV", {}).get("sampled", 0),

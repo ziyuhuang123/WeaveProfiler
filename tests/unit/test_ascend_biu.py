@@ -392,3 +392,21 @@ def test_long_interlaunch_delay_uses_each_launch_clock_offset(tmp_path: Path) ->
     assert res is not None and res["coverage_error"] is None
     assert len(res["aic_rows"]) == 2000
     assert [row["aic_mac"] for _, row in res["aic_rows"]] == [1.0] * 1000 + [0.0] * 1000
+
+
+def test_overlapping_dispatches_do_not_certify_each_other_or_reject_a_later_one(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    windows = [(s, s + 100_000) for s in (1_000_000, 1_080_000, 4_000_000)]
+    blob = b"".join(
+        _pack_aic_record(i, 1800, 100 + start // 20 + 50 * i, cube=i * 900)
+        for start, _ in windows for i in range(101)
+    )
+    (data / "instr.group_1_aic.0.slice_0").write_bytes(blob)
+    res = biu.read_biu_perf(tmp_path, 100, 0, windows[0][0], windows[-1][1], task_windows=windows)
+    assert res is not None
+    first, second, later = res["window_coverage"]
+    assert "overlapping" in first[3] and "overlapping" in second[3]
+    assert later[3] is None and later[2]["AIC"]["min_valid_pct"] == 100.0

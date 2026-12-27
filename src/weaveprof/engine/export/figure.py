@@ -1321,62 +1321,19 @@ def _select_legend_regions(
     return tuple(kept), len(minor_exec)
 
 
-def _draw(
-    panels: list[Panel], timeline: Timeline, probe: ProbeSpec, capture: CaptureData | None,
-    path: Path, notes: Sequence[str] = (), hardware: np.ndarray | None = None,
-    hardware_why: str | None = None, flagged: frozenset[int] = frozenset(),
-    curves: Sequence[Any] = (), device_name: str | None = None, arch: str | None = None,
-    hw_freq_hz: int | None = None, hw_observed_freq_hz: int | None = None,
-    n_gpus: int = 1, gpu_index: int = 0,
-    diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
-    power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
-    multi_gpu: MultiGpuOverview | None = None,
-    unit_name: str = "SM", lane_group_name: str = "warp",
-    block_name: str = "CTA",
-    hardware_resolution: str = "time_series",
-) -> dict[str, Any]:
-    """Render the multi-panel overview PNG at 260 DPI."""
-    _cache_chosen()
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-    from matplotlib.gridspec import GridSpec
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
+def _build_legend_handles(
+    panels: Sequence[Panel], timeline: Timeline, probe: ProbeSpec,
+    flagged: frozenset[int], multi_gpu: MultiGpuOverview | None,
+) -> tuple[list[tuple[float, float, float]], list[Any]]:
+    """Region colours and the ordered top-legend handles for the panels being drawn.
 
-    panel_b = panels[0]
-    per_dispatch = hardware_resolution == "per_dispatch"
-    plotted_hw = _prepare_hardware_curves(
-        hardware, curves, span=panel_b.span, resolution=hardware_resolution
-    )
-    has_hw = bool(plotted_hw)
-    clock_curve = _prepare_clock_strip(
-        hardware, span=panel_b.span, per_dispatch=per_dispatch, unit_name=unit_name
-    )
-    has_clock = clock_curve is not None
-    ref_arr = (
-        np.asarray(hardware[CLOCK_MAX_CURVE], dtype=np.float64)
-        if has_clock and hardware is not None and CLOCK_MAX_CURVE in (hardware.dtype.names or ())
-        else np.zeros(0)
-    )
-    clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
-    mixed_rates = (
-        not per_dispatch
-        and len(_distinct_rates([*plotted_hw, *([clock_curve] if clock_curve is not None else [])]))
-        > 1
-    )
-    plotted_power = _prepare_power_strip(power, span=panel_b.span)
-    run_power_strip = None if plotted_power is not None else _prepare_run_power_strip(power_block)
-    has_in_win_power = plotted_power is not None
-    power_is_full_run = run_power_strip is not None
-    has_power = has_in_win_power or power_is_full_run
-    power_card = _prepare_power_card_item(plotted_power, power_block, span=panel_b.span)
-    card_items = (
-        plotted_hw
-        + ([clock_curve] if clock_curve is not None else [])
-        + ([power_card] if power_card is not None else [])
-    )
-    has_card = bool(card_items)
-    zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
+    One handle per kept region, then the minor-stage summary and whichever async /
+    unobserved / idle markers the panels actually exhibit, falling back to a single
+    `CTA active` swatch when nothing else is present.
+    """
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
     has_async_depth = any(
         d > 0 for p in panels for s in p.async_strips for _, _, d in s.segments
     ) or any(bool(p.async_rail_spans) for p in panels)
@@ -1440,6 +1397,111 @@ def _draw(
         )
     if not handles:
         handles.append(Patch(facecolor="#CBD5E1", edgecolor="#475569", label="CTA active"))
+    return colours, handles
+
+
+def _draw_header(
+    figure: Any, fig_h: float, main_title: str, main_suffix: str, subtitle: str,
+    has_hw: bool, notes: Sequence[str], leg1_rows: list[list[Any]],
+) -> tuple[list[tuple[Any, str]], list[Any], Any, Any]:
+    """Place the main title, subtitle, hardware notes and balanced region legends.
+
+    Returns the header artists paired with their rescue suffixes, the region legend
+    objects, and the title/subtitle artists so the caller can record their final text.
+    """
+    header_specs: list[tuple[Any, str]] = []
+    cursor_in = 0.22
+    title_art = figure.text(
+        0.5, 1.0 - cursor_in / fig_h, main_title, ha="center", va="top",
+        fontsize=14.5, fontweight="bold", color="#0F172A",
+    )
+    header_specs.append((title_art, main_suffix))
+    cursor_in += 0.32
+    sub_art = figure.text(
+        0.5, 1.0 - cursor_in / fig_h, subtitle, ha="center", va="top", fontsize=9.5, color="#475569"
+    )
+    header_specs.append((sub_art, ""))
+    cursor_in += 0.24
+
+    if has_hw and notes:
+        for note in notes:
+            n_art = figure.text(
+                0.5, 1.0 - cursor_in / fig_h, f"note: {note}", ha="center", va="top",
+                fontsize=8.4, style="italic", color="#92400E",
+            )
+            header_specs.append((n_art, ""))
+            cursor_in += 0.22
+        cursor_in += 0.04
+
+    region_legends: list[Any] = []
+    for row_handles in leg1_rows:
+        leg_row = figure.legend(
+            handles=row_handles, loc="upper center", bbox_to_anchor=(0.5, 1.0 - cursor_in / fig_h),
+            ncol=len(row_handles), frameon=False, fontsize=8.8,
+            handlelength=1.4, handletextpad=0.45, columnspacing=1.15,
+        )
+        region_legends.append(leg_row)
+        cursor_in += 0.27
+    cursor_in += 0.08
+    return header_specs, region_legends, title_art, sub_art
+
+
+def _draw(
+    panels: list[Panel], timeline: Timeline, probe: ProbeSpec, capture: CaptureData | None,
+    path: Path, notes: Sequence[str] = (), hardware: np.ndarray | None = None,
+    hardware_why: str | None = None, flagged: frozenset[int] = frozenset(),
+    curves: Sequence[Any] = (), device_name: str | None = None, arch: str | None = None,
+    hw_freq_hz: int | None = None, hw_observed_freq_hz: int | None = None,
+    n_gpus: int = 1, gpu_index: int = 0,
+    diagnostic_grade: str | None = None, hardware_alignment_note: str | None = None,
+    power: np.ndarray | None = None, power_block: Mapping[str, Any] | None = None,
+    multi_gpu: MultiGpuOverview | None = None,
+    unit_name: str = "SM", lane_group_name: str = "warp",
+    block_name: str = "CTA",
+    hardware_resolution: str = "time_series",
+) -> dict[str, Any]:
+    """Render the multi-panel overview PNG at 260 DPI."""
+    _cache_chosen()
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import FancyBboxPatch, Rectangle
+
+    panel_b = panels[0]
+    per_dispatch = hardware_resolution == "per_dispatch"
+    plotted_hw = _prepare_hardware_curves(
+        hardware, curves, span=panel_b.span, resolution=hardware_resolution
+    )
+    has_hw = bool(plotted_hw)
+    clock_curve = _prepare_clock_strip(
+        hardware, span=panel_b.span, per_dispatch=per_dispatch, unit_name=unit_name
+    )
+    has_clock = clock_curve is not None
+    ref_arr = (
+        np.asarray(hardware[CLOCK_MAX_CURVE], dtype=np.float64)
+        if has_clock and hardware is not None and CLOCK_MAX_CURVE in (hardware.dtype.names or ())
+        else np.zeros(0)
+    )
+    clock_has_ref = bool((ref_arr[np.isfinite(ref_arr)] > 0).any())
+    mixed_rates = (
+        not per_dispatch
+        and len(_distinct_rates([*plotted_hw, *([clock_curve] if clock_curve is not None else [])]))
+        > 1
+    )
+    plotted_power = _prepare_power_strip(power, span=panel_b.span)
+    run_power_strip = None if plotted_power is not None else _prepare_run_power_strip(power_block)
+    has_in_win_power = plotted_power is not None
+    power_is_full_run = run_power_strip is not None
+    has_power = has_in_win_power or power_is_full_run
+    power_card = _prepare_power_card_item(plotted_power, power_block, span=panel_b.span)
+    card_items = (
+        plotted_hw
+        + ([clock_curve] if clock_curve is not None else [])
+        + ([power_card] if power_card is not None else [])
+    )
+    has_card = bool(card_items)
+    zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
+    colours, handles = _build_legend_handles(panels, timeline, probe, flagged, multi_gpu)
 
     fig_w = FIG_W
     leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.8)
@@ -1601,40 +1663,9 @@ def _draw(
         sub_parts.append("low probe granularity (F)")
     subtitle = " · ".join(sub_parts)
 
-    header_specs: list[tuple[Any, str]] = []
-    cursor_in = 0.22
-    title_art = figure.text(
-        0.5, 1.0 - cursor_in / fig_h, main_title, ha="center", va="top",
-        fontsize=14.5, fontweight="bold", color="#0F172A",
+    header_specs, region_legends, title_art, sub_art = _draw_header(
+        figure, fig_h, main_title, main_suffix, subtitle, has_hw, notes, leg1_rows
     )
-    header_specs.append((title_art, main_suffix))
-    cursor_in += 0.32
-    sub_art = figure.text(
-        0.5, 1.0 - cursor_in / fig_h, subtitle, ha="center", va="top", fontsize=9.5, color="#475569"
-    )
-    header_specs.append((sub_art, ""))
-    cursor_in += 0.24
-
-    if has_hw and notes:
-        for note in notes:
-            n_art = figure.text(
-                0.5, 1.0 - cursor_in / fig_h, f"note: {note}", ha="center", va="top",
-                fontsize=8.4, style="italic", color="#92400E",
-            )
-            header_specs.append((n_art, ""))
-            cursor_in += 0.22
-        cursor_in += 0.04
-
-    region_legends: list[Any] = []
-    for row_handles in leg1_rows:
-        leg_row = figure.legend(
-            handles=row_handles, loc="upper center", bbox_to_anchor=(0.5, 1.0 - cursor_in / fig_h),
-            ncol=len(row_handles), frameon=False, fontsize=8.8,
-            handlelength=1.4, handletextpad=0.45, columnspacing=1.15,
-        )
-        region_legends.append(leg_row)
-        cursor_in += 0.27
-    cursor_in += 0.08
 
     # --- Panel A ---
     panel_a_texts: list[Any] = []
