@@ -746,3 +746,191 @@ def test_a_driver_without_a_function_is_reported_not_a_crash(tmp_path):
     assert done.returncode == 0, done.stderr
     assert done.stdout.count("libcuda.so.1 has no cuCtxGetCurrent") == 2
     assert "cuGetErrorName" not in done.stderr
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+def test_wp_map_unwinds_partial_failures_and_allows_retry(tmp_path):
+    """Every partial mapping is released in reverse order without hiding its own error."""
+    data = Path(__file__).parent.parent / "data" / "runonce"
+    fake_source = tmp_path / "fake_map_driver.c"
+    fake_source.write_text(
+        r'''
+#include "cuda.h"
+#include <stdio.h>
+#include <string.h>
+
+static char calls[128];
+static int failures[16];
+static void note(char call) {
+    size_t n = strlen(calls);
+    calls[n] = call;
+    calls[n + 1] = 0;
+}
+static CUresult fail_at(int op, char call) {
+    note(call);
+    return failures[op];
+}
+void wp_fake_reset(void) {
+    memset(calls, 0, sizeof calls);
+    memset(failures, 0, sizeof failures);
+}
+void wp_fake_fail(int op, int code) { failures[op] = code; }
+const char* wp_fake_calls(void) { return calls; }
+CUresult cuInit(unsigned int flags) { (void)flags; return CUDA_SUCCESS; }
+CUresult cuGetErrorName(CUresult error, const char** name) {
+    (void)error; *name = "fake CUDA failure"; return CUDA_SUCCESS;
+}
+CUresult cuGetErrorString(CUresult error, const char** text) {
+    (void)error; *text = "fake CUDA failure"; return CUDA_SUCCESS;
+}
+CUresult cuCtxGetCurrent(CUcontext* context) {
+    *context = (CUcontext)1; return CUDA_SUCCESS;
+}
+CUresult cuCtxSetCurrent(CUcontext context) { (void)context; return CUDA_SUCCESS; }
+CUresult cuCtxGetDevice(CUdevice* device) { *device = 0; return CUDA_SUCCESS; }
+CUresult cuCtxSynchronize(void) { return CUDA_SUCCESS; }
+CUresult cuDeviceGet(CUdevice* device, int ordinal) {
+    (void)ordinal; *device = 0; return CUDA_SUCCESS;
+}
+CUresult cuDevicePrimaryCtxRetain(CUcontext* context, CUdevice device) {
+    (void)device; *context = (CUcontext)1; return CUDA_SUCCESS;
+}
+CUresult cuDeviceGetUuid(CUuuid* id, CUdevice device) {
+    (void)device; memset(id, 7, sizeof *id); return CUDA_SUCCESS;
+}
+CUresult cuDeviceGetPCIBusId(char* bus, int size, CUdevice device) {
+    (void)device; snprintf(bus, (size_t)size, "0000:00:00.0"); return CUDA_SUCCESS;
+}
+CUresult cuMemGetAllocationGranularity(
+    unsigned long* granularity, const CUmemAllocationProp* prop, int flags) {
+    (void)prop; (void)flags; *granularity = 4096; return CUDA_SUCCESS;
+}
+CUresult cuMemAddressReserve(
+    CUdeviceptr* out, unsigned long size, unsigned long alignment,
+    CUdeviceptr address, unsigned long long flags) {
+    (void)size; (void)alignment; (void)flags;
+    CUresult error = fail_at(1, 'R');
+    if (!error) *out = address;
+    return error;
+}
+CUresult cuMemAddressFree(CUdeviceptr address, unsigned long size) {
+    (void)address; (void)size; return fail_at(9, 'F');
+}
+CUresult cuMemCreate(
+    CUmemGenericAllocationHandle* handle, unsigned long size,
+    const CUmemAllocationProp* prop, unsigned long long flags) {
+    (void)size; (void)prop; (void)flags;
+    CUresult error = fail_at(2, 'C');
+    if (!error) *handle = 42;
+    return error;
+}
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
+    (void)handle; return fail_at(8, 'H');
+}
+CUresult cuMemMap(
+    CUdeviceptr address, unsigned long size, unsigned long offset,
+    CUmemGenericAllocationHandle handle, unsigned long long flags) {
+    (void)address; (void)size; (void)offset; (void)handle; (void)flags;
+    return fail_at(3, 'M');
+}
+CUresult cuMemUnmap(CUdeviceptr address, unsigned long size) {
+    (void)address; (void)size; return fail_at(7, 'U');
+}
+CUresult cuMemSetAccess(
+    CUdeviceptr address, unsigned long size, const CUmemAccessDesc* desc,
+    unsigned long count) {
+    (void)address; (void)size; (void)desc; (void)count; return fail_at(4, 'A');
+}
+CUresult cuPointerGetAttribute(void* out, int attribute, CUdeviceptr address) {
+    (void)address;
+    CUresult error = fail_at(5, 'G');
+    if (!error && attribute == 7) *(unsigned long long*)out = 777;
+    return error;
+}
+CUresult cuMemsetD8(CUdeviceptr address, unsigned char value, unsigned long size) {
+    (void)address; (void)value; (void)size; return fail_at(6, 'Z');
+}
+CUresult cuMemcpyDtoH(void* host, CUdeviceptr address, unsigned long size) {
+    (void)address; memset(host, 0, size); return CUDA_SUCCESS;
+}
+CUresult cuProfilerStart(void) { return CUDA_SUCCESS; }
+CUresult cuProfilerStop(void) { return CUDA_SUCCESS; }
+''',
+        encoding="utf-8",
+    )
+    library_flag = "-shared" if sys.platform != "darwin" else "-dynamiclib"
+    fake_library = tmp_path / "libcuda.so.1"
+    subprocess.run(
+        [
+            "cc", library_flag, "-fPIC", f"-I{data}", str(fake_source),
+            "-o", str(fake_library),
+        ],
+        check=True,
+    )
+    shim_library = tmp_path / "libwp_map.so"
+    subprocess.run(
+        [
+            "cc", library_flag, "-fPIC", "-std=gnu99", f"-I{data}",
+            str(runonce._SOURCE), "-o", str(shim_library),
+        ]
+        + (["-ldl"] if sys.platform != "darwin" else []),
+        check=True,
+    )
+    check = r'''
+import ctypes
+import sys
+
+lib = ctypes.CDLL(sys.argv[1])
+fake = ctypes.CDLL(sys.argv[2])
+lib.wp_open.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_char_p]
+lib.wp_map.argtypes = [ctypes.c_ulonglong]
+lib.wp_error.restype = ctypes.c_char_p
+for name in ("wp_mapped_size", "wp_buffer_id", "wp_alloc_handle"):
+    getattr(lib, name).restype = ctypes.c_ulonglong
+fake.wp_fake_calls.restype = ctypes.c_char_p
+ordinal = ctypes.c_int()
+uuid = ctypes.create_string_buffer(33)
+bus = ctypes.create_string_buffer(32)
+assert lib.wp_open(ctypes.byref(ordinal), uuid, bus) == 0
+cases = [
+    (3, 43, "RCMHF", "cannot map"),
+    (4, 44, "RCMAUHF", "cannot give access"),
+    (5, 45, "RCMAGUHF", "cannot identify"),
+    (6, 46, "RCMAGZUHF", "cannot clear"),
+]
+for stage, code, expected_calls, message in cases:
+    fake.wp_fake_reset()
+    fake.wp_fake_fail(stage, code)
+    fake.wp_fake_fail(7, 61)
+    fake.wp_fake_fail(8, 62)
+    fake.wp_fake_fail(9, 63)
+    assert lib.wp_map(4096) == code, (stage, lib.wp_error())
+    assert fake.wp_fake_calls().decode() == expected_calls, (stage, fake.wp_fake_calls())
+    assert message in lib.wp_error().decode(), (stage, lib.wp_error())
+    assert lib.wp_mapped_size() == 0
+    assert lib.wp_buffer_id() == 0
+    assert lib.wp_alloc_handle() == 0
+    assert lib.wp_unmap() == 0
+    assert fake.wp_fake_calls().decode() == expected_calls
+
+    fake.wp_fake_reset()
+    assert lib.wp_map(4096) == 0, (stage, lib.wp_error())
+    assert lib.wp_mapped_size() == 4096
+    assert lib.wp_buffer_id() == 777
+    assert lib.wp_alloc_handle() == 42
+    assert lib.wp_unmap() == 0, (stage, lib.wp_error())
+    assert fake.wp_fake_calls().decode() == "RCMAGZUHF"
+    assert lib.wp_mapped_size() == 0
+    assert lib.wp_buffer_id() == 0
+    assert lib.wp_alloc_handle() == 0
+print("map failures=4 reverse-cleanup=ok original-error=ok retry=ok normal=ok")
+'''
+    env = os.environ | {"LD_LIBRARY_PATH": str(tmp_path), "DYLD_LIBRARY_PATH": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-c", check, str(shim_library), str(fake_library)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "map failures=4" in done.stdout and "normal=ok" in done.stdout
