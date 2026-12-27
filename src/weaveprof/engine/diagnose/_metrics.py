@@ -1,39 +1,43 @@
 """Metric extraction and summary-digest helpers for deterministic diagnosis.
 
-Responsible for: verifying summary byte digests against a seal file's `files`
-map, normalizing cross-vendor software/hardware curves, and computing
-warp-time shares, paired async depth, and skew summaries.
-Not responsible for: calling sibling capabilities, ranking hypotheses, or CLI I/O.
+Responsible for: verifying summary byte digests against an authenticated digest
+from `seal.verify()`, normalizing cross-vendor software/hardware curves, and
+computing global warp-time shares, paired async depth, and skew.
+Not responsible for: calling sibling capabilities, reading disk files, ranking
+hypotheses, or CLI I/O.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
+import hmac
 import math
 import re
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from weaveprof.backends.base import MATRIX_ACTIVITY_PCT, VECTOR_ACTIVITY_PCT
-from weaveprof.engine.formats import artifacts
 
 _STG_TOKS = frozenset({"load", "lds", "smem", "l1", "l0", "copy", "staging", "gather"})
 _STG_CATS = frozenset({"memory", "data"})
 _SPLIT = re.compile(r"[^a-z0-9]+")
 
 
-def check_summary_digest(out_dir: Path, raw_summary: bytes) -> str | None:
-    """Return None when `raw_summary` matches the digest recorded in `seal.json`."""
-    try:
-        seal_obj = json.loads((out_dir / "seal.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as err:
-        return f"seal.json unreadable during summary binding check: {err}"
-    expected = (seal_obj.get("files") or {}).get(artifacts.SUMMARY)
+def as_map(v: Any) -> Mapping[str, Any]:
+    return v if isinstance(v, Mapping) else {}
+
+
+def as_seq(v: Any) -> list[Any]:
+    return list(v) if isinstance(v, list | tuple) else []
+
+
+def check_summary_digest(expected_digest: str | None, raw_summary: bytes) -> str | None:
+    """Return None when `raw_summary` matches the authenticated `summary.json` digest."""
+    if not isinstance(expected_digest, str) or not expected_digest.startswith("sha256:"):
+        return "seal verification did not yield an authenticated summary.json digest"
     actual = f"sha256:{hashlib.sha256(raw_summary).hexdigest()}"
-    if not isinstance(expected, str) or expected != actual:
-        return "summary.json bytes changed relative to seal.json digest"
+    if not hmac.compare_digest(expected_digest, actual):
+        return "summary.json bytes changed relative to authenticated seal digest"
     return None
 
 
@@ -112,9 +116,10 @@ def _activity(
 
 def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, Any]:
     """Extract normalized per-GPU software, hardware, and power signals."""
-    hw = g.get("hardware") or {}
-    align, raw_c = hw.get("alignment_confidence"), hw.get("curves") or {}
-    usable = bool(hw.get("available")) and align != "rejected" and isinstance(raw_c, Mapping)
+    hw = as_map(g.get("hardware"))
+    raw_al, raw_c = hw.get("alignment_confidence"), hw.get("curves")
+    align = raw_al if isinstance(raw_al, str) else None
+    usable = hw.get("available") is True and align != "rejected" and isinstance(raw_c, Mapping)
     cs: Mapping[str, Any] = raw_c if usable else {}
 
     active, act_pk, act_unit = _activity(cs, *MATRIX_ACTIVITY_PCT)
@@ -138,7 +143,7 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
     lrx, _ = curve(cs, "link_rx_pct")
     hw_ok = usable and any(v is not None for v in (active, vec, eff, sm_hw, bw, ltx, lrx, clk))
 
-    busy = (g.get("sm") or {}).get("busy_pct") or {}
+    busy = as_map(as_map(g.get("sm")).get("busy_pct"))
     smin, smed, smax = pct(busy.get("min")), pct(busy.get("median")), pct(busy.get("max"))
     if (
         (smin is not None and smed is not None and smin > smed)
@@ -154,18 +159,23 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
         if s0 is not None and s1 is not None and s1 >= s0 and math.isfinite(s1 - s0):
             win, dur = [s0, s1], s1 - s0
 
-    phases = [p for p in (g.get("phases") or []) if isinstance(p, Mapping)]
-    groups = [x for x in (g.get("groups") or []) if isinstance(x, Mapping)]
+    phases = [p for p in as_seq(g.get("phases")) if isinstance(p, Mapping)]
+    groups = [x for x in as_seq(g.get("groups")) if isinstance(x, Mapping)]
     cshare, gw_w, gw_m, pw = _warp_shares(g, phases, groups)
-    aw, adepth = _async_sig(g.get("async") or [])
+    aw, adepth = _async_sig(g.get("async"))
+    wait_pct = max((v for v in (gw_w, pw, aw) if v is not None), default=None)
 
-    p_row = ((summary.get("power") or {}).get("gpus") or {}).get(str(g.get("gpu"))) or {}
-    p_run = p_row.get("run_power_w") or {}
+    raw_gpu = g.get("gpu")
+    gpu_id = raw_gpu if (type(raw_gpu) is int or isinstance(raw_gpu, str)) else None
+    p_gpus = as_map(as_map(summary.get("power")).get("gpus"))
+    p_row = as_map(p_gpus.get(str(gpu_id)))
+    p_run = as_map(p_row.get("run_power_w"))
     pk, mn, lim = num(p_run.get("peak_w")), num(p_run.get("mean_w")), num(p_run.get("limit_w"))
-    p_al = p_row.get("alignment_confidence")
+    raw_pal = p_row.get("alignment_confidence")
+    p_al = raw_pal if isinstance(raw_pal, str) else None
     power = {
-        "available": bool(p_row.get("available")) and p_al != "rejected",
-        "decoupled": bool(p_row.get("decoupled")),
+        "available": p_row.get("available") is True and p_al != "rejected",
+        "decoupled": p_row.get("decoupled") is True,
         "alignment_confidence": p_al,
         "peak_w": pk,
         "mean_w": mn,
@@ -173,16 +183,21 @@ def extract_gpu(g: Mapping[str, Any], summary: Mapping[str, Any]) -> dict[str, A
         "ratio": ratio(pk, lim),
     }
     return {
-        "gpu": g.get("gpu"), "dur": dur, "win": win, "active": active, "act_pk": act_pk,
+        "gpu": gpu_id, "dur": dur, "win": win, "active": active, "act_pk": act_pk,
         "act_unit": act_unit, "vec": vec, "vec_pk": vec_pk, "eff": eff, "eff_pk": eff_pk,
-        "eff_prov": eff_prov, "sm_busy": sm_hw if sm_hw is not None else smed,
+        "eff_prov": eff_prov,
+        "peak_comp": max((v for v in (eff, vec) if v is not None), default=None),
+        "peak_act": max((v for v in (active, vec) if v is not None), default=None),
+        "sm_busy": sm_hw if sm_hw is not None else smed,
         "smin": smin, "smed": smed, "smax": smax, "bw": bw, "bw_pk": bw_pk, "ltx": ltx,
         "lrx": lrx, "clk": clk, "clk_pk": clk_pk, "cmax": cmax, "cmax_pk": cmax_pk,
         "cratio": cratio, "cdrop": ratio(clk, clk_pk), "gw_w": gw_w, "gw_m": gw_m, "pw": pw,
-        "cshare": cshare, "aw": aw, "adepth": adepth, "phases": phases, "groups": groups,
-        "power": power, "hw_ok": hw_ok, "decoupled": bool(hw.get("decoupled")),
+        "cshare": cshare, "aw": aw, "adepth": adepth, "wait_pct": wait_pct,
+        "wait_complete": gw_w is not None,
         "compute_ok": any(v is not None for v in (active, vec, eff)),
-        "same_exec": hw.get("same_execution"), "align": align,
+        "phases": phases, "groups": groups, "power": power, "hw_ok": hw_ok,
+        "decoupled": hw.get("decoupled") is True, "same_exec": hw.get("same_execution"),
+        "align": align,
     }
 
 
@@ -240,8 +255,8 @@ def _warp_shares(
         if wait is None:
             return compute, None, peak, None
     else:
-        if (len(groups) != len(gpu.get("groups") or [])
-                or len(phases) != len(gpu.get("phases") or [])):
+        if (len(groups) != len(as_seq(gpu.get("groups")))
+                or len(phases) != len(as_seq(gpu.get("phases")))):
             return None, None, peak, None
         weights = _legacy_group_times(phases, groups)
         if weights is None:
@@ -261,14 +276,17 @@ def _warp_shares(
     return compute, wait, peak, phase_wait
 
 
-def _async_sig(ops: list[Any]) -> tuple[float | None, float | None]:
-    bw, bd = None, None
-    for op in ops:
-        for c in (op.get("consumers") or []) if isinstance(op, Mapping) else ():
+def _async_sig(ops: Any) -> tuple[float | None, float | None]:
+    bw: float | None = None
+    bd: float | None = None
+    for op in as_seq(ops):
+        if not isinstance(op, Mapping):
+            continue
+        for c in as_seq(op.get("consumers")):
             if not isinstance(c, Mapping):
                 continue
-            w = pct((c.get("exposed_wait") or {}).get("share_of_group_pct"))
-            d = num((c.get("in_flight") or {}).get("mean"))
+            w = pct(as_map(c.get("exposed_wait")).get("share_of_group_pct"))
+            d = num(as_map(c.get("in_flight")).get("mean"))
             if w is not None and (
                 bw is None or w > bw or (w == bw and d is not None and (bd is None or d < bd))
             ):
@@ -285,6 +303,11 @@ def sm_skew(ms: list[dict[str, Any]]) -> float | None:
     rs = [r for m in ms if m["smax"] is not None and m["smed"]
           and (r := ratio(m["smax"], m["smed"]))]
     return max(rs) if rs else None
+
+
+def sm_spread(ms: list[dict[str, Any]]) -> float | None:
+    sps = [m["smax"] - m["smin"] for m in ms if m["smax"] is not None and m["smin"] is not None]
+    return max(sps) if sps else None
 
 
 def observed_summary(ms: list[dict[str, Any]]) -> dict[str, Any]:
@@ -304,16 +327,25 @@ def observed_summary(ms: list[dict[str, Any]]) -> dict[str, Any]:
         for m in ms
     ]
     return {"per_gpu": rows, "duration_skew": rnd(dur_skew(ms), 4),
-            "sm_busy_skew": rnd(sm_skew(ms), 4)}
+            "sm_busy_skew": rnd(sm_skew(ms), 4), "sm_busy_spread": rnd(sm_spread(ms))}
 
 
 def confidence_level(ms: list[dict[str, Any]]) -> str:
     hw = [m for m in ms if m["hw_ok"]]
-    if not hw:
+    pw = [m for m in ms if m["power"]["available"]]
+    if not hw and not pw:
         return "software_only"
-    if any(m["decoupled"] or m["same_exec"] is False or m["power"]["decoupled"] for m in hw):
+    if any(m["decoupled"] or m["same_exec"] is False for m in hw) or any(
+        m["power"]["decoupled"] for m in pw
+    ):
         return "decoupled_cross_run"
-    if all(m["same_exec"] is True or (m["align"] == "ok" and not m["decoupled"]) for m in hw):
+    hw_same = all(
+        m["same_exec"] is True or (m["align"] == "ok" and not m["decoupled"]) for m in hw
+    )
+    pw_same = all(
+        m["power"]["alignment_confidence"] == "ok" and not m["power"]["decoupled"] for m in pw
+    )
+    if hw_same and pw_same:
         return "same_execution"
     return "unverified_provenance"
 
@@ -324,11 +356,11 @@ def missing_signals(ms: list[dict[str, Any]]) -> list[str]:
             ("hardware_curves", any(m["hw_ok"] for m in ms)),
             ("compute_activity", any(m["compute_ok"] for m in ms)),
             ("compute_share_pct", any(m["cshare"] is not None for m in ms)),
-            ("waiting_pct", any(m["gw_w"] is not None for m in ms)),
             ("sm_clock_mhz", any(m["clk"] is not None for m in ms)),
             ("memory_bw_pct", any(m["bw"] is not None for m in ms)),
-            ("effective_compute_pct", any(m["eff"] is not None for m in ms)),
+            ("effective_compute_pct", any(m["peak_comp"] is not None for m in ms)),
             ("power", any(m["power"]["available"] for m in ms)),
+            ("waiting_pct", bool(ms) and all(m["wait_complete"] for m in ms)),
         ) if not ok
     ]
 
@@ -350,9 +382,11 @@ def collect_notes(ms: list[dict[str, Any]], conf: str) -> list[str]:
 
 
 def has_strong_software(ms: list[dict[str, Any]]) -> bool:
-    ds, ss = dur_skew(ms), sm_skew(ms)
+    ds, ss, sp = dur_skew(ms), sm_skew(ms), sm_spread(ms)
     return (
-        (ds is not None and ds >= 1.20) or (ss is not None and ss >= 1.20)
+        (ds is not None and ds >= 1.20)
+        or (ss is not None and ss >= 1.20)
+        or (sp is not None and sp >= 20.0)
         or any(
             (m["gw_w"] is not None and m["gw_w"] >= 20.0)
             or (m["pw"] is not None and m["pw"] >= 20.0)

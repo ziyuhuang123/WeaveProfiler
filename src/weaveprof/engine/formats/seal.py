@@ -18,7 +18,7 @@ The supplied half's hashes are NOT stored here. They are already in
 change: storing them again would be a second copy of the same fact (Spec 9).
 """
 
-from pydantic import computed_field
+from pydantic import Field, computed_field
 
 from weaveprof.engine.formats._base import Strict
 from weaveprof.engine.formats.probe import Sha256
@@ -108,6 +108,9 @@ class VerifyResult(Strict):
     unexpected: tuple[str, ...]  # produced half: in the directory, not in the seal
     stale: tuple[str, ...]  # supplied half: where each differing source is named
     why: str | None  # what a person should know; None when everything is OK
+    # Authenticated summary digest from the SealFile verified by `seal.verify()`,
+    # populated only when produced, signature, and required are all Status.OK.
+    summary_sha256: str | None = Field(default=None, exclude=True)
 
     @computed_field  # in the JSON: an agent reads this object, and the code is the verdict
     @property

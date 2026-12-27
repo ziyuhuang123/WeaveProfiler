@@ -623,3 +623,23 @@ def test_engine_hash_includes_all_installed_packages():
     root = Path(weaveprof.__file__).resolve().parent
     assert seal._engine_hash() == seal._engine_hash(root)
     assert seal._engine_hash() != seal._engine_hash(root / "engine")
+
+
+def test_verify_exposes_authenticated_summary_digest_only_on_full_pass(sealed):
+    """`VerifyResult.summary_sha256` binds callers to the verified seal snapshot without
+    changing the public JSON output or leaking an unauthenticated digest on failure."""
+    out, source_dir = sealed()
+    (out / artifacts.SEAL).unlink()
+    assert seal.seal(out, source_dir) is None
+    expected = sha256((out / artifacts.SUMMARY).read_bytes())
+
+    passed = seal.verify(out, source_dir)
+    assert passed.summary_sha256 == expected
+    assert "summary_sha256" not in json.loads(passed.model_dump_json())
+
+    # compare() does not check signature/required -> must never expose a digest
+    assert seal.compare(out, source_dir).summary_sha256 is None
+
+    # Tampered summary -> produced differs -> digest withheld
+    (out / artifacts.SUMMARY).write_text('{"env":{"hardware":{"mode":"off"}},"per_gpu":[]}')
+    assert seal.verify(out, source_dir).summary_sha256 is None

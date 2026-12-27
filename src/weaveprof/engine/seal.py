@@ -421,6 +421,11 @@ def _halves(
         stale = tuple(one.where for one in problems if one.where)
         supplied = Status.OK if not problems else Status.DIFFERS
 
+    summary_sha256 = (
+        recorded.files.get(artifacts.SUMMARY)
+        if signature is Status.OK and produced is Status.OK and required is Status.OK
+        else None
+    )
     return VerifyResult(
         produced=produced,
         supplied=supplied,
@@ -431,6 +436,7 @@ def _halves(
         unexpected=unexpected,
         stale=stale,
         why=_why(produced, supplied, signature, required),
+        summary_sha256=summary_sha256,
     )
 
 
