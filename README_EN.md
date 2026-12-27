@@ -113,8 +113,8 @@ Across **NVIDIA B300, H20, and AMD MI308X** spanning **GEMM, FlashAttention, and
 | Real-Hardware Controlled Study | Compared Arms | Measured Result |
 | --- | --- | --- |
 | **Direct Source Editing vs Contract Split**<br>(MI308X · 12 zero-memory runs) | Direct edits to `kernel.hip` vs `probe.json` split | Direct editing passes only **58.3% (7/12)** (incl. broken compiles & 10× clock-unit bugs); exact pairs reach **100%** pass, **4.23×** fewer output tokens (`32.1k → 7.6k`), **1.90×** faster wall time, **0** repo edits |
-| **Multi-Hardware Contract Split**<br>(B300/H20/MI308X · 17 exact pairs) | Unsplit vs 0.05s pre-pack + 1s static `plan` | Failure rate **35.3% → 5.9% (6.0× lower)**, output **3.75×** lower, input **1.90×** lower, wall **1.72×** faster |
-| **80-Session Closed-Loop Ablation**<br>(MI308X · 4 atomic bottleneck kernels × 4 models) | `B0` runtime / `B1` `rocprofv3` / `B2` SW-only / `B3` raw SW+HW JSON / **`B4` + 0-LLM `diagnose`** | Raw SW+HW JSON (`B3`) suffers signal overload (37.5% first-try hit, 0.94 wasted trials); adding 0-LLM diagnosis & Exclusion Rules (`B4`) jumps to **62.5% (+25 pp)** first-try hit, **3.99×** first-try speedup, and **0.44** wasted trials (**↓2.27× vs B0, ↓2.14× vs B3**) |
+| **Multi-Hardware Contract Split**<br>(B300/H20/MI308X · 17 pairs matched by device, kernel and model family) | Unsplit vs 0.05s pre-pack + 1s static `plan` | Failures **6/17 → 1/17** (auxiliary-pipeline reasoning effort also differs across the 17 pairs; descriptive only); mean over the **10 pairs** where both succeeded: output **26532 → 6055 tokens**, input **1.073M → 464.2k**, wall **513 → 242 s** |
+| **80-Session Closed-Loop Ablation**<br>(MI308X · 4 atomic bottleneck kernels × 4 models) | `B0` runtime / `B1` `rocprofv3` / `B2` SW-only / `B3` raw SW+HW JSON / **`B4` + 0-LLM `diagnose`** | 80 sessions with fixed 5-option single choice; prototype `B3`/`B4` 16 each: first-try hit **6/16 → 10/16 (37.5% → 62.5%)**, both **14/16** within three attempts, mean attempts **2.06 → 1.56**; mean first-choice speedup over each kernel's baseline **2.79× → 3.99×** |
 
 ---
 
