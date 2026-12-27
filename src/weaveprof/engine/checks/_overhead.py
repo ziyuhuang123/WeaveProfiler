@@ -38,7 +38,8 @@ def overhead(evidence: Evidence) -> _Found:
     difference between its two runs, and when that alone is beyond half the limit the
     kernel varies too much to tell anything. The instrumented build fails only when it is
     beyond the limit against each original run on its own as well: an original that
-    drifts would otherwise decide which side of the limit is measured.
+    drifts would otherwise decide which side of the limit is measured. Its own drift
+    beyond half the limit is explained as a warning, never as a verdict.
     """
     missing = _absent(evidence, Check.OVERHEAD)
     if missing:
@@ -68,6 +69,9 @@ def overhead(evidence: Evidence) -> _Found:
     }
     if basis == "kernel":
         summary["call_by_gpu"] = calls
+    inst_drift_warning = _inst_drift_warning(by_gpu, raw_by_gpu)
+    if inst_drift_warning:
+        summary["inst_drift_warning"] = inst_drift_warning
     zero_orig = [gpu for gpu in sorted(raw_by_gpu) if raw_by_gpu[gpu]["zero_orig"]]
     if zero_orig:
         problem = _problem(
@@ -188,6 +192,32 @@ def _asymmetric_multi_gpu_drift(
     )
 
 
+def _inst_drift_warning(
+    by_gpu: Mapping[str, Mapping[str, Any]], raw_by_gpu: Mapping[str, Mapping[str, Any]]
+) -> str | None:
+    """The instrumented build's own two timed runs (3 and 4) differing by more than the drift
+    bound: which GPUs, by how much, and that the timing needs repeating. One notice for every
+    affected GPU, and no verdict: the gates above decide on the pooled median either way."""
+    unstable = [gpu for gpu in sorted(raw_by_gpu) if raw_by_gpu[gpu]["inst_drift_exceeds"]]
+    if not unstable:
+        return None
+    affected = []
+    for gpu in unstable:
+        shown = by_gpu[gpu]["inst_drift_pct"]
+        text = (
+            f"{shown:+.2f}%"
+            if abs(shown) > DRIFT_LIMIT_PCT
+            else _format_over_limit(raw_by_gpu[gpu]["inst_drift_pct"], DRIFT_LIMIT_PCT, signed=True)
+        )
+        affected.append(f"GPU {gpu} {text}")
+    return (
+        f"the instrumented build's own two timed runs (3 and 4) differ by more than "
+        f"±{DRIFT_LIMIT_PCT:g}% ({', '.join(affected)}): the probes' cost is measured against "
+        "an unstable instrumented median, so re-measure those two runs before trusting this "
+        "overhead"
+    )
+
+
 def _declarations(evidence: Evidence, ctas: int | None) -> list[dict[str, Any]]:
     """Each declaration in probe.json's order (not by how much it records: that is not
     what costs time), with what bears on its cost: the loops around it, whether it
@@ -237,6 +267,7 @@ def _compare(
             "against_each_run_pct": raw_against,
             "zero_orig": orig_med <= 0 or any(m <= 0 for m in orig_meds),
             "orig_drift_exceeds": _exceeds_pct_limit(orig_meds[1], orig_meds[0], DRIFT_LIMIT_PCT),
+            "inst_drift_exceeds": _exceeds_pct_limit(inst_meds[1], inst_meds[0], DRIFT_LIMIT_PCT),
             "against_each_run_exceeds": [
                 _exceeds_pct_limit(inst_med, m, LIMIT_PCT) for m in orig_meds
             ],
