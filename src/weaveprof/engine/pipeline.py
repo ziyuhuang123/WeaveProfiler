@@ -1001,26 +1001,32 @@ def _match_hardware_indices(
     """Map each GPU label in `timelines` to its collector hardware device index via UUID."""
     if hw is None:
         return dict.fromkeys(timelines, None)
-    uuids = getattr(hw, "uuids", None) or {}
+    devices = {i: _norm_uuid(u) for i, u in (getattr(hw, "uuids", None) or {}).items()}
     samples = getattr(hw, "samples", None) or {}
-    indices: dict[str, int | None] = {}
+    wanted: dict[str, str] = {}
+    hits: dict[str, tuple[int, bool]] = {}
     for gpu in timelines:
         proc = processes.get(gpu)
         result = proc.result if proc is not None else {}
-        uuid = _norm_uuid((result.get("device") or {}).get("uuid"))
-        index = next(
-            (i for i, u in uuids.items() if uuid and _norm_uuid(u).endswith(uuid)),
-            None,
-        )
-        if (
-            index is None
-            and len(timelines) == 1
-            and len(samples) == 1
-            and (not uuid or not any(_norm_uuid(u) for u in uuids.values()))
-        ):
-            index = next(iter(samples))
-        indices[gpu] = index
-    return indices
+        uuid = wanted[gpu] = _norm_uuid((result.get("device") or {}).get("uuid"))
+        exact = [i for i, u in devices.items() if uuid and u == uuid]
+        found = exact or [i for i, u in devices.items() if uuid and u.endswith(uuid)]
+        if len(found) == 1:
+            hits[gpu] = (found[0], bool(exact))
+    owners: dict[int, list[str]] = {}
+    for gpu, (index, _) in hits.items():
+        owners.setdefault(index, []).append(gpu)
+    for group in owners.values():
+        if len(group) > 1:
+            exact = [g for g in group if hits[g][1]]
+            keep = exact[0] if len(exact) == 1 else None
+            hits = {g: h for g, h in hits.items() if g not in group or g == keep}
+    one, empty = len(timelines) == 1 and len(samples) == 1, not any(devices.values())
+    return {
+        gpu: hits[gpu][0] if gpu in hits
+        else next(iter(samples)) if one and (not uuid or empty) else None
+        for gpu, uuid in wanted.items()
+    }
 
 
 def _dispatch_identity(
@@ -4367,16 +4373,7 @@ def diagnose_dir(
     if not isinstance(summary, dict):
         raise ValueError(f"{sp} does not hold a JSON object")
 
-    probe = None
-    pp = out_path / INPUT / "probe.json"
-    if pp.is_file() and not pp.is_symlink():
-        try:
-            loaded = json.loads(_read_regular_bytes(pp).decode("utf-8"))
-            probe = loaded if isinstance(loaded, dict) else None
-        except (OSError, ValueError):
-            probe = None
-
-    report = diagnose.diagnose(summary, probe)
+    report = diagnose.diagnose(summary)
     if seal_note is not None:
         report["notes"].append(seal_note)
     return report
