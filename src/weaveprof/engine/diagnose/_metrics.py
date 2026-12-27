@@ -371,6 +371,7 @@ def collect_notes(ms: list[dict[str, Any]], conf: str) -> list[str]:
         out.append("hardware/power counters came from a decoupled pass; interpret cautiously")
     elif conf == "unverified_provenance":
         out.append("hardware provenance was not affirmatively marked same-execution or ok")
+    global_missing = set(missing_signals(ms)) if len(ms) > 1 else set()
     for m in ms:
         if m["eff_prov"] == "estimated_mean_product":
             out.append(f"gpu {m['gpu']}: effective_compute estimated from mean(active)*mean(f)/max")
@@ -378,6 +379,13 @@ def collect_notes(ms: list[dict[str, Any]], conf: str) -> list[str]:
             out.append(f"gpu {m['gpu']}: power is process-scope (not kernel-aligned); context only")
         if m["align"] in {"low", "rejected"}:
             out.append(f"gpu {m['gpu']}: hardware alignment_confidence={m['align']}")
+        if len(ms) > 1:
+            missing = [s for s in missing_signals([m]) if s not in global_missing]
+            if missing:
+                out.append(
+                    f"gpu {m['gpu']}: signals missing relative to global coverage: "
+                    + ", ".join(missing)
+                )
     return out
 
 

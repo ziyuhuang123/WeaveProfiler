@@ -67,8 +67,6 @@ def diagnose(summary: Mapping[str, Any], probe: Mapping[str, Any] | None = None)
     cands = _detect(ms)
     if not any(m["hw_ok"] for m in ms) and not dm.has_strong_software(ms) and not cands:
         base["status"] = "insufficient_evidence"
-        if "hardware_curves" not in base["missing_signals"]:
-            base["missing_signals"].insert(0, "hardware_curves")
         base["notes"].append(
             "no usable hardware curves and no strong software bottleneck; cannot attribute cause"
         )
@@ -248,10 +246,13 @@ def _memory(m: Mapping[str, Any], sc: str) -> list[dict[str, Any]]:
                 {"name": p["name"], "self_pct": dm.rnd(dm.pct(p.get("self_pct")))} for p in stg
             ],
         }
-        note = (
-            "gap between busy CUs and effective compute with measured low off-chip traffic"
-            if bw is not None else "gap with unmeasured off-chip HBM (cannot rule out DRAM)"
-        )
+        if ca:
+            note = (
+                "gap between busy CUs and effective compute with measured low off-chip traffic"
+                if bw is not None else "gap with unmeasured off-chip HBM (cannot rule out DRAM)"
+            )
+        else:
+            note = f"staging phase share {val:.1f}% with measured low external bandwidth"
         out.append(_cand(
             "memory_or_conflict_bound", "on_chip_memory_or_conflict", sev, sc, aff, ev, excl, val,
             "sm_busy_minus_effective_compute_pct" if ca else "staging_phase_self_pct",

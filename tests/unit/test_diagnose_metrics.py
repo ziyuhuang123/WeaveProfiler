@@ -149,3 +149,74 @@ def test_check_summary_digest_binds_authenticated_digest():
     assert dm.check_summary_digest(sha, raw) is None
     assert dm.check_summary_digest(None, raw) is not None
     assert dm.check_summary_digest(sha, b'{"schema":1,"code":0,"tampered":true}') is not None
+
+
+def test_mixed_gpu_missing_coverage_notes_per_card():
+    from weaveprof.engine import diagnose
+
+    curves = {
+        "tensor_active_pct": {"mean": 80.0, "peak": 90.0},
+        "effective_tensor_pct": {"mean": 70.0, "peak": 75.0},
+        "sm_clock_mhz": {"mean": 1800.0},
+        "sm_clock_max_mhz": {"mean": 1850.0},
+        "memory_bw_pct": {"mean": 20.0},
+    }
+    g0 = _gpu(0, curves=curves)
+    g0["warp_time"] = {
+        "total_ns": 1000, "compute_exclusive_ns": 800, "waiting_union_ns": 0,
+    }
+    g1 = _gpu(1, available=False, curves={})
+    power = {"gpus": {"0": {
+        "available": True, "decoupled": False, "alignment_confidence": "ok",
+        "run_power_w": {"peak_w": 500.0, "mean_w": 300.0, "limit_w": 1000.0},
+    }}}
+    summary = {"power": power}
+    m0 = dm.extract_gpu(g0, summary)
+    m1 = dm.extract_gpu(g1, summary)
+
+    # Global missing_signals stays a union across cards, so GPU0 coverage hides GPU1 gaps.
+    assert dm.missing_signals([m0]) == []
+    assert dm.missing_signals([m0, m1]) == []
+    assert dm.confidence_level([m0, m1]) == "same_execution"
+    card1_missing = dm.missing_signals([m1])
+    assert card1_missing == [
+        "hardware_curves", "compute_activity", "compute_share_pct", "sm_clock_mhz",
+        "memory_bw_pct", "effective_compute_pct", "power",
+    ]
+    note = "gpu 1: signals missing relative to global coverage: " + ", ".join(card1_missing)
+    assert dm.collect_notes([m0, m1], "same_execution") == [note]
+
+    report = diagnose.diagnose({
+        "schema": 1, "code": 0, "kernel": {"name": "k"},
+        "per_gpu": [g0, g1], "power": power,
+    })
+    assert report["schema"] == diagnose.SCHEMA
+    assert report["evidence_confidence"] == "same_execution"
+    assert report["missing_signals"] == []
+    assert report["notes"] == [note]
+
+    # Single card, all-complete, and all-missing cases must not gain coverage notes.
+    assert dm.collect_notes([m0], "same_execution") == []
+    assert dm.collect_notes([m1], "software_only") == []
+    g2 = _gpu(2, curves=curves)
+    g2["warp_time"] = g0["warp_time"]
+    full_summary = {"power": {"gpus": {
+        "0": power["gpus"]["0"], "2": power["gpus"]["0"],
+    }}}
+    m2 = dm.extract_gpu(g2, full_summary)
+    assert dm.collect_notes([m0, m2], "same_execution") == []
+    no_hw_a = dm.extract_gpu(_gpu(1, available=False, curves={}), {})
+    no_hw_b = dm.extract_gpu(_gpu(2, available=False, curves={}), {})
+    assert dm.missing_signals([no_hw_a, no_hw_b]) == dm.missing_signals([no_hw_a])
+    assert dm.collect_notes([no_hw_a, no_hw_b], "software_only") == []
+
+    # A signal missing globally is not repeated as a per-card deviation.
+    partial_curves = {k: v for k, v in curves.items() if k != "memory_bw_pct"}
+    g0_partial = _gpu(0, curves=partial_curves)
+    g0_partial["warp_time"] = g0["warp_time"]
+    m0_partial = dm.extract_gpu(g0_partial, summary)
+    assert dm.missing_signals([m0_partial, m1]) == ["memory_bw_pct"]
+    assert dm.collect_notes([m0_partial, m1], "same_execution") == [
+        "gpu 1: signals missing relative to global coverage: "
+        + ", ".join(s for s in card1_missing if s != "memory_bw_pct")
+    ]
