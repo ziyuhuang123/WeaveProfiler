@@ -4,6 +4,7 @@ Responsible for: the diagnostic-quality grade and the reasons behind it.
 Not responsible for: computing the metrics it grades.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,135 @@ from weaveprof.engine.model import (
     bimodal_empty_stats,
     warp_anchor_sets,
 )
+
+
+def _phase_statistics(
+    facts: _Facts,
+    wpc: int,
+    seg_time_map: dict[int, float],
+    record_lanes: Callable[..., None],
+) -> tuple[list[dict[str, Any]], float]:
+    t = facts.timeline
+    table = t.nested
+    length = np.maximum(0.0, table["end"] - table["start"]) if len(table) else np.zeros(0)
+    inner = np.zeros(len(table))
+    has_parent = table["parent"] >= 0 if len(table) else np.zeros(0, bool)
+    child_dur_by_pair: dict[tuple[int, int], float] = {}
+    if has_parent.any():
+        np.add.at(inner, table["parent"][has_parent], length[has_parent])
+        for p_r, c_r, dur in zip(
+            table["ref"][table["parent"][has_parent]].tolist(),
+            table["ref"][has_parent].tolist(),
+            length[has_parent].tolist(),
+            strict=True,
+        ):
+            key = (p_r, c_r)
+            child_dur_by_pair[key] = child_dur_by_pair.get(key, 0.0) + dur
+
+    phase_stats: list[dict[str, Any]] = []
+    max_phase_exec_total_pct = 0.0
+    for idx, ref in enumerate(t.refs):
+        region, span = _region(facts, ref), t.spans[ref]
+        count = len(span)
+        mine = table["ref"] == idx
+        durs = length[mine]
+        inc_ns = float(durs.sum())
+        exc_ns = float((durs - inner[mine]).sum())
+        has_children = bool(inner[mine].sum() > 0.0)
+
+        exec_segs, inv_seg = np.unique(span["segment"], return_inverse=True)
+        n_exec_segs = len(exec_segs)
+        exec_lanes = (
+            sorted({int(w) for w in np.unique(span["segment"] % wpc).tolist()}) if count else []
+        )
+        exec_seg_time = sum(seg_time_map.get(s, 0.0) for s in exec_segs.tolist())
+        exec_total_pct = (100.0 * inc_ns / exec_seg_time) if exec_seg_time > 0.0 else 0.0
+        max_phase_exec_total_pct = max(max_phase_exec_total_pct, exec_total_pct)
+        record_lanes(span["segment"], is_wait=region.waiting)
+
+        # Per-lane exclusive duration, child presence, and executing warp time so each role
+        # computes its own dominant phase share without cross-role dilution.
+        lane_exc_ns: dict[int, float] = {}
+        lane_has_child: dict[int, bool] = {}
+        lane_seg_time: dict[int, float] = {}
+        if count:
+            mine_lanes = (table["segment"][mine] % wpc).astype(np.int64)
+            exc_by_lane = np.bincount(mine_lanes, weights=durs - inner[mine], minlength=wpc)
+            inn_by_lane = np.bincount(mine_lanes, weights=inner[mine], minlength=wpc)
+            for wl in exec_lanes:
+                lane_exc_ns[wl] = float(exc_by_lane[wl])
+                lane_has_child[wl] = bool(inn_by_lane[wl] > 0.0)
+            for s in exec_segs.tolist():
+                wl = s % wpc
+                lane_seg_time[wl] = lane_seg_time.get(wl, 0.0) + seg_time_map.get(s, 0.0)
+
+        best_empty: dict[str, Any] | None = None
+        if count >= 2:
+            uniq_c, inv_c = np.unique(span["segment"] // wpc, return_inverse=True)
+            scopes: list[tuple[str, np.ndarray]] = []
+            if len(uniq_c) >= 2:
+                scopes.append(("cta", np.bincount(inv_c.ravel(), weights=durs)))
+            if n_exec_segs >= 2:
+                scopes.append(("warp", np.bincount(inv_seg.ravel(), weights=durs)))
+            if count > n_exec_segs:
+                scopes.append(("execution", durs))
+            for scope_name, vals in scopes:
+                st = bimodal_empty_stats(vals)
+                if st and (
+                    best_empty is None or float(st["empty_fraction"]) > best_empty["empty_fraction"]
+                ):
+                    best_empty = {"scope": scope_name, **st}
+
+        direct_children = [
+            (c_r, dur) for (p_r, c_r), dur in child_dur_by_pair.items() if p_r == idx
+        ]
+        top_child_idx, top_child_dur = (
+            max(direct_children, key=lambda item: item[1])
+            if direct_children and inc_ns > 0.0
+            else (-1, 0.0)
+        )
+        phase_stats.append(
+            {
+                "index": idx,
+                "ref": ref,
+                "name": region.name,
+                "count": count,
+                "exec_lanes": exec_lanes,
+                "inclusive_ns": inc_ns,
+                "has_children": has_children,
+                "lane_exc_ns": lane_exc_ns,
+                "lane_has_child": lane_has_child,
+                "lane_seg_time": lane_seg_time,
+                "self_ratio": (exc_ns / inc_ns) if inc_ns > 0.0 else 1.0,
+                "top_child_idx": top_child_idx,
+                "max_child_share": (top_child_dur / inc_ns) if inc_ns > 0.0 else 0.0,
+                "empty_branch": best_empty,
+            }
+        )
+
+    return phase_stats, max_phase_exec_total_pct
+
+
+def _overall_grade(
+    signals: list[dict[str, Any]],
+    unobserved_frac: float,
+    missing_frac: float,
+    events_per_warp: float,
+) -> str:
+    critical_kinds = {s["kind"] for s in signals if s["severity"] == "critical"}
+    warning_kinds = {s["kind"] for s in signals if s["severity"] == "warning"}
+    if (
+        len(critical_kinds) >= 2
+        or unobserved_frac >= 0.50
+        or missing_frac >= 0.50
+        or ("low_granularity_shell" in critical_kinds and events_per_warp <= 1.5)
+    ):
+        return "F"
+    if len(critical_kinds) == 1 or len(warning_kinds) >= 3:
+        return "C"
+    if len(warning_kinds) >= 1:
+        return "B"
+    return "A"
 
 
 def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
@@ -84,102 +214,9 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             lane_max_ep[wl] = max(lane_max_ep[wl], ep)
             max_ep_global = max(max_ep_global, ep)
 
-    table = t.nested
-    length = np.maximum(0.0, table["end"] - table["start"]) if len(table) else np.zeros(0)
-    inner = np.zeros(len(table))
-    has_parent = table["parent"] >= 0 if len(table) else np.zeros(0, bool)
-    child_dur_by_pair: dict[tuple[int, int], float] = {}
-    if has_parent.any():
-        np.add.at(inner, table["parent"][has_parent], length[has_parent])
-        for p_r, c_r, dur in zip(
-            table["ref"][table["parent"][has_parent]].tolist(),
-            table["ref"][has_parent].tolist(),
-            length[has_parent].tolist(),
-            strict=True,
-        ):
-            key = (p_r, c_r)
-            child_dur_by_pair[key] = child_dur_by_pair.get(key, 0.0) + dur
-
-    phase_stats: list[dict[str, Any]] = []
-    max_phase_exec_total_pct = 0.0
-    for idx, ref in enumerate(t.refs):
-        region, span = _region(facts, ref), t.spans[ref]
-        count = len(span)
-        mine = table["ref"] == idx
-        durs = length[mine]
-        inc_ns = float(durs.sum())
-        exc_ns = float((durs - inner[mine]).sum())
-        has_children = bool(inner[mine].sum() > 0.0)
-
-        exec_segs, inv_seg = np.unique(span["segment"], return_inverse=True)
-        n_exec_segs = len(exec_segs)
-        exec_lanes = (
-            sorted({int(w) for w in np.unique(span["segment"] % wpc).tolist()}) if count else []
-        )
-        exec_seg_time = sum(seg_time_map.get(s, 0.0) for s in exec_segs.tolist())
-        exec_total_pct = (100.0 * inc_ns / exec_seg_time) if exec_seg_time > 0.0 else 0.0
-        max_phase_exec_total_pct = max(max_phase_exec_total_pct, exec_total_pct)
-        _record_lanes(span["segment"], is_wait=region.waiting)
-
-        # Per-lane exclusive duration, child presence, and executing warp time so each role
-        # computes its own dominant phase share without cross-role dilution.
-        lane_exc_ns: dict[int, float] = {}
-        lane_has_child: dict[int, bool] = {}
-        lane_seg_time: dict[int, float] = {}
-        if count:
-            mine_lanes = (table["segment"][mine] % wpc).astype(np.int64)
-            exc_by_lane = np.bincount(mine_lanes, weights=durs - inner[mine], minlength=wpc)
-            inn_by_lane = np.bincount(mine_lanes, weights=inner[mine], minlength=wpc)
-            for wl in exec_lanes:
-                lane_exc_ns[wl] = float(exc_by_lane[wl])
-                lane_has_child[wl] = bool(inn_by_lane[wl] > 0.0)
-            for s in exec_segs.tolist():
-                wl = s % wpc
-                lane_seg_time[wl] = lane_seg_time.get(wl, 0.0) + seg_time_map.get(s, 0.0)
-
-        best_empty: dict[str, Any] | None = None
-        if count >= 2:
-            uniq_c, inv_c = np.unique(span["segment"] // wpc, return_inverse=True)
-            scopes: list[tuple[str, np.ndarray]] = []
-            if len(uniq_c) >= 2:
-                scopes.append(("cta", np.bincount(inv_c.ravel(), weights=durs)))
-            if n_exec_segs >= 2:
-                scopes.append(("warp", np.bincount(inv_seg.ravel(), weights=durs)))
-            if count > n_exec_segs:
-                scopes.append(("execution", durs))
-            for scope_name, vals in scopes:
-                st = bimodal_empty_stats(vals)
-                if st and (
-                    best_empty is None or float(st["empty_fraction"]) > best_empty["empty_fraction"]
-                ):
-                    best_empty = {"scope": scope_name, **st}
-
-        direct_children = [
-            (c_r, dur) for (p_r, c_r), dur in child_dur_by_pair.items() if p_r == idx
-        ]
-        top_child_idx, top_child_dur = (
-            max(direct_children, key=lambda item: item[1])
-            if direct_children and inc_ns > 0.0
-            else (-1, 0.0)
-        )
-        phase_stats.append(
-            {
-                "index": idx,
-                "ref": ref,
-                "name": region.name,
-                "count": count,
-                "exec_lanes": exec_lanes,
-                "inclusive_ns": inc_ns,
-                "has_children": has_children,
-                "lane_exc_ns": lane_exc_ns,
-                "lane_has_child": lane_has_child,
-                "lane_seg_time": lane_seg_time,
-                "self_ratio": (exc_ns / inc_ns) if inc_ns > 0.0 else 1.0,
-                "top_child_idx": top_child_idx,
-                "max_child_share": (top_child_dur / inc_ns) if inc_ns > 0.0 else 0.0,
-                "empty_branch": best_empty,
-            }
-        )
+    phase_stats, max_phase_exec_total_pct = _phase_statistics(
+        facts, wpc, seg_time_map, _record_lanes
+    )
 
     # Async issues do NOT mark a producer lane as having wait probes; only waits do.
     for rows in t.issues.values():
@@ -483,21 +520,7 @@ def _diagnostic_quality(facts: _Facts) -> dict[str, Any]:
             kernel_window_us=round(kernel_window_ns / 1e3, 3),
         )
 
-    critical_kinds = {s["kind"] for s in signals if s["severity"] == "critical"}
-    warning_kinds = {s["kind"] for s in signals if s["severity"] == "warning"}
-    if (
-        len(critical_kinds) >= 2
-        or unobserved_frac >= 0.50
-        or missing_frac >= 0.50
-        or ("low_granularity_shell" in critical_kinds and events_per_warp <= 1.5)
-    ):
-        grade = "F"
-    elif len(critical_kinds) == 1 or len(warning_kinds) >= 3:
-        grade = "C"
-    elif len(warning_kinds) >= 1:
-        grade = "B"
-    else:
-        grade = "A"
+    grade = _overall_grade(signals, unobserved_frac, missing_frac, events_per_warp)
 
     return {
         "grade": grade,
