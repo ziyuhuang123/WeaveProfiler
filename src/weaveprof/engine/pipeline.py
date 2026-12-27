@@ -2849,6 +2849,10 @@ class _Call:
             aligned, block = decode.align_hardware(
                 timeline, window, s_arr, hw.source, decoupled=decoupled, **kw
             )
+            interval = getattr(hw, "metadata", {}).get("configured_interval_ns")
+            if interval and kw.get("resolution") != "per_dispatch":
+                block["configured_interval_ns"] = interval
+                block["configured_frequency_hz"] = round(1e9 / interval)
             if window is None and aligned is None:
                 block = block | {"_launch_missing": True}
                 if isinstance(resolved_wins, _RecordedWindows) and gpu in resolved_wins.rejected:
