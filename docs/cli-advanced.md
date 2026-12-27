@@ -2,7 +2,7 @@
 
 > Looking for the fastest way to get started? Give your AI coding agent a single
 > prompt — see [README.md](../README.md) (中文) or [README_EN.md](../README_EN.md) (English).
-> This guide covers manual installation, all 10 CLI commands, the three input files,
+> This guide covers manual installation, all 11 CLI commands, the three input files,
 > exit codes, environment variables, and local developer testing.
 
 ## 1. Manual Installation
@@ -11,6 +11,7 @@ WeaveProfiler supports **Python 3.10–3.14** on Linux across:
 - **NVIDIA GPUs** (`H20`, `B200`, `B300`, and generic SM80–SM103): CUDA toolchain (`nvcc`, `cuobjdump`), optional Nsight Systems (`nsys`) + NVML board power, and optional NVBit (`WEAVEPROF_NVBIT_DIR`) for closed-source `.sass` runtime profiling.
 - **AMD GPUs** (`MI308X` / `gfx942`): ROCm toolchain (`hipcc`, `llvm-objdump`), optional `rocprofv3` / DCS (`CAP_PERFMON` or `CAP_SYS_ADMIN` auto-detected with safe PMC fallback) + `hwmon` board power.
 - **PPU GPUs** (`ZW-M890P`): CUDA-compatible toolchain, optional `asight`/`asys` hardware counters + `ppu-smi` board power.
+- **Huawei Ascend NPUs** (`910B1`, `910B3`; `dav-c220`): Ascend C (`.asc`) toolchain (`ccec`, `llvm-objdump`), optional `msprof` hardware sampling (`PipeUtilization` on `910B1`, BIU Perf on `910B3`) + DCMI board power.
 
 ```bash
 # Recommended: install CLI + MCP server via uv
@@ -77,20 +78,23 @@ weaveprof trace <out> --sm 0,1 --gpu 0 --out ./sm01.perfetto-trace.gz
 > writing `seal.json` fails, `profile` still exits with `code=0` and marks the
 > result `not sealed` — run `weaveprof verify` afterward to confirm seal state.
 
-## 3. Complete CLI Reference (10 Commands)
+## 3. Complete CLI Reference (11 Commands)
 
 | Command | Description |
 |---|---|
 | `weaveprof profile <source_dir> <input_dir> --hardware off\|direct\|sudo [--out <dir>]` | Run full isolated profiling pipeline; last stdout line is compact JSON |
 | `weaveprof plan <source_dir> <input_dir> [--diff]` | Read-only ~1 s offline check of `probe.json` (and `run.json` when present) plus AST/CFG probe sites; `--diff` writes only inside an isolated temporary directory strictly outside `<source_dir>` and `<input_dir>` |
 | `weaveprof inspect <source_dir> [--file <rel>] [--kernel <name>]` | Extract an offline `.sass` loop/branch skeleton and CFG-safe closed probe candidates with risk tags before writing `probe.json` |
-| `weaveprof gate <out_dir> <source_dir> [--baseline <dir>] [--policy <file>] [--markdown <file>]` | Validate tamper-evident seals, check cross-revision probe correspondence and throttle state, and emit a structured regression verdict (`pass` / `block` / `retest` / `inconclusive`) |
+| `weaveprof gate <out_dir> <source_dir> [--baseline <dir>] [--baseline-source <dir>] [--policy <file>] [--markdown <file>]` | Validate tamper-evident seals, check cross-revision probe correspondence and throttle state, and emit a structured regression verdict (`pass` / `repair` / `block` / `retest` / `inconclusive`) |
 | `weaveprof doctor` | Print single-line JSON of detected GPUs, `compute_units`, `metric_set`, tools, and disk space (zero `sudo`, never edits repo/artifact files) |
 | `weaveprof verify <out_dir> <source_dir>` | Read-only check that an artifact directory and its sources still match `seal.json` |
 | `weaveprof trace <out_dir> (--sm <list> \| --cta <list>) [--gpu 0] [--out <file>]` | Re-export a Perfetto trace from `records.bin` for specific SMs or CTAs (must write outside `<out_dir>`) |
+| `weaveprof diagnose <out_dir> [--source <dir>] [--allow-unsealed] [--out <file>]` | Read-only deterministic bottleneck guidance from a sealed artifact directory (unsealed summary rejected unless `--allow-unsealed`); `--out` must lie outside `<out_dir>` and not already exist |
 | `weaveprof clean` | Empty the default run directory (`~/.weaveprof/runs`, or `$WEAVEPROF_HOME/runs`) |
 | `weaveprof install --agent claude-code\|codex\|antigravity\|qwen` | Register user-level skill, MCP server (when local GPU present), and sealing key |
 | `weaveprof mcp` | Start the stdio MCP server (`profile`, `doctor`, `verify`, `export_trace`; requires `[mcp]`) |
+
+The MCP server exposes only four tools (`profile`, `doctor`, `verify`, `export_trace`); `diagnose` is CLI-only.
 
 ### Exit Codes
 

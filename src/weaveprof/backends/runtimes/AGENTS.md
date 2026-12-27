@@ -1,43 +1,48 @@
 # Recorders (`src/weaveprof/backends/runtimes/`)
 
-This package belongs to the **L5 In-Kernel** layer. It holds header-only device recording code pasted into instrumented kernel files (`cuda/wp_recorder.cuh` and loader `cuda/__init__.py`).
+This package belongs to the **L5 In-Kernel** layer. It holds the device recorders pasted into instrumented kernel files—CUDA C++ (`cuda/wp_recorder.cuh`), HIP C++ (`hip/wp_recorder_hip.hpp`), and Ascend C (`ascend_c/wp_recorder_ascend.h`)—their Python loaders, the run-once C shims, and the NVBit SASS runtime recorder (`cuda/wp_nvbit_tool.cu`, loader `cuda/sass_nvbit.py`). The three headers and the NVBit tool write the record layout defined in `engine/formats/records.py`.
 
 ## Layer & Dependency Invariants
 
-- **Pure header-only CUDA C++**: `wp_recorder.cuh` depends solely on `<cstdint>` and inline PTX, with zero external device runtime libraries.
-- **Zero upward imports**: Modules under `backends/runtimes/` must never import from `weaveprof` (enforced by `tests/unit/test_layering.py::test_in_kernel_layer_imports_nothing_of_weaveprof`). `cuda.text(...)` accepts plain keyword arguments matching `RecorderConstants` fields.
-- **Safe multi-TU inclusion**: Include guard `WP_RECORDER_CUH` keeps repeated header pasting across translation units idempotent.
+- **Self-contained device code**: `cuda/wp_recorder.cuh` includes only `<cstdint>` and uses inline PTX/device built-ins; `hip/wp_recorder_hip.hpp` has no external includes and uses AMD/HIP compiler built-ins with inline assembly; `ascend_c/wp_recorder_ascend.h` includes `<cstdint>` and uses Ascend C intrinsics (`get_sys_cnt`, `pipe_barrier`, `dcci`, block/subblock queries). None depends on an external device runtime library. `wp_nvbit_tool.cu` is a separate CUDA translation unit: its device half is `<cstdint>`-only, while its host half includes NVBit headers.
+- **Zero upward imports**: Modules under `backends/runtimes/` must never import from `weaveprof` (enforced by `tests/unit/test_layering.py::test_in_kernel_layer_imports_nothing_of_weaveprof`). The loaders `cuda.text(...)`, `hip.text(...)`, and `ascend_c.text(...)` accept plain keyword arguments matching `RecorderConstants` fields; `cuda.sass_nvbit` exposes `source()` and `banner(...)`.
+- **Safe multi-TU inclusion**: Include guards `WP_RECORDER_CUH`, `WP_RECORDER_HIP_HPP`, and `WP_RECORDER_ASCEND_H` keep repeated header pasting across translation units idempotent. The NVBit tool is one translation unit, not pasted into targets.
 
-## Fixed Virtual Address & Cursor State
+## Buffer Address & Cursor State
 
-- **Unchanged kernel ABI**: The host maps the record buffer at fixed device address `WP_BASE` (`0x600000000000`) before launch, so kernel signatures and launch ABIs are never modified.
-- **Cursor & scope state**: Fast-path probes operate on one 32-bit register cursor `wp_s.cur`—encoding `(segment << WP_SEGMENT_LOG2) | index` in final builds, or just the record count `index` under `WP_COUNT_ONLY` (`WP_INERT = 0xffffffffu` for non-recording threads). `Scope` and `KernelScope` also store a `held` cursor snapshot across `WP_OUT()`/`WP_IN()` to flag stale caller writes (`WP_FLAG_STALE`) alongside `WP_FLAG_UNWRAPPED`. Only lane 0 of each warp records.
-- **No collective synchronization**: Probes and scope guards must **never** call `__syncwarp`, `__syncthreads`, or any warp/block barrier so conditional branches remain safe.
-- **Injected macro surface (8 macros)**: `WP_KERNEL_SCOPE()`, `WP_SCOPE()`, `WP_OUT()`, `WP_IN()`, `WP_REC(id)`, `WP_REC_SLOT(id, expr)`, `WP_REC_SYNC(id)`, and `WP_REC_SLOT_SYNC(id, expr)`.
-- **Build constants & `static_assert`s**: Counting builds define `WP_COUNT_ONLY`; final builds define `WP_SEGMENT_LOG2`, `WP_SEGMENT_MASK`, `WP_SEGMENT_BYTES`, and `WP_WARPS_PER_CTA`. Compile-time `static_assert` checks validate `WP_SEGMENT_MASK`, `WP_SEGMENT_BYTES`, `WP_SEGMENT_LOG2 >= 3`, and `(WP_NSEGMENTS << WP_SEGMENT_LOG2) < 2^32` (not `WP_WARPS_PER_CTA`).
+- **Kernel ABI & buffer address**: CUDA, HIP, and NVBit use the fixed device address `WP_BASE` (`0x600000000000`, `records.BASE`), mapped before launch, so kernel signatures and launch ABIs are unchanged. Ascend C instead allocates the buffer at a real runtime address (`aclrtMalloc` in `ascend_c/wp_runonce_acl.c`); its frontend requires an explicitly designated pointer first parameter (`WP_BUF`, e.g. `__gm__ uint64_t *wp_buf`), and `KernelScope(WP_BUF)` stores it in `wp::wp_buf_ptr`. It never uses `WP_BASE`.
+- **Cursor & scope state**: Fast-path probes operate on one 32-bit register cursor `wp_s.cur`—encoding `(segment << WP_SEGMENT_LOG2) | index` in final builds, or just the record count `index` under `WP_COUNT_ONLY` (`WP_INERT = 0xffffffffu` for non-recording threads). `Scope` and `KernelScope` also store a `held` cursor snapshot across `WP_OUT()`/`WP_IN()` to flag stale caller writes (`WP_FLAG_STALE`) alongside `WP_FLAG_UNWRAPPED`. CUDA records lane 0 of each warp; HIP records lane 0 of each wave (wave64, 64 lanes); Ascend records one lane per block/lane group (lane 0 on cube, lanes `1..WP_MIX_AIV` on vector units in a MIX kernel). NVBit does not use the register cursor or `Scope` macros: it elects the lowest active lane (`__activemask`/`__ffs`), or the lowest lane whose predicate holds at guarded sites, and uses 64-bit segment arithmetic with atomic header updates and a per-segment live-lane mask.
+- **No collective synchronization in injected recorders**: CUDA, HIP, and Ascend probes and scope guards must **never** call `__syncwarp`, `__syncthreads`, or any warp/block barrier so conditional branches remain safe. Ascend's `WP_REC_SYNC`/`WP_REC_SLOT_SYNC` and `~KernelScope()` use `pipe_barrier(PIPE_ALL)`, a per-core pipeline barrier rather than a collective warp/block barrier; `~KernelScope()` also flushes scalar GM stores with `dcci`. NVBit's separate SASS runtime callbacks use `__activemask`, `__ballot_sync`, and `__syncwarp(active)` for leader election/liveness; they are not pasted into target source.
+- **Injected macro surface (8 macros)**: `WP_KERNEL_SCOPE()`, `WP_SCOPE()`, `WP_OUT()`, `WP_IN()`, `WP_REC(id)`, `WP_REC_SLOT(id, expr)`, `WP_REC_SYNC(id)`, and `WP_REC_SLOT_SYNC(id, expr)`. All three headers expose the same eight names; under Ascend C `WP_KERNEL_SCOPE()` expands to `::wp::KernelScope wp_s(WP_BUF)`. NVBit injects no macros; it inserts `wp_sass_open`, `wp_sass_probe`, and `wp_sass_close` calls at SASS sites.
+- **Build constants & static_asserts**: Counting builds define `WP_COUNT_ONLY`; final builds define `WP_SEGMENT_LOG2`, `WP_SEGMENT_MASK`, `WP_SEGMENT_BYTES`, and `WP_WARPS_PER_CTA`. CUDA and HIP define `WP_WARPS_PER_CTA` only in final builds; Ascend defines `WP_NSEGMENTS`, `WP_LAUNCH`, and `WP_WARPS_PER_CTA` in both builds (adding `WP_MIX`/`WP_MIX_AIV` for heterogeneous kernels). CUDA/HIP compile-time `static_assert` checks validate `WP_SEGMENT_MASK`, `WP_SEGMENT_BYTES`, `WP_SEGMENT_LOG2 >= 3`, and `(WP_NSEGMENTS << WP_SEGMENT_LOG2) < 2^32` (not `WP_WARPS_PER_CTA`); HIP also asserts `WP_BASE`, `WP_LOST_WORD`, tag invariants, `WP_AUX_SPARSE`, and owner-token alignment. Ascend's header has no `static_assert`; NVBit receives `{co, nseg, launch, log2, wpc}` in `WP_SASS_CONSTANTS` and validates the numeric bounds on the host (`co` 0/1, final `log2` 3..30, `wpc` 1..64, `nseg << log2 < 2^32`).
 
 ## 16-Byte Binary Record ABI
 
-Shared across `wp_recorder.cuh`, `backends/runtimes/cuda/wp_runonce.c`, `formats/records.py`, and `decode/`:
+Shared across `cuda/wp_recorder.cuh`, `hip/wp_recorder_hip.hpp`, `ascend_c/wp_recorder_ascend.h`, `cuda/wp_nvbit_tool.cu`, `engine/formats/records.py`, and `decode/`:
 
 | Region | Layout | Write Path & Semantics |
 | --- | --- | --- |
-| Record 0 (header) | `4 × uint32_t` | `{state_and_flags, count_and_handed, launches, lost}` |
-| Probe records (`1..2^K - 2`) | `{clock: uint64_t, tag: uint32_t, aux: uint32_t}` | Single 16-byte vector store (`st.global.cs.v4.u32`) per probe |
-| Anchor pair (`anchor()`) | Two consecutive 16-byte records | Field-by-field `uint32_t` stores: `{wall_ns, OPEN\|CLOSE, smid}` then `{cycles, CLOCK, 0}` |
-| Full segment (index `2^K - 1`) | Reserved sentinel | Next-index check `((cur + 1) & WP_SEGMENT_MASK) == 0` skips write; `cur` stays put (never overwrites header) and increments `lost` at `segment * WP_SEGMENT_BYTES + WP_LOST_WORD` (`~KernelScope()` adds `2` if the closing anchor does not fit) |
-| Trailing info | `7 × uint32_t` after last segment | `{grid.x, grid.y, grid.z, block.x, block.y, block.z, dynamic_smem_bytes}` |
+| Record 0 (header) | `4 × uint32_t` | `{state_and_flags, count_and_handed, launches, lost}`: state bits `STATE_OPEN`/`STATE_CLOSED`, sticky `FLAG_UNWRAPPED`/`FLAG_STALE`, and `HANDED` (`0x80000000`) in the count word. |
+| Probe records (`1..2^K - 2`) | `{clock: uint64_t, tag: uint32_t, aux: uint32_t}` | 16 bytes. CUDA writes one `st.global.cs.v4.u32` in inline PTX; HIP writes one masked `global_store_dwordx4 ... off nt` with `exec` save/restore (no branch); Ascend writes four scalar GM stores (flushed at exit by `dcci`); NVBit writes four scalar stores after atomic slot reservation. |
+| Anchor pair (`anchor()`) | Two consecutive 16-byte records | `{wall_ns, WP_TAG_OPEN or WP_TAG_CLOSE, unit/smid}` then `{cycles, WP_TAG_CLOCK, 0}`, written field-by-field as `uint32_t` stores. CUDA: `%globaltimer` ns, `%clock64`, `%smid`. HIP: `s_memrealtime() * 10` ns, `readcyclecounter()`, `WP_AUX_SPARSE \| ((xcc << 6) \| (se << 4) \| cu)`. Ascend: `get_sys_cnt() * 20` ns, `get_sys_cnt()`, dense unit id (cube block; vector `WP_AIV_BASE + blk * WP_MIX_AIV + sub` in MIX). NVBit: `%globaltimer`, `%clock64`, `%smid`. |
+| Full segment (index `2^K - 1`) | Reserved sentinel | Injected headers use `((cur + 1) & WP_SEGMENT_MASK) == 0` to skip the write; `cur` stays put (never overwrites header) and `lost` increments at `segment * WP_SEGMENT_BYTES + WP_LOST_WORD` (`~KernelScope()` adds `2` if the closing anchor does not fit). NVBit reserves slots atomically against `(1 << log2) - 1`, checks mapped bounds in 64 bits, saturates counters, and sets `WP_FLAG_OVERFLOW` on overflow. |
+| Trailing info | `10 × uint32_t` after last segment | `{grid.x, grid.y, grid.z, block.x, block.y, block.z, dynamic_smem_bytes, launch_flags, launch_owner_lo, launch_owner_hi}` (40 bytes; words 8–9 form the 8-byte-aligned 64-bit owner token). `records.py::_INFO_WORDS == 10` and `buffer_bytes = n_segments * 16 * 2^segment_log2 + 40`. Word 7 bit 0 is `FLAG_MIXED_LAUNCH`; NVBit also uses bit 1 `WP_FLAG_OVERFLOW` (`0x2`). HIP and NVBit claim the buffer and write words 7–9; CUDA and Ascend leave them zero (host-cleared) and select by the per-segment launch count. Ascend writes grid `(block_num, 1, 1)`, block `(WP_WARPS_PER_CTA, 1, 1)`, dynamic `0`; CUDA writes launch grid/block and `%dynamic_smem_size`; HIP writes derived grid/workgroup sizes and dispatch dynamic shared bytes. |
 
-- Reserved anchor tags: `WP_TAG_OPEN` (`0x40000000`), `WP_TAG_CLOSE` (`0x08000000`), and `WP_TAG_CLOCK` (`0x10000000`). Probe IDs stay below `0x08000000` with `0x80000000` marking end probes.
-- Any change to `WP_BASE`, tags, flags, or record layout must stay synchronized across all four modules.
+- Reserved anchor tags: `WP_TAG_OPEN` (`0x40000000`), `WP_TAG_CLOSE` (`0x08000000`), and `WP_TAG_CLOCK` (`0x10000000`). Probe IDs stay below `0x08000000` with `0x80000000` marking end probes. `AUX_SPARSE_PHYSICAL` (`0x80000000`) marks HIP anchor aux values carrying sparse physical CU IDs; dense-ID backends leave it clear.
+- Any change to `WP_BASE`, tags, flags, record layout, or trailing info must stay synchronized across `engine/formats/records.py`, the three recorder headers, `cuda/wp_nvbit_tool.cu`, and the run-once shims.
 
 ## Compiler Ordering & Sync Probes
 
-- Plain compute probes (`WP_REC`, `WP_REC_SLOT`) omit `"memory"` clobbers to avoid adding register pressure to hot loops.
-- Wait and barrier probes (`WP_REC_SYNC`, `WP_REC_SLOT_SYNC`) **must** retain `: "memory"` in final builds (aliasing plain macros under `WP_COUNT_ONLY`) so `cicc`/`ptxas` cannot reorder probes across inline PTX `barrier.sync` or `mbarrier` instructions.
+- Plain compute probes (`WP_REC`, `WP_REC_SLOT`) omit memory clobbers/barriers to avoid adding register pressure to hot loops.
+- Wait and barrier probes (`WP_REC_SYNC`, `WP_REC_SLOT_SYNC`) alias the plain macros under `WP_COUNT_ONLY` and retain backend-specific ordering in final builds: CUDA keeps `: "memory"` on inline PTX so `cicc`/`ptxas` cannot reorder probes across inline PTX `barrier.sync` or `mbarrier`; HIP calls `::wp::compiler_barrier()` (`asm volatile("" : : : "memory")`) before `::wp::record`; Ascend executes `pipe_barrier(PIPE_ALL)` before `WP_PROBE_`. NVBit has no SYNC macro pair; it inserts runtime calls at SASS instruction boundaries and uses atomics/`__threadfence()` in open/close.
+
+## NVBit SASS Recorder (`cuda/wp_nvbit_tool.cu`)
+
+- Writes the same 16-byte records and ten-word trailing info at `WP_BASE`; the host half verifies allocation, plan digest, function digest, arch, sites, and exits before enabling instrumentation.
+- Device calls `wp_sass_open`, `wp_sass_probe`, and `wp_sass_close`; no injected macros or `WP_COUNT_ONLY`. Launch ownership uses a host-injected 64-bit token claimed atomically; foreign launches set `WP_FLAG_MIXED_LAUNCH`. Counters use saturating adds and set `WP_FLAG_OVERFLOW`; a partial predicated `EXIT` is tracked with the per-segment live-lane mask so the warp closes only when the last active lanes exit.
 
 ## Verification
 
 ```bash
-.venv/bin/pytest -q tests/unit/test_recorder.py tests/unit/test_decode.py tests/unit/test_layering.py
+.venv/bin/pytest -q tests/unit/test_recorder.py tests/unit/test_hip_frontend.py tests/unit/test_ascend_frontend.py tests/unit/test_sass_recorder.py tests/unit/test_decode.py tests/unit/test_layering.py
 ```

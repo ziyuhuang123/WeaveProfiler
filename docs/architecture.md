@@ -13,14 +13,15 @@ boundary criterion:
 ```text
 src/weaveprof/
 ├── integrations/         CLI, MCP, installation and host profiles
-├── engine/               Probe planning, build, six runs, checks and export
+├── engine/               Probe planning, build, six runs, checks, diagnosis and export
 ├── backends/
 │   ├── base.py           Platform schema and Vendor protocol
 │   ├── __init__.py       Detection, model lookup and vendor registry
 │   ├── nvidia/           backend.py and H20, B200, B300 profiles
 │   ├── amd/              backend.py, MI308X profile and wp_rocm_dcs.cpp
 │   ├── ppu/              backend.py and ZW-M890P profile
-│   └── runtimes/         CUDA and HIP headers and target-process C helpers
+│   ├── ascend/           backend.py and 910B1, 910B3 profiles
+│   └── runtimes/         CUDA, HIP and Ascend C headers and target-process C helpers
 └── runonce.py            Public target API with standard library imports only
 ```
 
@@ -60,7 +61,7 @@ The five dependency rules still apply across package directories.
 ```text
 Access          integrations/{cli, mcp_server, install}
 Orchestration   engine/{pipeline, doctor}
-Capabilities    engine/{inject, runner, capture, decode, checks, export, seal}
+Capabilities    engine/{inject, runner, capture, decode, checks, export, seal, diagnose}
 Descriptions    engine/{formats, model, frontends}, backends, integrations/hosts
 In-Kernel       backends/runtimes, runonce.py
 ```
@@ -77,21 +78,25 @@ Key isolation invariants:
 ## In-Kernel Recorder & 3-Build / 6-Run Pipeline
 
 1. **Source AST & Closed-Source SASS Frontends (`frontends/`, `inject.py`)**:
-   - `cuda_cpp` and `hip_cpp` parse source with `tree-sitter-cpp` without
-     preprocessing or compiler flags, check statement/block legality, and inject
-     low-overhead single-register probes into an isolated copy of `source_dir`.
+   - `cuda_cpp`, `hip_cpp`, and `ascend_c` parse source with `tree-sitter-cpp`
+     without preprocessing or compiler flags, check statement/block legality, and
+     inject probes into an isolated copy of
+     `source_dir`; `ascend_c` binds the record buffer through an explicitly
+     designated kernel pointer (`wp_buf` / `wp_record_buf`) passed from
+     `runonce.buffer_ptr()`.
    - `sass_binary` analyzes disassembled `.sass` with a two-state CFG pairing
      proof (including predicated `EXIT`/`RET` and trailing branch fall-off),
      hashes the raw-byte `.wp_sass_plan.tsv` plan, and compiles the NVBit
      runtime tool (`wp_nvbit_tool.cu`) when `WEAVEPROF_NVBIT_DIR` is set.
-2. **Fixed-Address VMM Buffer (`runonce.py`, `backends/runtimes/`)**: Maps a
-   private record buffer at fixed virtual address `WP_BASE` before launch so
-   kernel signatures never change, binding physical ownership via VMM buffer ID,
-   allocation handle, and monotonic `clear_seq` (unlinking before `unmap`).
-   Probes write 16-byte `(clock, tag, aux)` entries without warp-wide
-   synchronization; the 40-byte buffer tail (`10 × u32`) records launch
-   geometry (`grid`, `block`, `dynamic_shared`), `FLAG_MIXED_LAUNCH`, and a
-   64-bit `launch_owner` token.
+2. **Fixed-Address VMM Buffer (`runonce.py`, `backends/runtimes/`)**: For CUDA and
+   HIP, maps a private record buffer at fixed virtual address `WP_BASE` before
+   launch so kernel signatures never change, binding physical ownership via VMM
+   buffer ID, allocation handle, and monotonic `clear_seq` (unlinking before
+   `unmap`); Ascend C instead passes a runtime-allocated buffer pointer as the
+   kernel's first argument. Probes write 16-byte `(clock, tag, aux)` entries
+   without warp-wide synchronization; the 40-byte buffer tail (`10 × u32`)
+   records launch geometry (`grid`, `block`, `dynamic_shared`),
+   `FLAG_MIXED_LAUNCH`, and a 64-bit `launch_owner` token.
 3. **Validation Pipeline (`pipeline.py`, `checks/`)**:
    - Builds original + counting-instrumented copy -> times original (Run 1) and
      measures per-warp record counts (Run 2).
@@ -150,6 +155,10 @@ Key isolation invariants:
 - **PPU (`backends/ppu/`)**: `ZW-M890P` (39 compute units) reusing the CUDA
   recorder with multi-domain timer calibration, `asight`/`asys` hardware
   counters, and `ppu-smi` board power.
+- **Huawei Ascend (`backends/ascend/`)**: `910B1` (72 AI Cores) and `910B3`
+  (60 AI Cores) with Ascend C (`.asc`) instrumentation, `msprof` hardware
+  sampling (`PipeUtilization` on 910B1; BIU Perf 6 MHz with a 3 MHz retry and
+  single-call capture on 910B3), and DCMI board power.
 
 `WEAVEPROF_PLATFORM_FILE` loads a custom SKU JSON without modifying the package
 (driver SM overrides do not replace an explicit `WEAVEPROF_PLATFORM_FILE`). On
