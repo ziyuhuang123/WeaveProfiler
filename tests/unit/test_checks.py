@@ -3405,6 +3405,138 @@ def test_overhead_unrounded_gates_near_threshold_inst_drift_and_multipass_guidan
     assert "cannot be read off the record counts" in over.next and "per CTA" in over.next
 
 
+def test_overhead_instrumented_drift_beyond_half_the_limit_is_explained_not_judged(tmp_path):
+    """Runs 3 and 4 at 95 and 125 us drift +31.58% between themselves, far beyond the ±5% the
+    original's two runs are held to, while their pooled median sits at the +10% limit. The
+    verdict stays PASS and the drift is explained (which GPU, how much, re-measure) beside the
+    near-limit warning, never instead of it."""
+    result = checks.overhead(
+        evidence(
+            tmp_path / "idrift3158",
+            times={3: CALLS[:3] + [95.0] * 16, 4: CALLS[:3] + [125.0] * 16},
+        )
+    )
+    assert result.passed and result.problems == () and result.next is None
+    assert result.summary["overhead_pct"] == 10.0
+    assert result.summary["inst_drift_pct"] == 31.58
+    warning = result.summary["inst_drift_warning"]
+    assert "GPU 0 +31.58%" in warning
+    assert "3 and 4" in warning and "±5%" in warning and "re-measure" in warning
+    near = result.summary["near_limit_warning"]
+    assert "+10.00%" in near and "close to the ±10% limit" in near
+    assert warning != near
+
+
+def test_overhead_instrumented_drift_on_the_kernel_basis_is_explained_too(tmp_path):
+    """With the trace the kernel's own durations decide: 47.5 vs 62.5 us is the same +31.58%
+    between runs 3 and 4, and the pooled 55 us is still +10% against the original's 50 us."""
+    found = evidence(
+        tmp_path / "kernel3158",
+        times={3: CALLS[:3] + [95.0] * 16, 4: CALLS[:3] + [125.0] * 16},
+    )
+    runs = (*found.original, *found.instrumented)
+    with_trace = [
+        {g: dataclasses_replace(p, kernel_ns=np.full(16, ns)) for g, p in run.items()}
+        for run, ns in zip(runs, (50_000, 50_000, 47_500, 62_500), strict=True)
+    ]
+    result = checks.overhead(
+        dataclasses_replace(
+            found, original=tuple(with_trace[:2]), instrumented=tuple(with_trace[2:])
+        )
+    )
+    assert result.passed and result.summary["basis"] == "kernel"
+    assert result.summary["inst_drift_pct"] == 31.58
+    assert "GPU 0 +31.58%" in result.summary["inst_drift_warning"]
+    assert "+10.00%" in result.summary["near_limit_warning"]
+
+
+def test_overhead_instrumented_drift_names_every_unstable_gpu_and_keeps_near_limit(tmp_path):
+    """Three GPUs: one stable, one at +31.58%, one at -6%. One notice names both unstable GPUs
+    (not the stable one), and the worst GPU's near-limit warning survives it."""
+
+    def four_runs(sub, per_gpu):
+        base = tmp_path / sub
+        runs = [
+            {
+                gpu: process(
+                    base / f"run{number}" / f"gpu{gpu}", call_us=CALLS[:3] + [us[number]] * 16
+                )
+                for gpu, us in per_gpu.items()
+            }
+            for number in (1, 5, 3, 4)
+        ]
+        tl = dataclasses_replace(
+            decode.timeline_of(two_warps(), 2, PLAN), block=(64, 1, 1), dynamic_shared=0
+        )
+        return checks.Evidence(
+            probe=PROBE,
+            plan=PLAN,
+            tolerance=None,
+            warmup=3,
+            original=(runs[0], runs[1]),
+            instrumented=(runs[2], runs[3]),
+            records={gpu: tl for gpu in per_gpu},
+            platform=H20,
+            kernel=(ORIG_KERNEL, INST_KERNEL),
+        )
+
+    result = checks.overhead(
+        four_runs(
+            "three",
+            {
+                "0": {1: 100.0, 5: 100.0, 3: 100.0, 4: 100.0},
+                "1": {1: 100.0, 5: 100.0, 3: 95.0, 4: 125.0},
+                "2": {1: 100.0, 5: 100.0, 3: 100.0, 4: 94.0},
+            },
+        )
+    )
+    assert result.passed and result.problems == ()
+    warning = result.summary["inst_drift_warning"]
+    assert "GPU 1 +31.58%" in warning and "GPU 2 -6.00%" in warning
+    assert "GPU 0" not in warning and warning.count("GPU") == 2
+    assert result.summary["by_gpu"]["0"]["inst_drift_pct"] == 0.0
+    near = result.summary["near_limit_warning"]
+    assert "+10.00%" in near and "instrumented run drift +31.58%" in near
+
+
+def test_overhead_instrumented_drift_within_half_the_limit_stays_silent(tmp_path):
+    """±5% exactly is inside the bound (no notice); 5.004% is beyond it and is shown with
+    enough digits not to read back as 5.00%."""
+    for sub, us in (("plus5", 105.0), ("minus5", 95.0)):
+        inside = checks.overhead(evidence(tmp_path / sub, times={4: CALLS[:3] + [us] * 16}))
+        assert inside.passed
+        assert "inst_drift_warning" not in inside.summary
+    for sub, us, text in (("plus5004", 105.004, "+5.004%"), ("minus5004", 94.996, "-5.004%")):
+        over = checks.overhead(evidence(tmp_path / sub, times={4: CALLS[:3] + [us] * 16}))
+        assert over.passed
+        assert text in over.summary["inst_drift_warning"]
+
+
+def test_overhead_instrumented_drift_does_not_soften_a_failing_verdict(tmp_path):
+    """Runs 3 and 4 at 115 and 150 us: +30.43% between themselves and +32.5% against both
+    original runs. The agent-facing failure and its guidance stay as they were."""
+    times = {3: CALLS[:3] + [115.0] * 16, 4: CALLS[:3] + [150.0] * 16}
+    result = checks.overhead(evidence(tmp_path / "fail", times=times))
+    assert not result.passed
+    (problem,) = result.problems
+    assert problem.who == "agent" and problem.action == Action.REMOVE
+    assert "32.5% longer" in problem.what
+    assert "multi-pass profiling" in result.next
+    assert "GPU 0 +30.43%" in result.summary["inst_drift_warning"]
+
+
+def test_overhead_instrumented_drift_is_said_even_when_the_original_stops_the_check(tmp_path):
+    """The original's own 6% drift still stops the check with the user-facing problem; the
+    instrumented drift is explained alongside it, not merged into it."""
+    times = {5: CALLS[:3] + [106.0] * 16, 3: CALLS[:3] + [95.0] * 16, 4: CALLS[:3] + [125.0] * 16}
+    result = checks.overhead(evidence(tmp_path / "both", times=times))
+    assert not result.passed
+    (problem,) = result.problems
+    assert problem.who == "user" and problem.action == Action.NONE
+    assert "+6.0%" in problem.what and "half the limit" in problem.what
+    assert "GPU 0 +31.58%" in result.summary["inst_drift_warning"]
+
+
 def test_structure_scalar_kernel_coverage_none_and_sync_change_warnings(tmp_path):
     """Scalar kernels with 0 main instructions report coverage='none' with scalar_families
     while staying PASS; sync instruction shifts emit explicit non-blocking warnings."""

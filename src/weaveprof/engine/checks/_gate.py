@@ -36,10 +36,28 @@ def _row(
     )
 
 
-def _orig_us(s: Mapping[str, Any]) -> float | None:
+def _orig_us(s: Mapping[str, Any], basis: str | None = None) -> float | None:
     t = s.get("time") or {}
     kus = _num((t.get("kernel_us") or {}).get("orig"))
-    return kus if kus is not None else _num((t.get("call_us") or {}).get("orig_median"))
+    cus = _num((t.get("call_us") or {}).get("orig_median"))
+    if basis is not None:
+        return kus if basis == "kernel" else cus
+    return kus if kus is not None else cus
+
+
+def _common_latency(
+    base: Mapping[str, Any], cand: Mapping[str, Any]
+) -> tuple[str | None, float | None, float | None]:
+    """Original-run latency on a scope both summaries measured: kernel first, then call.
+
+    A `None` basis with two values means each side timed a different scope, so the
+    numbers are not comparable; a `None` value keeps the old skip behavior.
+    """
+    for basis in ("kernel", "call"):
+        b, c = _orig_us(base, basis), _orig_us(cand, basis)
+        if b is not None and c is not None:
+            return basis, b, c
+    return None, _orig_us(base), _orig_us(cand)
 
 
 def _curve_mean(s: Mapping[str, Any], key: str) -> float | None:
@@ -197,18 +215,25 @@ def _throttle_check(
     why = "; ".join(reasons) if reasons else None
     c_str = f"{c_clk:.0f} MHz" if c_clk is not None else "n/a"
     if c_mn is not None and c_lim is not None:
-        c_str += f" ({c_mn:.0f}W, peak {c_pk:.0f}W/{c_lim:.0f}W)"
+        peak = f"{c_pk:.0f}W" if c_pk is not None else "n/a"
+        c_str += f" ({c_mn:.0f}W, peak {peak}/{c_lim:.0f}W)"
     meas = {"cand_clock_mhz": c_clk, "base_clock_mhz": b_clk, "cand_power_peak_w": c_pk}
     env_st: GateStatus = (
         ("retest_required" if pp.throttle_policy == "retest" else "warn_throttled")
         if why
         else "pass"
     )
+    # An unmeasured peak is missing evidence, never a presumed hit of the power cap.
+    headroom = (
+        "power peak not measured; cap proximity unknown"
+        if c_pk is None and c_mn is not None and c_lim is not None
+        else "stable clock and power headroom"
+    )
     item = _row(
         "environment", "clock_and_power", env_st,
         f"clock drop < {pp.clock_throttle_warn_drop_pct:.1f}%",
         base=f"{b_clk:.0f} MHz" if b_clk is not None else None, cand=c_str,
-        detail=why or "stable clock and power headroom", measured=meas,
+        detail=why or headroom, measured=meas,
     )
     return bool(why), why, item
 
@@ -295,8 +320,20 @@ def evaluate_gate(
         if pp.require_probe_correspondence:
             incomp_regions, corr_item = _probe_correspondence(candidate, baseline, policy)
             items.append(corr_item)
-        b_lat, c_lat = _orig_us(baseline), _orig_us(candidate)
-        if b_lat is not None and c_lat is not None and b_lat > 0:
+        basis, b_lat, c_lat = _common_latency(baseline, candidate)
+        if basis is None and b_lat is not None and c_lat is not None:
+            b_scope = "kernel" if _orig_us(baseline, "kernel") is not None else "call"
+            c_scope = "kernel" if _orig_us(candidate, "kernel") is not None else "call"
+            items.append(_row(
+                "performance", "latency_regression", "incomparable",
+                f"<= +{pp.max_latency_regression_pct:.1f}%",
+                base=f"{b_lat:.1f} us ({b_scope})", cand=f"{c_lat:.1f} us ({c_scope})",
+                detail=(f"baseline timed {b_scope} but candidate timed {c_scope}: "
+                        "no common timing basis"),
+                measured={"baseline_us": b_lat, "candidate_us": c_lat, "basis": None,
+                          "baseline_basis": b_scope, "candidate_basis": c_scope},
+            ))
+        elif b_lat is not None and c_lat is not None and b_lat > 0:
             dp = (c_lat - b_lat) / b_lat * 100.0
             ok = dp <= pp.max_latency_regression_pct
             msg = (f"latency {dp:+.2f}% under suspected throttle ({why_thr}); retest cool"
@@ -306,7 +343,7 @@ def evaluate_gate(
                               f"<= +{pp.max_latency_regression_pct:.1f}%", base=f"{b_lat:.1f} us",
                               cand=f"{c_lat:.1f} us ({dp:+.2f}%)", detail=None if ok else msg,
                               measured={"baseline_us": b_lat, "candidate_us": c_lat,
-                                        "delta_pct": round(dp, 3)}))
+                                        "delta_pct": round(dp, 3), "basis": basis}))
         for mkey, max_drop in pp.max_hw_drop_pp.items():
             bv, cv = _curve_mean(baseline, mkey), _curve_mean(candidate, mkey)
             if bv is not None and cv is not None:

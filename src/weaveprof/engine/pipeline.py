@@ -1941,8 +1941,11 @@ class _Call:
                         f"{deg['reason']} ({deg['elements']} elements, dtype={deg['dtype']}); "
                         "verify the kernel wrote non-trivial output"
                     )
-            elif res.check == Check.OVERHEAD and res.summary.get("near_limit_warning"):
-                self.notices.append(str(res.summary["near_limit_warning"]))
+            elif res.check == Check.OVERHEAD:
+                for key in ("near_limit_warning", "inst_drift_warning"):
+                    notice = str(res.summary.get(key) or "")
+                    if notice and notice not in self.notices:
+                        self.notices.append(notice)
         problems = [p for r in results if not r.passed for p in r.problems] + extra
         self.failed = tuple(
             dict.fromkeys([r.check for r in results if not r.passed] + [p.check for p in extra])

@@ -4238,6 +4238,31 @@ def test_pipeline_passthroughs_structured_shown_in_figure_diagnostic_quality_and
     assert any("+9.96%" in n for n in summary["notices"])
 
 
+def test_overhead_instrumented_drift_notice_reaches_summary_once(call):
+    """Runs 3 and 4 at 95 and 125 us: +31.58% between themselves, pooled +10% against the
+    original. The call still passes, and summary.json carries one drift notice naming the GPU
+    and the re-measurement beside the near-limit notice, under an unchanged top-level schema."""
+    source, inputs, out, _ = call
+    program = (inputs / "run_once.py").read_text()
+    (inputs / "run_once.py").write_text(
+        program.replace(
+            'inst_us = float(os.environ.get("INST_US", "102"))',
+            'inst_us = (95.0 if plan.get("save_outputs") else 125.0) if instrumented else 100.0',
+        )
+    )
+    res = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert res.code == ExitCode.PASS, res.error
+    Summary.model_validate_json((out / "summary.json").read_bytes(), by_name=False)
+    summary = json.loads((out / "summary.json").read_text())
+    overhead = summary["checks"]["overhead"]
+    assert overhead["overhead_pct"] == 10.0
+    assert overhead["inst_drift_pct"] == 31.58
+    drift = [n for n in summary["notices"] if "timed runs (3 and 4)" in n]
+    assert drift == [overhead["inst_drift_warning"]]
+    assert "GPU 0 +31.58%" in drift[0] and "re-measure" in drift[0]
+    assert any("+10.00%" in n for n in summary["notices"])
+
+
 def test_hardware_env_failures_unified_across_first_only_and_low_confidence(call, monkeypatch):
     """_hardware_env_failures treats real collection failures & all-skipped rows as
     Check.ENVIRONMENT, while low-confidence alignment and alignment-only omissions stay
