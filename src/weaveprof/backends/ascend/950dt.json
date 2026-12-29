@@ -1,0 +1,26 @@
+{
+  "name": "Ascend950DT",
+  "vendor": "ascend",
+  "archs": ["dav-c310"],
+  "warp_size": 1,
+  "counting_segment_log2": 2,
+  "compute_units": 96,
+  "unit_name": "AI Core",
+  "lane_group_name": "Subcore",
+  "block_name": "Block",
+  "unit_groups": [
+    {"name": "AIC", "count": 32, "start": 0},
+    {"name": "AIV", "count": 64, "start": 32}
+  ],
+  "lane_names": ["AIC", "AIV 0", "AIV 1"],
+  "kernel_engine_suffixes": ["_mix_aic", "_mix_aiv"],
+  "disassembly_available": true,
+  "main_instructions": ["MMAD", "MMAD_MX", "FIX_L0C_TO_UB", "FIX_L0C_TO_OUT", "MOV_UB_TO_L1", "MOV_L1_TO_UB", "MOV_UB_TO_OUT_ALIGN_V2", "LOAD_L1_TO_L0A_2DV2", "LOAD_L1_TO_L0B_2DV2", "VADD", "VMUL", "VEXP"],
+  "sync_instructions": ["BAR", "SET_INTRA_BLOCKI", "WAIT_INTRA_BLOCKI", "SET_FLAG", "WAIT_FLAG", "DCCI"],
+  "stack_instructions": ["STACK_LD", "STACK_ST", "SPILL_LD", "SPILL_ST"],
+  "metric_set": "software_only",
+  "metric_frequency_hz": 0,
+  "metric_frequency_secondary_hz": 0,
+  "curves": [],
+  "unit": {"threads": 3, "ctas": 1, "registers": 65536, "register_unit": 256, "shared": 253952, "shared_unit": 32, "shared_reserved": 0}
+}

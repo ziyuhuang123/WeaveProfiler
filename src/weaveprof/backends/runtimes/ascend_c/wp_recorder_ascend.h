@@ -2,9 +2,9 @@
 //
 // Same eight macros and the same 16-byte record wire format as the CUDA C++
 // recorder, so decode reads it unchanged. Differences are device facts only:
-//   * the wall clock is get_sys_cnt() * 20 (a chip-synchronized 50 MHz counter,
-//     20 ns per tick); the "cycle" counter is get_sys_cnt() itself, so the
-//     ns-per-cycle rate the decoder fits from the two anchors is exactly 20.
+//   * get_sys_cnt() is a synchronized system counter. On dav-c220 it runs
+//     at 50 MHz, on dav-c310 (950DT 9582) at 1 GHz. Keep raw ticks for
+//     the probe/clock pair and convert just the wall anchors to nanoseconds.
 //   * one lane of a block is one lane group (warp_size 1). On a homogeneous
 //     kernel a block is one lane; on a MIX kernel (WP_MIX) lane 0 runs on a cube
 //     unit and lanes 1..WP_MIX_AIV on vector units, each a separate physical unit.
@@ -43,7 +43,8 @@
 #define WP_TAG_CLOCK 0x10000000u
 
 #ifdef WP_COUNT_ONLY
-#define WP_HEADER_SHIFT_ 4
+// Separate core-local dirty lines must not flush over adjacent headers.
+#define WP_HEADER_SHIFT_ (WP_COUNT_LOG2 + 4)
 #define WP_CURSOR_(segment, index) (index)
 #define WP_INDEX_(cur) (cur)
 #define WP_SEGMENT_OF_(cur) (::wp::segment())
@@ -64,7 +65,7 @@ static __gm__ uint32_t *wp_buf_ptr = nullptr;
 // Which lane of its block this core runs: lane 0 on a cube unit, 1.. on vector units.
 __aicore__ static inline uint32_t lane() {
 #ifdef WP_MIX
-#if defined(__DAV_C220_VEC__)
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     return 1u + (uint32_t)get_subblockid();
 #else
     return 0u;
@@ -82,13 +83,13 @@ __aicore__ static inline uint32_t lane() {
 __aicore__ static inline uint32_t unit_id() {
     const uint32_t blk = (uint32_t)get_block_idx();
 #ifdef WP_MIX
-#if defined(__DAV_C220_VEC__)
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     return WP_AIV_BASE + blk * WP_MIX_AIV + (uint32_t)get_subblockid();
 #else
     return blk;
 #endif
 #else
-#if defined(__DAV_C220_VEC__)
+#if defined(__DAV_C220_VEC__) || defined(__DAV_C310_VEC__)
     return WP_AIV_BASE + blk;
 #else
     return blk;
@@ -128,7 +129,11 @@ __aicore__ static inline void check_held(uint32_t held, uint32_t cur) {
 // Two records tying this core's counter to wall time and naming its physical unit.
 __aicore__ static inline uint32_t anchor(uint32_t cur, uint32_t tag, uint64_t cnt) {
 #ifndef WP_COUNT_ONLY
+#if defined(__DAV_C310__) || defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+    const uint64_t wall = cnt;
+#else
     const uint64_t wall = cnt * 20ULL;
+#endif
     __gm__ uint32_t *r = wp_buf_ptr + 4ull * (uint64_t)cur;
     r[0] = (uint32_t)wall; r[1] = (uint32_t)(wall >> 32);
     r[2] = tag; r[3] = unit_id();

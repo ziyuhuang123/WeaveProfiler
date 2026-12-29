@@ -1707,10 +1707,10 @@ class _Call:
             preflight.prepare_runtime(None, self.work, counting, spec.env)
         shutil.copytree(self.inputs, self.artifacts / INPUT, dirs_exist_ok=True)
         platform = _platform()
-        if platform.lane_names:
-            counting = RecorderConstants(
-                True, COUNT_SEGMENTS, probe.launch or 0, 0, len(platform.lane_names)
-            )
+        counting = RecorderConstants(
+            True, COUNT_SEGMENTS, probe.launch or 0, platform.counting_segment_log2,
+            len(platform.lane_names) or 1,
+        )
         vendor = vendor_of(platform)
         backend = getattr(vendor, "runonce_backend", None)
         traced, hardware_why = self._capture_modes(platform, preflight)
@@ -1742,7 +1742,7 @@ class _Call:
         count_plan = RunPlan(
             calls=COUNT_CALLS,
             record_call=COUNT_CALLS,
-            buffer_bytes=records.buffer_bytes(0, COUNT_SEGMENTS),
+            buffer_bytes=records.buffer_bytes(counting.segment_log2, COUNT_SEGMENTS),
             backend=backend,
         )
         run2 = self._run(
@@ -3454,7 +3454,9 @@ def _final_constants(
     """Compute final buffer constants and busiest warp count from the counting run."""
     most, segments, warps_per_cta, per_call = 0, 0, 0, 0
     for p in counted.values():
-        buffer = records.split((p.directory / RECORDS).read_bytes(), 0, COUNT_SEGMENTS)
+        buffer = records.split(
+            (p.directory / RECORDS).read_bytes(), platform.counting_segment_log2, COUNT_SEGMENTS
+        )
         if not any(buffer.grid):
             continue
         threads = math.prod(buffer.block)

@@ -135,9 +135,24 @@ def _smi_devices() -> list[dict]:
         if len(cells) < 3:
             continue
         head = cells[0].split()
-        if len(head) == 2 and head[0].isdigit() and not head[1].isdigit():
+        if "Process id" in line and "Process name" in line:
+            break
+        # CANN 9.2 on 950DT separates ID and model. The continuation has
+        # no chip ID and may report "NA" in the bus column.
+        if (len(cells) >= 4 and len(head) == 1 and head[0].isdigit()
+                and re.fullmatch(r"(?:Ascend)?[0-9]{3}[A-Za-z]\w*", cells[1])):
+            current = {
+                "id": int(head[0]), "name": cells[1],
+                "power": _float(cells[3].split()[0]) if cells[3] else None,
+            }
+            rows.append(current)
+        elif len(head) == 2 and head[0].isdigit() and not head[1].isdigit():
             current = {"id": int(head[0]), "name": head[1], "power": _float(cells[2].split()[0])}
             rows.append(current)
+        elif not head and current is not None and re.fullmatch(
+            r"(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", cells[1]
+        ):
+            current["bus"] = cells[1]
         elif len(head) == 1 and head[0].isdigit() and current is not None:
             current["chip"] = int(head[0])
             current["bus"] = cells[1].split()[0] if cells[1] else ""
