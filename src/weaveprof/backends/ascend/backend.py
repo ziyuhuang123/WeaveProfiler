@@ -1,4 +1,4 @@
-"""Ascend NPU vendor backend: 910B1/910B3 detection, msprof + BIU Perf, DCMI power."""
+"""Ascend NPU vendor backend: 910B and 950DT detection, msprof + BIU Perf, DCMI power."""
 
 from __future__ import annotations
 
@@ -54,7 +54,8 @@ class Ascend:
             seen = counts.get(row["id"]) if counts is not None else None
             found.append(
                 Gpu(
-                    index=row["id"], name=row["name"], uuid=serial, pci=pci,
+                    index=row["id"], name=row["name"], pci=pci,
+                    uuid=serial or f"ascend-{row['id']}",
                     processes_seen=seen,
                     processes_why=(
                         None if seen is not None
@@ -98,6 +99,18 @@ class Ascend:
                 else f"{_devices.SMI} is not on PATH: this machine has no device of this vendor"
             )
         names = {g.name for g in gpus}
+        if any("950" in name for name in names):
+            # Other 950 variants and partitions have different core counts.
+            if not names <= {"950DT", "Ascend950DT", "Ascend950DT_9582"}:
+                return None, "unsupported or mixed Ascend 950 models"
+            for gpu in gpus:
+                sku = _devices._board_info(gpu.index).get("NPU Name")
+                cores = _devices._common(gpu.index).get("Aicore Count")
+                if sku != "9582" or cores != "32":
+                    return None, "expected Ascend950DT 9582 with 32 Cube cores"
+            if any(d.name == "Ascend950DT" for d in descriptions):
+                return "Ascend950DT", "9582 with 32 Cube and 64 Vector cores"
+            return None, "missing Ascend950DT description"
         for desc in descriptions:
             if any(re.search(rf"\b{re.escape(desc.name)}\b", n) for n in names):
                 return desc.name, f"the only description whose name is in {sorted(names)}"
@@ -106,6 +119,8 @@ class Ascend:
     def fallback_platform(self, gpus: Sequence[Gpu]) -> tuple[Platform | None, str]:
         if not gpus:
             return None, "no Ascend NPU found"
+        if any("950" in gpu.name for gpu in gpus):
+            return None, "refusing dav-c220 fallback for Ascend 950"
         return Platform(
             name="Ascend dav-c220", vendor="ascend", archs=("dav-c220",), warp_size=1,
             compute_units=72, unit_name="AI Core", lane_group_name="Subcore", block_name="Block",
@@ -135,6 +150,8 @@ class Ascend:
         return platform, None
 
     def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
+        if platform.metric_set == "software_only":
+            return False, "950DT collection is software-only"
         found = _devices._msprof()
         if not found:
             return False, "msprof is not on PATH (source the toolkit's set_env.sh)"
@@ -217,6 +234,9 @@ class Ascend:
         )
 
     def check_metric_set(self, platform: Platform) -> dict[str, Any]:
+        if platform.metric_set == "software_only":
+            return {"name": platform.metric_set, "supported": False,
+                    "why": "950DT hardware metrics are unvalidated"}
         if not _devices._msprof():
             return {"name": platform.metric_set, "supported": False, "why": "msprof not on PATH"}
         if platform.metric_set == "BiuPerf":
@@ -236,6 +256,8 @@ class Ascend:
         self, platform: Platform, devices: Sequence[tuple[int, str]],
         env: Mapping[str, str], freq_override_hz: int | None = None,
     ) -> int:
+        if platform.metric_set == "software_only":
+            return 0
         return _metrics._sample_hz(platform, freq_override_hz)
 
     def read(

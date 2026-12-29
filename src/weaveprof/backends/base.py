@@ -133,6 +133,9 @@ class Platform(Strict):
     # nanosecond; a device whose timer ticks slower says so here, and the decoder scales
     # its anchors to nanoseconds with it.
     timer_hz: int = 1_000_000_000
+    # Counting headers may need independent cache lines for device writeback.
+    # Stride in 16-byte records, expressed as a power of two.
+    counting_segment_log2: Literal[0, 2, 3] = 0
     # Groups of compute units with independent static wall-timer zeros (see TimerDomain).
     timer_domains: tuple[TimerDomain, ...] = ()
     # Collector metric set, sampling rate, and curve definitions.

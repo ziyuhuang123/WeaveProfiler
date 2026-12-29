@@ -35,7 +35,7 @@ def text(
     if lanes > 1:
         lines += ["#define WP_MIX 1", f"#define WP_MIX_AIV {lanes - 1}u"]
     if counting:
-        lines.append("#define WP_COUNT_ONLY 1")
+        lines += ["#define WP_COUNT_ONLY 1", f"#define WP_COUNT_LOG2 {segment_log2}"]
     else:
         lines += [
             f"#define WP_SEGMENT_LOG2 {segment_log2}",
