@@ -187,6 +187,55 @@ def _scan_tags(text: bytes) -> frozenset[int]:
     return frozenset(tags)
 
 
+def _c310_tags(body: bytes) -> frozenset[int]:
+    """Recognize CANN 9.2's SYS_CNT, ST_IO.b32 + STP.b32 recorder idiom.
+
+    The low clock word is stored at +0, then the pair at +4 carries the
+    shifted high clock word and the literal probe tag. Never match a bare
+    MOVI/MOVK or apply the older c220 timestamp instruction encoding.
+    """
+    tags: set[int] = set()
+    literal: dict[int, int] = {}
+    low: dict[int, int] = {}
+    clock: int | None = None
+    high: int | None = None
+    for (word,) in struct.iter_unpack("<I", body[:len(body) // 4 * 4]):
+        reg, base = (word >> 17) & 31, (word >> 12) & 31
+        if word & 0xFFC1FFFF == 0x02808880:  # MOV Xn, SYS_CNT
+            clock, high = reg, None
+            literal.clear()
+            low.clear()
+        elif clock is None:
+            continue
+        elif word & 0xFFC00FFF == 0x03800000:  # ST_IO.b32 Xn, [Xm], #0, #0
+            if high is None:
+                low[base] = reg
+        elif word & 0xFFC0007F == 0x09800009:  # STP.b32 Xh, Xtag, [Xm], #4
+            tag = literal.get((word >> 7) & 31, 0) & 0xFFFFFFFF
+            valid = tag in _SYS_TAGS or 0 < (tag & 0x7FFFFFFF) < _TAG_CLOSE
+            if valid and low.get(base) == clock and reg == high:
+                tags.add(tag)
+            clock = None
+        elif word & 0xFFC1FFFF == 0x024002A0 and reg == clock:  # SHRI.u64 Xn, #32
+            high = reg
+        elif word >> 24 == 7:  # MOVI / MOVK
+            if reg == clock:
+                clock = None
+                continue
+            shift = (word >> 22 & 3) * 16
+            keep = word & 0x10000
+            if not keep or reg in literal:
+                old = literal.get(reg, 0) if keep else 0
+                literal[reg] = (old & ~(0xFFFF << shift)) | ((word & 0xFFFF) << shift)
+        elif word >> 24 == 0x40:  # control flow terminates this local pattern
+            clock = None
+        else:
+            literal.pop(reg, None)
+            if reg == clock:
+                clock = None
+    return frozenset(tags)
+
+
 def read_binaries(files: Sequence[Path]) -> tuple[Instance, ...]:
     objcopy, objdump = _ccec_tool("llvm-objcopy"), _ccec_tool("llvm-objdump")
     instances: list[Instance] = []
@@ -195,12 +244,21 @@ def read_binaries(files: Sequence[Path]) -> tuple[Instance, ...]:
             if device is None:
                 continue
             disasm = _disassemble(device, objdump)
-            for name, body in _elf_functions(device.read_bytes()):
-                counts, code = disasm.get(name, ({}, ()))
+            data = device.read_bytes()
+            # CANN 9.2 .aicore_binary, validated for AIC, AIV and MIX binaries.
+            flags = struct.unpack_from("<I", data, 48)[0] if len(data) >= 64 else None
+            arch = {0x940000: "dav-c220", 0x9A0000: "dav-c310"}.get(flags)
+            if arch is None:
+                continue
+            c310 = arch == "dav-c310"
+            for name, body in _elf_functions(data):
+                local = name + "$local" if c310 else name
+                counts, code = disasm.get(name, disasm.get(local, ({}, ())))
+                tags = _c310_tags(body) if c310 else _scan_tags(body)
                 instances.append(
                     Instance(
-                        file=file, name=name, arch="dav-c220", registers=None, shared=None,
-                        instructions=counts, probes=_scan_tags(body), code=code,
+                        file=file, name=name, arch=arch, registers=None, shared=None,
+                        instructions=counts, probes=tags, code=code,
                     )
                 )
     return tuple(instances)
