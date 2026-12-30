@@ -77,6 +77,60 @@ weaveprof trace <out> --sm 0,1 --gpu 0 --out ./sm01.perfetto-trace.gz
 > writing `seal.json` fails, `profile` still exits with `code=0` and marks the
 > result `not sealed` — run `weaveprof verify` afterward to confirm seal state.
 
+### PPU GPM
+
+If Asight returns no counters or reports `PCM is in use`, check
+`hardware.metric_set.gpm` in `weaveprof doctor`. Each entry in `devices` has a
+physical `index`, `stream` and `sample` (unknown flags are `null`). A successful
+Asight device listing or metric-list check does not reserve the counters.
+An enabled GPM stream can compete for them even as root. These flags cannot
+identify the owner. WeaveProfiler only reads them, never changes them.
+
+```bash
+smi=$(command -v ppu-smi || echo /usr/local/PPU_SDK/ppu-smi/bin/ppu-smi)
+"$smi" gpm -g
+"$smi" gpm --get-sample-state
+```
+
+The unscoped command `ppu-smi gpm -s 0` can affect every card on the host.
+Only pause monitoring with explicit authorization and exclusive access to
+the selected physical IDs. Keep the reservation through restoration. Record
+both states first. Leave disabled or unknown streams alone. Do not use
+process-local ordinals after device remapping.
+
+This Bash example checks a single, initially enabled stream. Replace the ID
+and set `source_dir`, `input_dir`, and `out_dir` for a run already assigned to
+that physical card. Use site-approved privileges for state changes if required.
+
+```bash
+(
+  set -euo pipefail
+  id=2
+  : "${source_dir:?}" "${input_dir:?}" "${out_dir:?}"
+  state() { "$smi" gpm -i "$id" -g | grep -Fx "PPU $id GPM stream state: $1."; }
+  state Enabled
+  restore() {
+    "$smi" gpm -i "$id" -s 1 && state Enabled || {
+      echo "Check GPM restoration on PPU $id" >&2
+      exit 1
+    }
+    "$smi" gpm -i "$id" --get-sample-state
+  }
+  trap restore EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  "$smi" gpm -i "$id" -s 0
+  state Disabled
+  "$smi" gpm -i "$id" --get-sample-state
+  weaveprof profile "$source_dir" "$input_dir" --hardware direct --out "$out_dir"
+)
+```
+
+Compare both flags to their initial values before releasing the device.
+After a forced termination, verify restoration manually. If counters are
+still unavailable, check for competing collectors with the operator.
+`--hardware off` explicitly requests a software-only timeline.
+
 ## 3. Complete CLI Reference (10 Commands)
 
 | Command | Description |

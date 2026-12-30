@@ -33,6 +33,8 @@
 | 华为昇腾 910B3（`dav-c220`） | Ascend C（`.asc`） | `msprof` BIU Perf 默认 6 MHz（300 周期），采样缺失时以 3 MHz 重试一次。另采集 10 kHz `AIC_DAT_QOS` HBM 带宽、20 kHz AI Core 频率和 DCMI 板级功耗 |
 | 华为昇腾 910B1（`dav-c220`） | Ascend C（`.asc`） | `msprof` `PipeUtilization`（100 Hz）+ 10 kHz `AIC_DAT_QOS` HBM 带宽 + DCMI 板级功耗 |
 
+> **PPU 没有硬件曲线时**，先看 `weaveprof doctor` 的 `hardware.metric_set.gpm`。GPM 可能占用 Asight 需要的计数器，即使以 root 运行也会遇到。参见[按卡检查、暂停和恢复 GPM](docs/cli-advanced.md#ppu-gpm)。
+
 > 扩展新卡/新厂商：同后端参照 [MI308X](src/weaveprof/backends/amd/mi308x.json) / [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json) 添加配置；新厂商实现 [Vendor 接口](src/weaveprof/backends/base.py) 并在 [VENDORS](src/weaveprof/backends/__init__.py) 注册。
 
 ---

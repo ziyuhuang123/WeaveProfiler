@@ -12,6 +12,7 @@ import pytest
 
 from weaveprof.backends import VENDORS, detect, load, tools
 from weaveprof.backends.base import Gpu, HardwareCurve
+from weaveprof.backends.ppu import backend as ppu
 from weaveprof.backends.ppu.backend import (
     Ppu,
     _dispatch_offset,
@@ -331,6 +332,119 @@ def _kernel_db(path, dispatches):
             )
 
 
+def test_doctor_gpm_reports_physical_devices_without_claiming_ownership(monkeypatch):
+    from weaveprof.engine import capture
+
+    calls = []
+    sdk = "/usr/local/PPU_SDK/ppu-smi/bin/ppu-smi"
+
+    def ask(cmd, timeout=60):
+        calls.append(cmd)
+        if cmd[0] == "asys":
+            return _Done("PASS")
+        assert timeout <= 5
+        if cmd[-1] == "-g":
+            return _Done(
+                "PPU 7 GPM stream state: Enabled.\nPPU 2 GPM stream state: Disabled.\n"
+                "warning: PPU 9 GPM stream state: Enabled.\n"
+            )
+        return _Done(" PPU 2 GPM sample state: Disabled.\nPPU 7 GPM sample state: Enabled.")
+
+    monkeypatch.setattr(ppu.shutil, "which", lambda exe: exe if exe == sdk else None)
+    monkeypatch.setattr(ppu, "_collector", lambda: "asys")
+    monkeypatch.setattr(ppu, "_ask", ask)
+    platform = load("zw_m890p")
+    result = capture.check_metric_set(platform)
+    assert result["supported"] is True
+    assert result["gpm"]["devices"] == [
+        {"index": 2, "stream": False, "sample": False},
+        {"index": 7, "stream": True, "sample": True},
+    ]
+    assert "may contend" in result["gpm"]["why"]
+    assert "physical PPU 7" in result["gpm"]["why"]
+    assert calls[1:] == [[sdk, "gpm", "-g"], [sdk, "gpm", "--get-sample-state"]]
+    for mode in (HardwareMode.DIRECT, HardwareMode.SUDO):
+        ok, detail = Ppu().available(mode, platform)
+        assert ok and "untested" in detail
+    assert all("sudo" not in cmd and "-s" not in cmd for cmd in calls)
+
+
+@pytest.mark.parametrize("failure", ["missing", "nonzero", "timeout", "invalid", "undecodable"])
+def test_unknown_gpm_is_not_disabled(monkeypatch, failure):
+    def ask(cmd, timeout):
+        assert failure != "missing"
+        if failure == "timeout":
+            return None
+        if failure == "undecodable":
+            raise UnicodeError
+        if failure == "invalid":
+            return _Done("PPU 0 GPM stream state: N/A")
+        result = _Done("PPU 0 GPM stream state: Disabled.")
+        result.returncode = 1
+        return result
+
+    monkeypatch.setattr(ppu.shutil, "which", lambda exe: None if failure == "missing" else exe)
+    monkeypatch.setattr(ppu, "_ask", ask)
+    result = ppu._gpm_status()
+    assert result["devices"] == [] and "unknown" in result["why"]
+
+
+def test_gpm_duplicate_and_missing_fields_remain_unknown(monkeypatch):
+    monkeypatch.setattr(ppu.shutil, "which", lambda exe: exe)
+    monkeypatch.setattr(
+        ppu, "_ask", lambda cmd, timeout: _Done(
+            "PPU 1 GPM stream state: Enabled.\nPPU 1 GPM stream state: Disabled.\n"
+            "PPU 3 GPM stream state: Disabled.\n"
+        ),
+    )
+    result = ppu._gpm_status()
+    assert result["devices"] == [
+        {"index": 1, "stream": None, "sample": None},
+        {"index": 3, "stream": False, "sample": None},
+    ]
+    assert "incomplete" in result["why"]
+
+
+def test_empty_ppu_capture_keeps_trace_and_suggests_a_pre_run_check(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from weaveprof.engine.pipeline import _Call
+
+    _kernel_db(tmp_path / "collect-0.sqlite", [(123 << 24, 3, 1000, 1100)])
+    (tmp_path / "collect-0.asysrep").touch()
+    monkeypatch.setattr(ppu, "_gpm_status", lambda: pytest.fail("post-run GPM query"))
+    monkeypatch.setattr(ppu, "_stats_csv", lambda *args: [])
+    platform = load("zw_m890p")
+    data = Ppu().read(tmp_path, platform, None, [(3, "GPU-abc")])
+    assert data.hardware is None and len(data.kernels) == 1
+    run = SimpleNamespace(hardware=HardwareMode.DIRECT)
+
+    def block(why=None):
+        return _Call._hardware(
+            run, ([], data), "test", {0: None}, None, why, platform=platform
+        )[0][1]
+
+    assert "no GPU metrics" in block()["why"]
+    failure = block("collector refused access")
+    assert "collector refused access" in failure["why"]
+    assert "ppu-smi gpm -g" in failure["why"]
+    assert failure["not_collected"] and not failure["available"]
+    run.hardware = HardwareMode.OFF
+    assert "gpm" not in block()["why"]
+
+
+def test_gpm_disabled_does_not_promise_exclusive_counters(monkeypatch):
+    def ask(cmd, timeout):
+        kind = "stream" if cmd[-1] == "-g" else "sample"
+        return _Done(f"PPU 3 GPM {kind} state: Disabled.")
+
+    monkeypatch.setattr(ppu.shutil, "which", lambda exe: exe)
+    monkeypatch.setattr(ppu, "_ask", ask)
+    status = ppu._gpm_status()
+    assert status["devices"] == [{"index": 3, "stream": False, "sample": False}]
+    assert "ownership is unknown" in status["why"]
+
+
 def _kern_row(device, pid, start, name="tiled_gemm"):
     # The collector's kernel report spells the device column `DevId`.
     return {"DevId": str(device), "PID": str(pid), "Kernel Name": name,
@@ -379,6 +493,7 @@ def _device_metrics():
 
 @pytest.mark.parametrize(("output", "valid"), [("PASS", True), ("FAIL", False), ("", False)])
 def test_check_the_same_counter_list_that_is_collected(monkeypatch, output, valid):
+    monkeypatch.setattr(ppu.shutil, "which", lambda exe: None)
     platform = load("zw_m890p")
     calls = []
     monkeypatch.setattr("weaveprof.backends.ppu.backend._collector", lambda: "asys")

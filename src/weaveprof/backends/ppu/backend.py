@@ -62,6 +62,10 @@ _FREQUENCY_TO_MHZ = {"hz": 1e-6, "khz": 1e-3, "mhz": 1.0, "ghz": 1000.0}
 _UNIT_COLUMNS = {"unit", "units", "valueunit", "metricunit"}
 _LOOKBACK = 32
 _ANCHOR_TAGS = (0x40000000, 0x08000000, 0x10000000)
+_GPM_STATE = re.compile(
+    r"\s*PPU\s+([0-9]{1,6})\s+GPM\s+(stream|sample)\s+state:\s*(Enabled|Disabled)\.?\s*",
+    re.IGNORECASE,
+)
 
 
 def _norm(text: str) -> str:
@@ -99,8 +103,59 @@ def _counter_list(platform: Platform) -> str:
     return ",".join(metrics)
 
 
+def _gpm_status() -> dict[str, Any]:
+    """Read physical GPM state. A stream can contend for counters even as root.
+
+    The collector's device help and counter-list validation do not reserve the PMU.
+    Neither GPM flag identifies a counter owner or proves that collection will fail.
+    """
+    program = shutil.which("ppu-smi") or shutil.which("/usr/local/PPU_SDK/ppu-smi/bin/ppu-smi")
+    if not program:
+        return {"devices": [], "why": "GPM state unknown (ppu-smi not found)"}
+    states: dict[int, dict[str, bool | None]] = {}
+    for kind, flag in (("stream", "-g"), ("sample", "--get-sample-state")):
+        try:
+            done = _ask([program, "gpm", flag], timeout=3)
+        except UnicodeError:
+            continue
+        if done is None or done.returncode:
+            continue
+        for line in (done.stdout or "").splitlines():
+            match = _GPM_STATE.fullmatch(line)
+            if not match or match[2].lower() != kind:
+                continue
+            index = int(match[1])
+            row = states.setdefault(index, {})
+            value = match[3].lower() == "enabled"
+            row[kind] = value if row.get(kind, value) == value else None
+    devices = [
+        {"index": i, "stream": row.get("stream"), "sample": row.get("sample")}
+        for i, row in sorted(states.items())
+    ]
+    enabled = [str(d["index"]) for d in devices if d["stream"] or d["sample"]]
+    if enabled:
+        why = (
+            f"GPM enabled on physical PPU {','.join(enabled)}. GPM may contend with Asight "
+            "for counters. Check ppu-smi gpm -g and --get-sample-state. Only with exclusive "
+            "access and authorization, pause originally enabled streams with "
+            "ppu-smi gpm -i <ids> -s 0 and restore those same streams with -s 1 on exit."
+        )
+    elif not devices or any(None in d.values() for d in devices):
+        why = "GPM state unknown or incomplete. Check ppu-smi gpm -g and --get-sample-state."
+    else:
+        why = "GPM disabled on reported devices. Counter ownership is unknown."
+    return {"devices": devices, "why": why}
+
+
 class Ppu(Nvidia):
     name = "ppu"
+    # The allocation wrapper may already have restored board state by readout time.
+    # Do not attribute this failure to a post-run snapshot of a shared machine.
+    missing_metrics_hint = (
+        "Check hardware.metric_set.gpm in weaveprof doctor before retrying. "
+        "GPM can compete for Asight counters even as root. Query the physical PPUs "
+        "with ppu-smi gpm -g and ppu-smi gpm --get-sample-state."
+    )
     environment = (*Nvidia.environment, "ASIGHT_")
     collector_variables = (*Nvidia.collector_variables, "HGGC_INJECTION64_PATH", "ASIGHT_")
 
@@ -168,9 +223,13 @@ class Ppu(Nvidia):
         if listed.returncode != 0:
             output = ((listed.stdout or "") + (listed.stderr or "")).strip()[:200]
             return False, f"{found} exited with status {listed.returncode}: {output}"
-        return True, f"{COLLECTOR} at {found} can sample device metrics as this user"
+        return True, f"{COLLECTOR} at {found} listed devices. Counter access is untested."
 
     def check_metric_set(self, platform: Platform) -> dict[str, Any]:
+        # Keep support independent of transient counter contention.
+        return {**self._metric_support(platform), "gpm": _gpm_status()}
+
+    def _metric_support(self, platform: Platform) -> dict[str, Any]:
         name = platform.metric_set
         found = _collector()
         if not found:

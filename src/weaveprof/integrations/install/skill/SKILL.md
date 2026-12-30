@@ -35,19 +35,18 @@ picking GPUs, queueing or locking devices, and deciding whether to authorize
 
 ## 2. Inspect machine facts with `doctor`
 
-Call `doctor` (or `weaveprof doctor`) first. It never runs `sudo` and changes
-nothing; it reports objective facts:
+Call `doctor` (or `weaveprof doctor`) first. It is read-only and never runs `sudo`.
 
 - `device`: detected GPUs and matching `platform` (if `null`, check
   `WEAVEPROF_PLATFORM_FILE` in `references/inputs.md` or ask the user).
-- `hardware`: `is_root`, collector availability, and `off` / `trace` / `direct`
-  / `sudo` status.
-- `engine`: Python version, installed core libraries, and `warnings` (known
-  high-risk library floors on Python >= 3.14).
+- `hardware`: `is_root`, collector, `off` / `trace` / `direct` / `sudo` status.
+- `engine`: Python, libraries and `warnings` (including Python >= 3.14 library floors).
 - `disk`: default run directory usage and free space.
 
-Never select `sudo` without user confirmation. On containers running as root
-(`is_root: true`), `direct` works without `sudo`.
+Never select `sudo` without user confirmation. Root can use `direct`.
+On PPU, check `hardware.metric_set.gpm` and `ppu-smi gpm -g` if Asight lacks counters.
+Only when authorized with exclusive access, pause originally enabled streams using
+`ppu-smi gpm -i <physical-ids> -s 0`. Restore those IDs with `-s 1` even on failure.
 
 ## 3. Read source and prepare three input files
 

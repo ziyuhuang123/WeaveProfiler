@@ -33,6 +33,8 @@ Point your AI coding agent (Claude Code, Codex, Antigravity, Cursor, Qwen Code) 
 | Huawei Ascend 910B3 (`dav-c220`) | Ascend C (`.asc`) | `msprof` BIU Perf at 6 MHz (300 cycles) with one 3 MHz retry for missing samples, 10 kHz `AIC_DAT_QOS` HBM bandwidth, 20 kHz AI Core clock and DCMI board power |
 | Huawei Ascend 910B1 (`dav-c220`) | Ascend C (`.asc`) | `msprof` `PipeUtilization` (100 Hz) + 10 kHz `AIC_DAT_QOS` HBM bandwidth + DCMI board power |
 
+> **Missing PPU counters?** Inspect `hardware.metric_set.gpm` in `weaveprof doctor`. GPM can contend with Asight even as root. See [checking, pausing and restoring GPM on selected devices](docs/cli-advanced.md#ppu-gpm).
+
 > Extending hardware: add a board JSON following [MI308X](src/weaveprof/backends/amd/mi308x.json) / [ZW-M890P](src/weaveprof/backends/ppu/zw_m890p.json), or implement [Vendor](src/weaveprof/backends/base.py) and register in [VENDORS](src/weaveprof/backends/__init__.py).
 
 ---
