@@ -2783,6 +2783,10 @@ class _Call:
             return rows
         if why or hw is None:
             why_here = why or "not collected: the collection holds no GPU metrics"
+            if platform is not None and hw is None:
+                hint = getattr(vendor_of(platform), "missing_metrics_hint", None)
+                if hint:
+                    why_here += f". {hint}"
             for gpu in timelines:
                 rows[gpu] = (None, {"available": False, "why": why_here, "not_collected": True})
             return rows
