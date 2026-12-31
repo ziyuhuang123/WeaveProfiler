@@ -33,16 +33,25 @@ overview = figure.Replay(
     start_ns=20_000_000,
     end_ns=60_000_000,
     metrics=(
-        figure.Metric("AIC useful", ((20_000_000, 60_000_000, 2.4),)),
-        figure.Metric("HBM R+W", (
+        figure.Metric("AIC compute", ((20_000_000, 60_000_000, 2.4),)),
+        figure.Metric("HBM read + write", (
             (20_000_000, 40_000_000, 24.0),
             (40_000_000, 60_000_000, 27.0),
         )),
-        figure.Metric("Comm TX (out)", (), "No valid port counters"),
-        figure.Metric("Comm RX (in)", (), "No valid port counters"),
+        figure.Metric("Comm TX (out)", (
+            (20_000_000, 40_000_000, 8.0),
+            (40_000_000, 60_000_000, 12.0),
+        )),
+        figure.Metric("Comm RX (in)", (
+            (20_000_000, 40_000_000, 6.0),
+            (40_000_000, 60_000_000, 10.0),
+        ), dashed=True),
     ),
     controller=figure.Controller("AICPU", capacity=6, events=(event,)),
-    reference_note="Compute and memory use device peaks. No usable peer counters.",
+    reference_note=(
+        "AIC and HBM use device peaks. Communication uses a measured "
+        "per-direction AllToAll reference."
+    ),
 )
 metadata = figure.write(
     [timeline], probe, None, shown, Path("replay.png"),
@@ -52,6 +61,9 @@ metadata = figure.write(
 )
 print(metadata["replay"])
 ```
+
+If no outbound counter is valid, pass
+`figure.Metric("Comm TX (out)", (), "No valid port counters")`.
 
 Pass `events=()` for an empty controller track. Offset bounds come from bracketing
 clock handshakes. Convert ticks to nanoseconds before calling `align_event`. For

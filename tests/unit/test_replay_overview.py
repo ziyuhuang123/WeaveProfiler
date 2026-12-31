@@ -112,7 +112,15 @@ def test_distinct_direction_styles_and_non_peak_reference():
     from matplotlib.figure import Figure
 
     ax = Figure().subplots()
-    series = (Metric("TX", SAMPLES), Metric("RX", SAMPLES, dashed=True))
-    draw_replay(ax, Replay(1000, 1200, series, reference_note="Measured link baseline"))
+    series = (
+        Metric("Comm TX (out)", SAMPLES),
+        Metric("Comm RX (in)", SAMPLES, dashed=True),
+    )
+    replay = Replay(1000, 1200, series, reference_note="Measured link baseline")
+    draw_replay(ax, replay)
     assert [line.get_linestyle() for line in ax.lines] == ["-", "--"]
     assert "reference" in ax.get_title()
+    directions = ["Comm TX (out)", "Comm RX (in)"]
+    assert [metric["label"] for metric in replay.summary()] == directions
+    labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert [label.rsplit(maxsplit=1)[0] for label in labels] == directions
