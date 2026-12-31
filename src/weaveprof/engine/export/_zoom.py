@@ -801,6 +801,7 @@ def _draw_warp_panel(
     *, is_zoom: bool, yt_fs: float, plot_w_px: float,
     xlim_span: tuple[float, float] | None = None,
     save_dpi: float | None = None,
+    allow_ribbons: bool = True,
 ) -> None:
     """Shared renderer for Panel C (unfolded warps or folded CTA/lane tracks) and Panel D."""
     from matplotlib.collections import LineCollection
@@ -892,7 +893,7 @@ def _draw_warp_panel(
             pos_b["row"].tolist(), (pos_b["end"] - pos_b["start"]).tolist(), strict=True
         ):
             row_tot_dur[r_i] = row_tot_dur.get(r_i, 0.0) + max(0.0, d_i)
-        if panel.zoom_span is not None and len(pos_b):
+        if allow_ribbons and panel.zoom_span is not None and len(pos_b):
             gap_tol = 1.5 / max(px_per_us, 1e-6)
             for row_id in np.unique(pos_b["row"]).tolist():
                 sub_r = pos_b[pos_b["row"] == row_id]

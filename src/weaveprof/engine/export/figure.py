@@ -168,6 +168,11 @@ from weaveprof.engine.export._power import _prepare_power_card_item as _prepare_
 from weaveprof.engine.export._power import _prepare_power_strip as _prepare_power_strip
 from weaveprof.engine.export._power import _prepare_run_power_strip as _prepare_run_power_strip
 from weaveprof.engine.export._power import _pretty_curve_name as _pretty_curve_name
+from weaveprof.engine.export._replay import Controller as Controller
+from weaveprof.engine.export._replay import Metric as Metric
+from weaveprof.engine.export._replay import Replay as Replay
+from weaveprof.engine.export._replay import align_event as align_event
+from weaveprof.engine.export._replay import draw_controller, draw_replay, replay_card
 from weaveprof.engine.export._typography import _COMPUTE_PREFIX_RE as _COMPUTE_PREFIX_RE
 from weaveprof.engine.export._typography import _LABEL_PREFIX_RE as _LABEL_PREFIX_RE
 from weaveprof.engine.export._typography import _LAYOUT_DPI as _LAYOUT_DPI
@@ -601,10 +606,23 @@ def write(
     block_name: str = "CTA", unit_groups: Sequence[tuple[str, int, int]] = (),
     lane_names: Sequence[str] = (),
     hardware_resolution: str | None = None,
+    replay: Replay | None = None,
 ) -> dict[str, Any]:
-    """Write overview.png at the configured DPI and return structured panel metadata."""
+    """Write overview.png and return structured panel metadata.
+
+    An explicit replay supplies a separate interval axis in A and optional
+    controller slots in B. See docs/replay-overview.md for timing requirements.
+    """
     if not timelines:
         raise ValueError("figure.write requires at least one Timeline")
+    if replay is not None:
+        if len(timelines) != 1 or n_gpus != 1 or not same_execution:
+            raise ValueError("A replay overview requires one timeline from the same execution")
+        if any(v is not None for v in (
+            hardware, hardware_why, power, power_block, getattr(capture, "hardware", None),
+            hardware_resolution, hw_freq_hz, hw_observed_freq_hz,
+        )) or curves:
+            raise ValueError("Cannot combine replay intervals with kernel hardware data")
     timeline = timelines[0]
     ctas = cta_spans(timeline)
     rep_sm = shown.sms[0] if shown.sms else None
@@ -648,7 +666,7 @@ def write(
         power=power, power_block=power_block, multi_gpu=multi_gpu,
         unit_name=unit_name, lane_group_name=lane_group_name,
         block_name=block_name,
-        hardware_resolution=eff_res,
+        hardware_resolution=eff_res, replay=replay, unit_groups=unit_groups,
     )
     meta = _build_figure_metadata(panels, shown, requested=requested, multi_gpu=multi_gpu)
     meta.update(
@@ -663,6 +681,18 @@ def write(
         subtitle=info.get("subtitle"),
         hw_card_texts=list(info.get("hw_card_texts") or []),
     )
+    if replay is not None:
+        controller = replay.controller
+        meta["replay"] = {
+            "span_ns": [replay.start_ns, replay.end_ns],
+            "metrics": replay.summary(),
+            "controller_capacity": controller.capacity if controller else 0,
+            "controller_label": controller.label if controller else None,
+            "controller_events": len(controller.events) if controller else 0,
+            "software_span_us": list(info["software_span_us"]),
+        }
+        if "panel_c" in meta:
+            meta["panel_c"]["stage_share_ribbon"] = False
     return meta
 
 
@@ -1446,6 +1476,12 @@ def _draw_header(
     return header_specs, region_legends, title_art, sub_art
 
 
+def _distinct_role(row: str) -> str:
+    """Keep a lane name once when it already describes the role."""
+    name, sep, role = row.partition(" · ")
+    return role if sep and name.replace(" ", "") == role.replace(" ", "") else row
+
+
 def _draw(
     panels: list[Panel], timeline: Timeline, probe: ProbeSpec, capture: CaptureData | None,
     path: Path, notes: Sequence[str] = (), hardware: np.ndarray | None = None,
@@ -1459,6 +1495,8 @@ def _draw(
     unit_name: str = "SM", lane_group_name: str = "warp",
     block_name: str = "CTA",
     hardware_resolution: str = "time_series",
+    replay: Replay | None = None,
+    unit_groups: Sequence[tuple[str, int, int]] = (),
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 260 DPI."""
     _cache_chosen()
@@ -1472,7 +1510,8 @@ def _draw(
     plotted_hw = _prepare_hardware_curves(
         hardware, curves, span=panel_b.span, resolution=hardware_resolution
     )
-    has_hw = bool(plotted_hw)
+    has_hw = bool(plotted_hw) or replay is not None
+    controller = replay.controller if replay else None
     clock_curve = _prepare_clock_strip(
         hardware, span=panel_b.span, per_dispatch=per_dispatch, unit_name=unit_name
     )
@@ -1499,13 +1538,13 @@ def _draw(
         + ([clock_curve] if clock_curve is not None else [])
         + ([power_card] if power_card is not None else [])
     )
-    has_card = bool(card_items)
+    has_card = bool(card_items) or replay is not None
     zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
     colours, handles = _build_legend_handles(panels, timeline, probe, flagged, multi_gpu)
 
     fig_w = FIG_W
     leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.8)
-    n_hw = len(plotted_hw)
+    n_hw = len(replay.metrics) if replay else len(plotted_hw)
     n_hw_cols = (min(n_hw, 5) if n_hw <= 5 else min(n_hw, 3)) if has_hw else 1
     n_hw_rows = math.ceil(n_hw / n_hw_cols) if has_hw else 0
 
@@ -1522,6 +1561,10 @@ def _draw(
     ]
     left_m = _estimate_left_margin(max((len(lbl) for lbl in est_ticks), default=8))
     right_m = min(RIGHT_M, 0.855) if multi_gpu is not None else RIGHT_M
+
+    if replay:
+        # Extra-wide timeline. The normal measured margin rescue still runs below.
+        left_m, right_m = 0.063, 0.984
 
     # Pre-wrap software-only header lines so long hardware_why never clips right
     sw_only_lines: list[str] = []
@@ -1567,6 +1610,8 @@ def _draw(
             )
             n_lanes = max(1, n_sub // max(len(p.rows), 1))
             min_sub_h = (n_sub * 2.95 / DPI + 0.52) if n_lanes > 1 else 0.0
+            if controller:
+                base_h += min(2.0, 0.07 * controller.capacity)
             panel_heights.append(max(base_h, min(15.5, min_sub_h)))
         else:
             n_r = max(1, len(p.rows))
@@ -1635,13 +1680,19 @@ def _draw(
     )
     if panel_b.unit_ids:
         main_suffix = f" — {_format_duration_us(dur_us)} · {n_sms_disp} active {units}{gpu_part}"
+    layout_label = f"{n_sms_disp} {units} × {wpc} {lanes}/{block_name}"
+    grouped = bool(replay and unit_groups and sum(c for _, c, _ in unit_groups) == n_sms_disp)
+    if grouped:
+        groups = " + ".join(f"{count} {name}" for name, count, _ in unit_groups)
+        main_suffix = f" — {_format_duration_us(dur_us)} · {groups}"
+        layout_label = f"{n_sms_disp} physical lanes"
     main_title = f"{probe.kernel}{dev_part}{main_suffix}"
 
     sub_parts = (
         ([arch] if arch else [])
         + ([_format_gpu_scope(gpu_index, n_gpus)] if n_gpus > 1 else [])
         + [
-            f"{n_sms_disp} {units} × {wpc} {lanes}/{block_name}",
+            layout_label,
             f"{_total_software_events(timeline):,} software events",
         ]
     )
@@ -1649,7 +1700,9 @@ def _draw(
     if panel_c is not None and not panel_c.folded and panel_c.unobserved_rows and panel_c.rows:
         probed_w = len(panel_c.rows) - len(panel_c.unobserved_rows)
         sub_parts.append(f"{probed_w}/{len(panel_c.rows)} {lanes} probed")
-    if per_dispatch:
+    if replay:
+        sub_parts.append("A: replay intervals · Software: single capture")
+    elif per_dispatch:
         sub_parts.append("per-dispatch HW aggregate")
     elif hw_freq_hz and hw_freq_hz > 0:
         if hw_freq_hz >= 950_000:
@@ -1674,7 +1727,14 @@ def _draw(
          max(float(panel_b.span[1]), float(multi_gpu.span_us[1])))
         if multi_gpu is not None else panel_b.span
     )
-    if has_hw:
+    if controller and controller.events:
+        shared_span = (
+            min(shared_span[0], min((a - u) / 1e3 for _, a, _, u in controller.events)),
+            max(shared_span[1], max((b + u) / 1e3 for _, _, b, u in controller.events)),
+        )
+    if replay:
+        draw_replay(ax_a, replay)
+    elif has_hw:
         _draw_curves(
             ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
             xlim_span=shared_span, resolution=hardware_resolution,
@@ -1720,22 +1780,36 @@ def _draw(
     for ax, conc_ax, p in panel_axes:
         p_d = _shift_panel_for_multi_gpu(p, multi_gpu.shown_gpu) if multi_gpu is not None else p
         if p_d.kind == "sm_waterfall":
+            row_name = "lane" if grouped else unit_name
+            if grouped:
+                p_d = replace(p_d, y_label=f"Physical lanes ({len(p.rows)})")
+            if controller:
+                p_d = replace(
+                    p_d, title=f"(B)   Single capture   ·   {controller.capacity} "
+                    f"{controller.label} slots   ·   {len(p.rows)} {row_name}s",
+                )
             _draw_panel_b(
-                ax, p_d, conc_ax=conc_ax, xlim_span=shared_span, unit_name=unit_name
+                ax, p_d, conc_ax=conc_ax, xlim_span=shared_span, unit_name=row_name
             )
+            if controller:
+                draw_controller(ax, controller, len(p.rows))
         else:
+            if replay and not p_d.folded:
+                p_d = replace(p_d, rows=tuple(_distinct_role(row) for row in p_d.rows))
             yt_fs = _choose_ytick_fontsize(len(p_d.rows))
             _draw_warp_panel(
                 ax, p_d, probe, colours, is_zoom=(p_d.kind == "zoom"), yt_fs=yt_fs,
                 plot_w_px=plot_w_px, xlim_span=None if p_d.kind == "zoom" else shared_span,
-                save_dpi=DPI,
+                save_dpi=DPI, allow_ribbons=replay is None,
             )
             warp_axes.append(ax)
             warp_fs_by_ax.append(yt_fs)
 
     # --- Bottom Hardware Summary Card ---
     hw_card_texts: list[str] = []
-    if has_card:
+    if replay:
+        hw_card_texts = replay_card(figure, replay, fig_h, card_h_in)
+    elif has_card:
         hw_card_texts = _draw_hw_summary_card(
             figure, FancyBboxPatch, Rectangle, card_items, dur_us, fig_w, fig_h, card_h_in,
             n_gpus=n_gpus, gpu_index=gpu_index,
@@ -1793,6 +1867,7 @@ def _draw(
         "power_patches": len(ax_power.patches) if ax_power is not None else 0,
         "legend1_rows": len(leg1_rows),
         "hardware_resolution": hardware_resolution,
+        "software_span_us": shared_span,
         "panel_a_title": str(ax_a.get_title()) if has_hw else None,
         "main_title": str(title_art.get_text()),
         "subtitle": str(sub_art.get_text()),
