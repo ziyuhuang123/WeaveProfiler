@@ -24,6 +24,7 @@ class Metric:
     label: str
     intervals: tuple[tuple[int, int, float], ...]
     unavailable: str | None = None
+    dashed: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "intervals", tuple(self.intervals))
@@ -99,6 +100,7 @@ class Replay:
     end_ns: int
     metrics: tuple[Metric, ...]
     controller: Controller | None = None
+    reference_note: str = ""
 
     def __post_init__(self) -> None:
         _span(self.start_ns, self.end_ns)
@@ -161,16 +163,18 @@ def draw_replay(ax: Any, replay: Replay) -> None:
             y.extend((value, value))
             last = end
             peak = max(peak, value)
+        style = "--" if metric.dashed else "-"
         if x:
-            ax.plot(x, y, color=color, lw=1.45, zorder=3)
-        handles.append(Line2D([], [], color=color, lw=2 if x else 0, label=label))
+            ax.plot(x, y, color=color, lw=1.45, ls=style, zorder=3)
+        handles.append(Line2D([], [], color=color, lw=2 if x else 0, ls=style, label=label))
     ax.set_xlim(replay.start_ns / 1e6, replay.end_ns / 1e6)
     ax.set_ylim(0, min(100, 5 * (math.floor(peak / 5) + 1)))
     ax.yaxis.set_major_formatter(PercentFormatter(xmax=100, decimals=0))
     ax.tick_params(colors="#455a73", labelsize=8)
     ax.grid(axis="y", color="#e1e7ef", linewidth=0.6)
     ax.spines[["right", "top"]].set_visible(False)
-    ax.set_title("(A)   Replay overview   ·   % of peak", weight="bold", fontsize=10, pad=26)
+    scale = "% of reference" if replay.reference_note else "% of peak"
+    ax.set_title(f"(A)   Replay overview   ·   {scale}", weight="bold", fontsize=10, pad=26)
     ax.set_xlabel("Time from software capture (ms)", fontsize=8.5)
     ax.legend(
         handles=handles,
@@ -252,6 +256,8 @@ def replay_card(fig: Any, replay: Replay, height: float, card_h: float) -> list[
             weight="bold",
             fontsize=9,
         )
-    note = "Replay time-weighted means over measured intervals only · Gaps excluded"
+    note = replay.reference_note or (
+        "Replay time-weighted means over measured intervals only · Gaps excluded"
+    )
     fig.text(0.05, (0.16 + card_h * 0.2) / height, note, color="#33465d", fontsize=8.3)
     return [*texts, note]

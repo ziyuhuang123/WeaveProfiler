@@ -38,10 +38,11 @@ overview = figure.Replay(
             (20_000_000, 40_000_000, 24.0),
             (40_000_000, 60_000_000, 27.0),
         )),
-        figure.Metric("Card TX", (), "No valid port counters"),
-        figure.Metric("Card RX", (), "No valid port counters"),
+        figure.Metric("Comm TX (out)", (), "No valid port counters"),
+        figure.Metric("Comm RX (in)", (), "No valid port counters"),
     ),
     controller=figure.Controller("AICPU", capacity=6, events=(event,)),
+    reference_note="Compute and memory use device peaks. No usable peer counters.",
 )
 metadata = figure.write(
     [timeline], probe, None, shown, Path("replay.png"),
@@ -64,6 +65,10 @@ The caller validates provenance, selects the steady window and supplies percenta
 For useful compute, sum the operation counts divided by their precision-specific
 peak rates, then divide by elapsed time and multiply by 100. For memory use the
 measured read plus write bytes divided by elapsed time and peak bandwidth.
+
+TX means outbound and RX means inbound at the selected device. Give the RX metric
+`dashed=True` to keep overlapping directions visible. If measured rates are used as
+denominators, pass a short `reference_note` identifying them in the footer.
 
 For device TX and RX, check successful reads and port coverage for each direction.
 Use the matching peak and units for that direction. A flit counter needs a verified

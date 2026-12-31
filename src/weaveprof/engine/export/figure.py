@@ -686,6 +686,7 @@ def write(
         meta["replay"] = {
             "span_ns": [replay.start_ns, replay.end_ns],
             "metrics": replay.summary(),
+            "reference_note": replay.reference_note,
             "controller_capacity": controller.capacity if controller else 0,
             "controller_label": controller.label if controller else None,
             "controller_events": len(controller.events) if controller else 0,

@@ -106,3 +106,13 @@ def test_alignment_requires_intersecting_bounds_and_retains_uncertainty():
     assert figure.align_event(1, 80, 90, before=(-55, -40), after=(-50, -45)) == (1, 32, 42, 3)
     with pytest.raises(ValueError):
         figure.align_event(1, 80, 90, before=(1, 5), after=(6, 8))
+
+
+def test_distinct_direction_styles_and_non_peak_reference():
+    from matplotlib.figure import Figure
+
+    ax = Figure().subplots()
+    series = (Metric("TX", SAMPLES), Metric("RX", SAMPLES, dashed=True))
+    draw_replay(ax, Replay(1000, 1200, series, reference_note="Measured link baseline"))
+    assert [line.get_linestyle() for line in ax.lines] == ["-", "--"]
+    assert "reference" in ax.get_title()
