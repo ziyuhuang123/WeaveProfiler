@@ -232,20 +232,69 @@ def _qos_samples(dev_dir: Path, lo: int, hi: int, column: str) -> list[tuple[flo
 
 
 def _hbm_samples(dev_dir: Path, lo: int, hi: int) -> tuple[list[tuple[float, dict]], str | None]:
+    """Merge per-channel msprof MiB/s readings into decimal GB/s on the host clock."""
     clocks = _query(dev_dir / "sqlite" / "time.db", "select dev_mon, host_mon from Time")
     if not clocks:
         return [], "no device/host clock mapping table"
     shift = int(clocks[0][1] - clocks[0][0])
+    db = dev_dir / "sqlite" / "hbm.db"
+    has_id = any(r[1].lower() == "hbmid" for r in _query(db, "pragma table_info(HBMbwData)"))
+    channels: set[int] = set()
+    if has_id:
+        # A short requested interval may be missing an entire channel.
+        ids = _query(db, "select distinct hbmid from HBMbwData where hbmid is not null")
+        channels = {r[0] for r in ids}
+    extra = ", hbmid" if has_id else ""
     rows = _query(
-        dev_dir / "sqlite" / "hbm.db",
-        "select timestamp, bandwidth, event_type from HBMbwData where timestamp between ? and ?",
+        db,
+        f"select timestamp, bandwidth, event_type{extra} from HBMbwData "
+        "where timestamp between ? and ?",
         (lo - shift, hi - shift),
     )
-    groups: dict[int, list[float]] = {}
-    for ts, bw, event in rows:
-        g = groups.setdefault(int(ts) + shift, [0.0, 0.0])
-        g[0 if event == "read" else 1] += float(bw) / 1000.0
-    return sorted((float(ts), {"memory_bw_gbps": g[0] + g[1]}) for ts, g in groups.items()), None
+    groups: dict[int, dict] = {}
+    bad: set[int] = set()
+    for row in rows:
+        try:
+            ts = int(row[0]) + shift
+        except (TypeError, ValueError, OverflowError):
+            continue
+        sample = groups.setdefault(ts, {})
+        try:
+            bw = float(row[1])
+        except (TypeError, ValueError, OverflowError):
+            bad.add(ts)
+            continue
+        event = row[2]
+        if not math.isfinite(bw) or bw < 0 or event not in ("read", "write"):
+            bad.add(ts)
+            continue
+        if has_id:
+            channel = row[3]
+            if channel not in channels:
+                bad.add(ts)
+                continue
+            key = (channel, event)
+            if key in sample and sample[key] != bw:
+                bad.add(ts)
+            else:
+                sample[key] = bw
+        else:
+            # Legacy schemas do not identify channels. Equal values can be independent.
+            sample[event] = sample.get(event, 0.0) + bw
+    result = []
+    for ts, sample in groups.items():
+        if ts in bad:
+            continue
+        if len(sample) != (2 * len(channels) if has_id else 2):
+            continue
+        # 32 bytes per original counter tick / elapsed ns corroborates this scale.
+        total = sum(sample.values()) * (2**20 / 1e9)
+        if not math.isfinite(total):
+            continue
+        result.append((float(ts), {"memory_bw_gbps": total}))
+    if not result:
+        return [], "no complete valid HBM samples"
+    return sorted(result, key=itemgetter(0)), None
 
 
 def _rate_hz(rows: Sequence[tuple[float, dict]]) -> int | None:
