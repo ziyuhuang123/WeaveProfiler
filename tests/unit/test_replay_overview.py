@@ -25,6 +25,7 @@ def replay():
             Metric("RX", (), "invalid port read"),
         ),
         Controller("Control", 6, ((0, -80, -20, 5),)),
+        residency=(Metric("AICPU 0", ((1000, 1200, 0.25),)),),
     )
 
 
@@ -91,6 +92,7 @@ def test_write_preserves_single_capture_span_and_reports_coverage(tmp_path):
     meta = figure.write(*args, replay=replay())
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert meta["replay"]["span_ns"] == [1000, 1200]
+    assert meta["replay"]["residency_rows"] == ["AICPU 0"]
     assert meta["replay"]["controller_capacity"] == 6
     assert meta["replay"]["controller_events"] == 1
     assert meta["replay"]["software_span_us"][0] == pytest.approx(-0.085)
@@ -113,14 +115,114 @@ def test_distinct_direction_styles_and_non_peak_reference():
 
     ax = Figure().subplots()
     series = (
-        Metric("Comm TX (out)", SAMPLES),
-        Metric("Comm RX (in)", SAMPLES, dashed=True),
+        Metric("Comm out", SAMPLES),
+        Metric("Comm in", SAMPLES, dashed=True),
     )
     replay = Replay(1000, 1200, series, reference_note="Measured link baseline")
     draw_replay(ax, replay)
     assert [line.get_linestyle() for line in ax.lines] == ["-", "--"]
     assert "reference" in ax.get_title()
-    directions = ["Comm TX (out)", "Comm RX (in)"]
+    directions = ["Comm out", "Comm in"]
     assert [metric["label"] for metric in replay.summary()] == directions
     labels = [text.get_text() for text in ax.get_legend().get_texts()]
     assert [label.rsplit(maxsplit=1)[0] for label in labels] == directions
+
+
+def test_residency_strip_shares_panel_a_limits_and_row_labels():
+    from matplotlib.figure import Figure
+
+    from weaveprof.engine.export._replay import draw_residency
+
+    rows = (
+        Metric("AICPU 0", ((1000, 1400, 80.0), (1600, 2000, 20.0))),
+        Metric("AIC x32", ((1000, 2000, 50.0),)),
+        Metric("AIV x64", (), "no records"),
+    )
+    rep = Replay(1000, 2000, (Metric("Busy", SAMPLES),), residency=rows)
+    fig = Figure()
+    axes = fig.subplots(2, 1, sharex=True)
+    draw_replay(axes[0], rep)
+    draw_residency(axes[1], rep)
+    assert axes[0].get_xlim() == axes[1].get_xlim() == (0.001, 0.002)
+    assert len(axes[1].images) == 1
+    pixels = axes[1].images[0].get_array()
+    # The measured mean is 50%, but two tenths of this row are empty.
+    assert np.mean(pixels[0]) == pytest.approx(40.0)
+    assert not pixels[0, len(pixels[0]) // 2]
+    assert np.allclose(pixels[1], 50.0)
+    assert not np.any(pixels[2])
+    left, right, _, _ = axes[1].images[0].get_extent()
+    assert (left, right) == (0.001, 0.002)
+    assert len(axes[1].get_yticks()) == len(rows)
+    assert {t.get_text() for t in axes[1].get_yticklabels()} == {m.label for m in rows}
+
+
+def test_residency_clipped_means_over_valid_intervals_and_gap_breaks():
+    from matplotlib.figure import Figure
+
+    from weaveprof.engine.export._replay import draw_residency
+
+    rows = (
+        Metric("AICPU 0", ((900, 1400, 80.0), (1600, 2100, 20.0))),
+        Metric("AIC x32", ((1000, 2000, 50.0),)),
+    )
+    rep = Replay(1000, 2000, (Metric("Busy", SAMPLES),), residency=rows)
+    clipped = rows[0].clipped(1000, 2000)
+    assert clipped == [(1000, 1400, 80.0), (1600, 2000, 20.0)]
+    elapsed = sum(b - a for a, b, _ in clipped)
+    mean = math.fsum((b - a) * v for a, b, v in clipped) / elapsed
+    assert mean == pytest.approx(50.0)
+    assert elapsed == 800 and 100 * elapsed / 1000 == 80.0
+    fig = Figure()
+    axes = fig.subplots(2, 1, sharex=True)
+    draw_replay(axes[0], rep)
+    draw_residency(axes[1], rep)
+    assert np.isnan(axes[0].lines[0].get_ydata()).sum() == 1
+
+
+def test_residency_large_absolute_timestamps_and_empty_aicpu_rows():
+    from matplotlib.figure import Figure
+
+    from weaveprof.engine.export._replay import draw_residency
+
+    base = 1_700_000_000_000_000_000
+    span = 4_000_000_000
+    rows = (
+        Metric("AICPU 0", ((base, base + span, 12.5),)),
+        Metric("AICPU 5", (), "no records"),
+        Metric("AIV x64", ((base + span // 2, base + span, 3.0),)),
+    )
+    rep = Replay(
+        base,
+        base + span,
+        (Metric("Busy", ((base, base + span, 7.0),)),),
+        residency=rows,
+    )
+    fig = Figure()
+    axes = fig.subplots(2, 1, sharex=True)
+    draw_replay(axes[0], rep)
+    draw_residency(axes[1], rep)
+    limits = (base / 1e6, (base + span) / 1e6)
+    assert axes[0].get_xlim() == axes[1].get_xlim() == limits
+    assert len(axes[1].get_yticks()) == len(rows)
+    labels = {t.get_text() for t in axes[1].get_yticklabels()}
+    assert "AICPU 5" in labels and "AIV x64" in labels
+
+
+def test_residency_duplicate_row_labels_raise():
+    rows = (
+        Metric("AIC x32", ((1000, 2000, 50.0),)),
+        Metric("AIC x32", ((1000, 2000, 10.0),)),
+    )
+    with pytest.raises(ValueError):
+        Replay(1000, 2000, (Metric("Busy", SAMPLES),), residency=rows)
+
+
+def test_counter_bins_cannot_be_projected_into_short_calls():
+    bins = ((0, 200, 20.0), (200, 800, 40.0), (800, 1000, 50.0))
+    hbm = Metric("HBM bandwidth", bins, complete_only=True)
+    assert hbm.clipped(100, 900) == [bins[1]]
+    assert hbm.clipped(350, 500) == []
+    assert hbm.clipped(200, 800) == [bins[1]]
+    data = Replay(100, 900, (hbm,)).summary()[0]
+    assert data["mean_pct"] == 40 and data["coverage_pct"] == 75

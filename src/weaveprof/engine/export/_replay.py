@@ -25,6 +25,7 @@ class Metric:
     intervals: tuple[tuple[int, int, float], ...]
     unavailable: str | None = None
     dashed: bool = False
+    complete_only: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "intervals", tuple(self.intervals))
@@ -47,7 +48,7 @@ class Metric:
         return [
             (max(lo, start), min(hi, end), value)
             for start, end, value in self.intervals
-            if start < hi and end > lo
+            if start < hi and end > lo and (not self.complete_only or lo <= start < end <= hi)
         ]
 
 
@@ -101,9 +102,12 @@ class Replay:
     metrics: tuple[Metric, ...]
     controller: Controller | None = None
     reference_note: str = ""
+    residency: tuple[Metric, ...] = ()
 
     def __post_init__(self) -> None:
         _span(self.start_ns, self.end_ns)
+        if len({m.label for m in self.residency}) != len(self.residency):
+            raise ValueError("Duplicate residency label")
         if not 1 <= len(self.metrics) <= len(_COLORS):
             raise ValueError("Expected one to four replay metrics")
         if len({m.label for m in self.metrics}) != len(self.metrics):
@@ -175,7 +179,10 @@ def draw_replay(ax: Any, replay: Replay) -> None:
     ax.spines[["right", "top"]].set_visible(False)
     scale = "% of reference" if replay.reference_note else "% of peak"
     ax.set_title(f"(A)   Replay overview   ·   {scale}", weight="bold", fontsize=10, pad=26)
-    ax.set_xlabel("Time from software capture (ms)", fontsize=8.5)
+    if replay.residency:
+        ax.tick_params(labelbottom=False)
+    else:
+        ax.set_xlabel("Time from software capture (ms)", fontsize=8.5)
     ax.legend(
         handles=handles,
         ncol=len(handles),
@@ -187,6 +194,37 @@ def draw_replay(ax: Any, replay: Replay) -> None:
         labelcolor="linecolor",
         prop={"size": 9, "weight": "bold"},
     )
+
+
+def draw_residency(ax: Any, replay: Replay) -> None:
+    """Draw area-weighted software residency on Panel A's shared time axis."""
+    import numpy as np
+
+    left, right = ax.get_xlim()
+    lo, hi = replay.start_ns, replay.end_ns
+    edges = np.linspace(0, hi - lo, 1537, dtype=np.float64)
+    widths = np.diff(edges)
+    rows = np.zeros((len(replay.residency), 1536), dtype=np.float64)
+    for i, metric in enumerate(replay.residency):
+        bins = metric.clipped(lo, hi)
+        if not bins:
+            continue
+        starts, ends, pcts = np.array([(a - lo, b - lo, v) for a, b, v in bins]).T
+        k = np.maximum(np.searchsorted(starts, edges, side="right") - 1, 0)
+        knots = np.concatenate(([0.0], np.cumsum((ends - starts) * pcts)))
+        area = knots[k] + pcts[k] * np.clip(
+            edges - starts[k], 0.0, ends[k] - starts[k]
+        )
+        rows[i] = np.diff(area) / widths
+    ax.imshow(
+        rows, aspect="auto", origin="upper", interpolation="nearest",
+        extent=(left, right, len(rows) - 0.5, -0.5),
+        cmap="Blues", vmin=0.0, vmax=100.0, zorder=2,
+    )
+    ax.set_ylim(len(rows) - 0.5, -0.5)
+    ax.set_yticks(np.arange(len(rows)), labels=[m.label for m in replay.residency], fontsize=8)
+    ax.tick_params(axis="y", length=0, pad=2)
+    ax.set_xlabel("Replay time from software origin (ms) · residency includes waits", fontsize=8.5)
 
 
 def draw_controller(ax: Any, controller: Controller, n_rows: int) -> None:

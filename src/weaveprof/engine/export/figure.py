@@ -172,7 +172,12 @@ from weaveprof.engine.export._replay import Controller as Controller
 from weaveprof.engine.export._replay import Metric as Metric
 from weaveprof.engine.export._replay import Replay as Replay
 from weaveprof.engine.export._replay import align_event as align_event
-from weaveprof.engine.export._replay import draw_controller, draw_replay, replay_card
+from weaveprof.engine.export._replay import (
+    draw_controller,
+    draw_replay,
+    draw_residency,
+    replay_card,
+)
 from weaveprof.engine.export._typography import _COMPUTE_PREFIX_RE as _COMPUTE_PREFIX_RE
 from weaveprof.engine.export._typography import _LABEL_PREFIX_RE as _LABEL_PREFIX_RE
 from weaveprof.engine.export._typography import _LAYOUT_DPI as _LAYOUT_DPI
@@ -686,6 +691,7 @@ def write(
         meta["replay"] = {
             "span_ns": [replay.start_ns, replay.end_ns],
             "metrics": replay.summary(),
+            "residency_rows": [m.label for m in replay.residency],
             "reference_note": replay.reference_note,
             "controller_capacity": controller.capacity if controller else 0,
             "controller_label": controller.label if controller else None,
@@ -1354,7 +1360,7 @@ def _select_legend_regions(
 
 def _build_legend_handles(
     panels: Sequence[Panel], timeline: Timeline, probe: ProbeSpec,
-    flagged: frozenset[int], multi_gpu: MultiGpuOverview | None,
+    flagged: frozenset[int], multi_gpu: MultiGpuOverview | None, *, replay: bool = False,
 ) -> tuple[list[tuple[float, float, float]], list[Any]]:
     """Region colours and the ordered top-legend handles for the panels being drawn.
 
@@ -1380,7 +1386,12 @@ def _build_legend_handles(
     colours = _region_colours(probe.regions)
     name_counts = Counter(r.name for r in probe.regions)
     dup_names = frozenset(name for name, cnt in name_counts.items() if cnt > 1)
-    kept_regs, omitted_minor = _select_legend_regions(panels, timeline, probe, flagged, multi_gpu)
+    if replay and len(probe.regions) <= 12:
+        kept_regs, omitted_minor = tuple(range(len(probe.regions))), 0
+    else:
+        kept_regs, omitted_minor = _select_legend_regions(
+            panels, timeline, probe, flagged, multi_gpu
+        )
 
     handles: list[Any] = [
         Patch(
@@ -1541,7 +1552,9 @@ def _draw(
     )
     has_card = bool(card_items) or replay is not None
     zoom_span = next((p.zoom_span for p in panels if p.zoom_span is not None), None)
-    colours, handles = _build_legend_handles(panels, timeline, probe, flagged, multi_gpu)
+    colours, handles = _build_legend_handles(
+        panels, timeline, probe, flagged, multi_gpu, replay=replay is not None
+    )
 
     fig_w = FIG_W
     leg1_rows = _pack_balanced_legend_rows(handles, (fig_w - 0.8) * DPI, fontsize=8.8)
@@ -1585,9 +1598,11 @@ def _draw(
 
     base_a_h = 1.95 if has_hw else max(0.72, 0.34 + 0.23 * len(sw_only_lines))
     hw_head_in = (0.24 * n_hw_rows + 0.18) if (multi_gpu is not None and has_hw) else 0.0
+    n_tracks = len(replay.residency) if replay else 0
     a_ratios = (
         ([hw_head_in] if hw_head_in > 0.0 else [])
         + [base_a_h]
+        + ([0.20 + 0.16 * n_tracks] if n_tracks else [])
         + ([CLOCK_STRIP_H_IN] if has_clock else [])
         + ([POWER_STRIP_H_IN] if has_in_win_power else [])
     )
@@ -1646,6 +1661,9 @@ def _draw(
         cur = 1 if hw_head_in > 0.0 else 0
         ax_a = figure.add_subplot(a_gs[cur])
         cur += 1
+        if n_tracks:
+            tracks = figure.add_subplot(a_gs[cur], sharex=ax_a)
+            cur += 1
         if has_clock:
             ax_clock = figure.add_subplot(a_gs[cur], sharex=ax_a)
             cur += 1
@@ -1660,7 +1678,7 @@ def _draw(
     panel_start = next_row
     panel_axes: list[tuple[Any, Any | None, Panel]] = []
     for idx, p in enumerate(panels, start=panel_start):
-        if p.kind == "sm_waterfall":
+        if p.kind == "sm_waterfall" and not replay:
             hm_ratio = max(1.4, panel_heights[idx] - 0.38)
             sub_gs = gs[idx].subgridspec(2, 1, height_ratios=[0.30, hm_ratio], hspace=0.06)
             conc_ax = figure.add_subplot(sub_gs[0])
@@ -1702,7 +1720,7 @@ def _draw(
         probed_w = len(panel_c.rows) - len(panel_c.unobserved_rows)
         sub_parts.append(f"{probed_w}/{len(panel_c.rows)} {lanes} probed")
     if replay:
-        sub_parts.append("A: replay intervals · Software: single capture")
+        sub_parts.append("A: replay window · B–D: selected launch")
     elif per_dispatch:
         sub_parts.append("per-dispatch HW aggregate")
     elif hw_freq_hz and hw_freq_hz > 0:
@@ -1735,6 +1753,8 @@ def _draw(
         )
     if replay:
         draw_replay(ax_a, replay)
+        if n_tracks:
+            draw_residency(tracks, replay)
     elif has_hw:
         _draw_curves(
             ax_a, plotted_hw, panel_b.span, zoom_span=zoom_span, n_cols=n_hw_cols,
