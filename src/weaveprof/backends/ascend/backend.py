@@ -193,6 +193,8 @@ class Ascend:
         freq_override_hz: int | None = None, output_dir: Path | None = None,
     ) -> list[str]:
         dest = output_dir if output_dir is not None else raw_dir
+        if not trace_only and platform.metric_set == "BiuInstr" and freq_override_hz is not None:
+            raise ValueError("BiuInstr rejects frequency overrides (fixed hardware counter)")
         hz = _metrics._sample_hz(platform, freq_override_hz)
         found = _devices._msprof() or "msprof"
         shim = (
@@ -206,14 +208,18 @@ class Ascend:
             "a+=['--aic-mode=task-based'] if ms=='-' else ("
             "['--instr-profiling=on','--instr-profiling-freq='+hz,"
             "'--sys-hardware-mem=on','--sys-hardware-mem-freq=100','--type=db'] if ms=='BiuPerf'"
+            " else (['--instr-profiling=on','--sys-hardware-mem=on',"
+            "'--sys-hardware-mem-freq='+hz,'--type=db'] if ms=='BiuInstr'"
             " else ['--aic-mode=sample-based','--aic-freq='+hz,'--aic-metrics='+ms,"
-            "'--sys-hardware-mem=on','--sys-hardware-mem-freq=100']);"
+            "'--sys-hardware-mem=on','--sys-hardware-mem-freq=100']));"
             "os.execvpe(mp,[mp]+a,os.environ)"
         )
-        freq_arg = (
-            str(_metrics._biu_cycles(hz))
-            if (not trace_only and platform.metric_set == "BiuPerf") else str(hz)
-        )
+        if not trace_only and platform.metric_set == "BiuPerf":
+            freq_arg = str(_metrics._biu_cycles(hz))
+        elif not trace_only and platform.metric_set == "BiuInstr":
+            freq_arg = str(platform.metric_frequency_secondary_hz or 10000)
+        else:
+            freq_arg = str(hz)
         return [
             sys.executable, "-c", shim, str(dest), freq_arg,
             "-" if trace_only else platform.metric_set, found,
@@ -246,6 +252,13 @@ class Ascend:
                 "name": platform.metric_set, "supported": True,
                 "why": f"msprof --instr-profiling=on --instr-profiling-freq={cyc} "
                        f"({hz / 1e6:.2g} MHz BIU Perf)",
+            }
+        if platform.metric_set == "BiuInstr":
+            mem_hz = platform.metric_frequency_secondary_hz or 10000
+            return {
+                "name": platform.metric_set, "supported": True,
+                "why": f"msprof --instr-profiling=on --sys-hardware-mem=on "
+                       f"--sys-hardware-mem-freq={mem_hz} (BiuInstr 100 kHz bins + QoS/HBM)",
             }
         return {
             "name": platform.metric_set, "supported": True,
@@ -307,8 +320,8 @@ class Ascend:
                 ]
             # Bandwidth samples have their own clock. They cannot establish successful
             # collection of the requested compute counters, even when nonzero.
-            if platform.metric_set == "BiuPerf" and not is_biu and tasks:
-                failed_metrics[ordinal] = f"missing BIU Perf samples on device {ordinal}: {label}"
+            if platform.metric_set in ("BiuPerf", "BiuInstr") and not is_biu and tasks:
+                failed_metrics[ordinal] = f"missing BIU samples on device {ordinal}: {label}"
             if len(rows) or ordinal in failed_metrics:
                 samples[ordinal] = rows
                 uuids[ordinal] = identity.get(
@@ -347,7 +360,10 @@ class Ascend:
                 src_kind = "QoS/HBM"
             else:
                 eff_hz = int(pmu_hz)
-                src_kind = "BIU Perf" if used_biu else "AIC/AIV PMU"
+                if used_biu:
+                    src_kind = "BIU Instr" if platform.metric_set == "BiuInstr" else "BIU Perf"
+                else:
+                    src_kind = "AIC/AIV PMU"
             rate_str = (
                 f"{eff_hz / 1e6:.2g} MHz" if eff_hz >= 1_000_000
                 else (

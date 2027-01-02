@@ -32,9 +32,12 @@ def test_split_columns_and_9582_topology(monkeypatch):
     assert p == backends.load("950dt") and p.archs == ("dav-c310",)
     assert [(g.start, g.count) for g in p.unit_groups] == [(0, 32), (32, 64)]
     assert p.compute_units == 96 and p.lane_names == ("AIC", "AIV 0", "AIV 1")
-    assert Ascend().check_metric_set(p)["supported"] is False
-    assert not Ascend().available(HardwareMode.DIRECT, p)[0]
-    assert not p.curves
+    monkeypatch.setattr(_devices, "_msprof", lambda: "/usr/bin/msprof")
+    assert Ascend().check_metric_set(p)["supported"] is True
+    assert Ascend().available(HardwareMode.DIRECT, p)[0] is True
+    assert [c.name for c in p.curves] == [
+        "aic_cube_pct", "memory_bw_pct", "sm_clock_mhz", "sm_clock_max_mhz",
+    ]
     assert backends.load("910b3").counting_segment_log2 == 0
     assert p.counting_segment_log2 == 2
     header = ascend_c.text(
