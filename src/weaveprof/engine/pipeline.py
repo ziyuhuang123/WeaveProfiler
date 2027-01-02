@@ -2172,6 +2172,18 @@ class _Call:
                     hw_obj.resolution if hw_obj is not None else platform.hardware_resolution
                 ),
             )
+            if len(timelines) > 1:
+                pg = meta.get("panel_gpus") if isinstance(meta, Mapping) else None
+                if (
+                    not isinstance(meta, Mapping)
+                    or meta.get("multi_gpu_drawn") is not True
+                    or not isinstance(pg, Mapping)
+                    or int(pg.get("n_gpus") or 0) != len(timelines)
+                ):
+                    raise ValueError(
+                        "Multi-GPU figure failed Panel (A) overview gate "
+                        f"(expected {len(timelines)} GPUs, got {pg!r})"
+                    )
             os.replace(partial, target)
             if isinstance(meta, Mapping):
                 self.figure_meta = dict(meta)
