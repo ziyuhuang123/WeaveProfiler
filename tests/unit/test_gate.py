@@ -46,6 +46,8 @@ def _summary(
     phase_count: int = 1000,
     phase_role: str = "compute",
     gpu_windows: list[list[float]] | None = None,
+    panel_gpus_n: int | None = None,
+    omit_panel_gpus: bool = False,
 ) -> dict[str, Any]:
     windows = gpu_windows or [[0.0, orig_us]]
     per_gpu = []
@@ -109,6 +111,20 @@ def _summary(
             }
         },
         "per_gpu": per_gpu,
+        **(
+            {
+                "shown_in_figure": {
+                    "gpu": 0,
+                    **(
+                        {}
+                        if omit_panel_gpus
+                        else {"panel_gpus": {"n_gpus": panel_gpus_n or len(windows)}}
+                    ),
+                }
+            }
+            if len(windows) > 1
+            else {}
+        ),
     }
 
 
@@ -143,6 +159,37 @@ def test_correctness_ci_blocks_seal_occupancy_spill_and_instruction_drift():
         "main_instructions",
         "loop_spill_budget",
     } <= set(res.failed_checks)
+
+
+def test_correctness_ci_blocks_missing_or_partial_multi_gpu_overview():
+    """Multi-GPU runs MUST include Panel (A) covering every observed GPU; missing or
+    partial `shown_in_figure.panel_gpus` blocks the correctness gate."""
+    cand_missing = _summary(
+        orig_us=2400.0,
+        gpu_windows=[[0.0, 2400.0], [0.0, 2450.0], [0.0, 2420.0], [0.0, 2460.0]],
+        omit_panel_gpus=True,
+    )
+    res_missing = checks.evaluate_gate(cand_missing, _ok_verify(), policy_format.CiPolicy())
+    assert res_missing.code == ExitCode.STOP and res_missing.decision == "block"
+    assert "multi_gpu_overview" in res_missing.failed_checks
+
+    cand_partial = _summary(
+        orig_us=2400.0,
+        gpu_windows=[[0.0, 2400.0], [0.0, 2450.0], [0.0, 2420.0], [0.0, 2460.0]],
+        panel_gpus_n=2,
+    )
+    res_partial = checks.evaluate_gate(cand_partial, _ok_verify(), policy_format.CiPolicy())
+    assert res_partial.code == ExitCode.STOP and res_partial.decision == "block"
+    assert "multi_gpu_overview" in res_partial.failed_checks
+
+    cand_ok = _summary(
+        orig_us=2400.0,
+        gpu_windows=[[0.0, 2400.0], [0.0, 2450.0], [0.0, 2420.0], [0.0, 2460.0]],
+        panel_gpus_n=4,
+    )
+    res_ok = checks.evaluate_gate(cand_ok, _ok_verify(), policy_format.CiPolicy())
+    assert res_ok.code == ExitCode.PASS and res_ok.passed is True
+    assert "multi_gpu_overview" not in res_ok.failed_checks
 
 
 def test_performance_ci_catches_hidden_wait_tail_and_multigpu_skew():

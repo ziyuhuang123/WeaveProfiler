@@ -585,6 +585,58 @@ def has_panel_a_curves(hardware: np.ndarray | None, platform: Any = None) -> boo
     return bool(_prepare_hardware_curves(hardware, curves))
 
 
+def _observed_kernel_gpus(capture: CaptureData | None, probe: ProbeSpec) -> int:
+    """Count distinct device IDs in `capture.kernels` matching `probe.kernel`."""
+    if capture is None or not len(capture.kernels):
+        return 0
+    names = capture.names
+    devs: set[int] = set()
+    for k in capture.kernels:
+        nid = int(k["name"])
+        if 0 <= nid < len(names) and _matches_kernel_name(str(names[nid]), probe.kernel):
+            devs.add(int(k["device"]))
+    return len(devs)
+
+
+def _validate_multi_gpu_completeness(
+    timelines: Sequence[Timeline],
+    probe: ProbeSpec,
+    *,
+    n_gpus: int,
+    gpu_labels: Sequence[str] | None = None,
+    gpu_windows_ns: Mapping[str, tuple[int, int]] | None = None,
+    capture: CaptureData | None = None,
+) -> int:
+    """Fail closed if a multi-GPU figure omits any GPU timeline or Panel (A) overview."""
+    if int(n_gpus) < 1:
+        raise ValueError(f"n_gpus must be >= 1, got {n_gpus}")
+    n_tl = len(timelines)
+    if gpu_labels is not None:
+        labels = [str(lbl) for lbl in gpu_labels]
+        if len(labels) != n_tl or len(set(labels)) != n_tl:
+            raise ValueError("gpu_labels must hold one unique label per timeline")
+    if gpu_windows_ns is not None and len(gpu_windows_ns) > n_tl:
+        raise ValueError(
+            f"Multi-GPU figure received {len(gpu_windows_ns)} gpu_windows_ns entries "
+            f"for only {n_tl} timeline(s); all GPU timelines are required to draw "
+            "Panel (A) multi-GPU overview"
+        )
+    observed = _observed_kernel_gpus(capture, probe)
+    if observed > n_tl:
+        raise ValueError(
+            f"Capture observed {observed} GPUs for kernel {probe.kernel!r}, but "
+            f"figure.write received only {n_tl} timeline(s); all GPU timelines are "
+            "required so Panel (A) multi-GPU overview cannot be bypassed"
+        )
+    expected = max(int(n_gpus), n_tl)
+    if expected > 1 and n_tl < expected:
+        raise ValueError(
+            f"Multi-GPU figure (n_gpus={expected}) requires timelines for all "
+            f"{expected} GPUs (got {n_tl}); Panel (A) multi-GPU overview cannot be omitted"
+        )
+    return expected
+
+
 def write(
     timelines: Sequence[Timeline], probe: ProbeSpec, capture: CaptureData | None,
     shown: Selection, path: Path, sm_count: int | None = None,
@@ -605,6 +657,14 @@ def write(
     """Write overview.png at the configured DPI and return structured panel metadata."""
     if not timelines:
         raise ValueError("figure.write requires at least one Timeline")
+    expected_gpus = _validate_multi_gpu_completeness(
+        timelines,
+        probe,
+        n_gpus=n_gpus,
+        gpu_labels=gpu_labels,
+        gpu_windows_ns=gpu_windows_ns,
+        capture=capture,
+    )
     timeline = timelines[0]
     ctas = cta_spans(timeline)
     rep_sm = shown.sms[0] if shown.sms else None
@@ -622,6 +682,10 @@ def write(
         timelines, probe, gpu_labels=gpu_labels, shown_gpu=shown_lbl, capture=capture,
         sm_count=sm_count, gpu_windows_ns=gpu_windows_ns, same_execution=same_execution,
     )
+    if expected_gpus > 1 and (multi_gpu is None or len(multi_gpu.rows) != expected_gpus):
+        raise ValueError(
+            f"Multi-GPU figure expected Panel (A) covering all {expected_gpus} GPUs"
+        )
     lines = notes(timeline) + flag_notes(flags)
     hw_obj = getattr(capture, "hardware", None)
     # The resolution actually measured this run is the sole authority; the platform default
@@ -655,6 +719,7 @@ def write(
         clock_drawn=bool(info.get("clock_drawn")),
         power_drawn=bool(info.get("power_drawn")),
         power_samples=int(info.get("power_samples", 0)),
+        multi_gpu_drawn=bool(info.get("multi_gpu_drawn")),
         unit_name=unit_name,
         lane_group_name=lane_group_name,
         hardware_resolution=eff_res,
@@ -1461,6 +1526,14 @@ def _draw(
     hardware_resolution: str = "time_series",
 ) -> dict[str, Any]:
     """Render the multi-panel overview PNG at 260 DPI."""
+    if int(n_gpus) < 1:
+        raise ValueError(f"n_gpus must be >= 1, got {n_gpus}")
+    if int(n_gpus) > 1 and (multi_gpu is None or len(multi_gpu.rows) < int(n_gpus)):
+        got = 0 if multi_gpu is None else len(multi_gpu.rows)
+        raise ValueError(
+            f"Multi-GPU figure (n_gpus={int(n_gpus)}) requires a complete MultiGpuOverview "
+            f"for Panel (A) covering all {int(n_gpus)} GPUs (got {got})"
+        )
     _cache_chosen()
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure

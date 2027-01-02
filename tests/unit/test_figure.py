@@ -894,6 +894,7 @@ def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(t
 
     panels = figure.layout(tl, probe, shown, sm_count=6)
     out = tmp_path / "full_4panel.png"
+    mg4 = figure.multi_gpu_layout([tl] * 4, probe, gpu_labels=["0", "1", "2", "3"], shown_gpu="0")
     info = figure._draw(
         panels,
         tl,
@@ -906,6 +907,7 @@ def test_panel_a_duck_typed_curves_link_autohide_legend_above_card_and_200_dpi(t
         arch="arch_90",
         hw_freq_hz=200_000,
         n_gpus=4,
+        multi_gpu=mg4,
     )
     raw_png = out.read_bytes()
     assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
@@ -1984,6 +1986,9 @@ def test_hw_card_tensor_active_balanced_legend_and_spill_notes(tmp_path):
     )
     tl = decode.timeline_of(two_warps(), 2, PLAN)
     panels = figure.layout(tl, probe_dup, Selection((0,), (0,)), sm_count=4)
+    mg4_dup = figure.multi_gpu_layout(
+        [tl] * 4, probe_dup, gpu_labels=["0", "1", "2", "3"], shown_gpu="0"
+    )
     info = figure._draw(
         panels,
         tl,
@@ -1996,6 +2001,7 @@ def test_hw_card_tensor_active_balanced_legend_and_spill_notes(tmp_path):
         arch="sm_100",
         hw_freq_hz=100_000,
         n_gpus=4,
+        multi_gpu=mg4_dup,
     )
     card_joined = " | ".join(info["hw_card_texts"])
     assert "Tensor Active:" in card_joined
@@ -2160,6 +2166,9 @@ def test_six_long_hw_curves_legend_and_card_no_overflow(tmp_path):
     wide_probe = PROBE.model_copy(update={"warp_roles": {"0": "WideRole" * 10, "1": "consumer"}})
     tl = decode.timeline_of(two_warps(), 2, PLAN)
     panels = figure.layout(tl, wide_probe, Selection((0,), (0,)), sm_count=4)
+    mg4_wide = figure.multi_gpu_layout(
+        [tl] * 4, wide_probe, gpu_labels=["2", "0", "1", "3"], shown_gpu="2"
+    )
     info = figure._draw(
         panels,
         tl,
@@ -2170,6 +2179,7 @@ def test_six_long_hw_curves_legend_and_card_no_overflow(tmp_path):
         curves=specs,
         n_gpus=4,
         gpu_index=2,
+        multi_gpu=mg4_wide,
     )
     cw = info["canvas_width"]
     x0, _y0, x1, _y1 = info["panel_a_legend_bbox"]
@@ -2333,9 +2343,11 @@ def test_256_row_fold_40_same_name_regions_idle_sm_and_gpu_index(tmp_path):
 
     # 3. Idle SM selection metadata + gpu_index forwarding
     meta_idle = figure.write(
-        [tl_small], PROBE, None, Selection((2,), None), tmp_path / "idle_sm.png",
-        sm_count=4, n_gpus=4, gpu_index=3,
+        [tl_small] * 4, PROBE, None, Selection((2,), None), tmp_path / "idle_sm.png",
+        sm_count=4, n_gpus=4, gpu_index=3, gpu_labels=["3", "0", "1", "2"],
     )
+    assert meta_idle["multi_gpu_drawn"] is True
+    assert meta_idle["panel_gpus"]["n_gpus"] == 4 and meta_idle["panel_gpus"]["shown_gpu"] == "3"
     assert meta_idle["panel_c"]["scope"] == "idle_sm"
     assert meta_idle["panel_c"]["cta_count"] == 0
     assert meta_idle["panel_c"]["cta"] is None
@@ -2681,7 +2693,7 @@ def test_figure_write_selection_metadata_subtitle_scalar_card_and_sparse_bar(tmp
     def _hook(self_fig: Any, *args: Any, **kwargs: Any) -> Any:
         self_fig.canvas.draw()
         for ax in self_fig.axes:
-            if (ax.get_title() or "").startswith("(C)"):
+            if (ax.get_title() or "").startswith("(D)"):
                 x_span = ax.get_xlim()[1] - ax.get_xlim()[0]
                 px_per_us = float(ax.bbox.width) / max(x_span, 1e-9)
                 for col in ax.collections:
@@ -2694,11 +2706,15 @@ def test_figure_write_selection_metadata_subtitle_scalar_card_and_sparse_bar(tmp
                             )
         return orig_savefig(self_fig, *args, **kwargs)
 
+    mg4_3w = figure.multi_gpu_layout(
+        [tl_3w] * 4, probe_3w, gpu_labels=["1", "0", "2", "3"], shown_gpu="1"
+    )
     mpl_fig.Figure.savefig = _hook  # type: ignore[method-assign]
     try:
         info = figure._draw(
             panels, tl_3w, probe_3w, None, tmp_path / "scalar_sub.png",
             hardware=hw, curves=curves, arch="sm_100", hw_freq_hz=100_000, n_gpus=4, gpu_index=1,
+            multi_gpu=mg4_3w,
         )
     finally:
         mpl_fig.Figure.savefig = orig_savefig  # type: ignore[method-assign]
@@ -2711,10 +2727,11 @@ def test_figure_write_selection_metadata_subtitle_scalar_card_and_sparse_bar(tmp
     # 3. Tiny non-zero Tensor Active (<0.05%), non-contiguous GPU ID, and diagnostic_grade="F"
     hw_tiny = hw.copy()
     hw_tiny["tensor_active_pct"] = 0.02
+    mg2_nc = figure.multi_gpu_layout([tl_3w] * 2, probe_3w, gpu_labels=["5", "1"], shown_gpu="5")
     info_f = figure._draw(
         panels, tl_3w, probe_3w, None, tmp_path / "tiny_noncontig.png",
         hardware=hw_tiny, curves=curves, arch="sm_100", hw_freq_hz=100_000,
-        n_gpus=2, gpu_index=5, diagnostic_grade="F",
+        n_gpus=2, gpu_index=5, diagnostic_grade="F", multi_gpu=mg2_nc,
     )
     assert "GPU 5 (2 GPUs)" in info_f["subtitle"]
     assert "GPU 5 of 2" not in info_f["subtitle"]
@@ -2722,9 +2739,11 @@ def test_figure_write_selection_metadata_subtitle_scalar_card_and_sparse_bar(tmp
     assert any("GPU 5 (2 GPUs)" in t for t in info_f["hw_card_texts"])
     assert any("Tensor Active: peak <0.05%, mean <0.05%" in t for t in info_f["hw_card_texts"])
 
+    mg2_b = figure.multi_gpu_layout([tl_3w] * 2, probe_3w, gpu_labels=["1", "0"], shown_gpu="1")
     info_b = figure._draw(
         panels, tl_3w, probe_3w, None, tmp_path / "grade_b.png",
         hardware=hw_tiny, curves=curves, n_gpus=2, gpu_index=1, diagnostic_grade="B",
+        multi_gpu=mg2_b,
     )
     assert "GPU 1 of 2" in info_b["subtitle"]
     assert "low probe granularity" not in info_b["subtitle"]
@@ -6173,6 +6192,54 @@ def _make_multi_gpu_timeline(
 def test_multi_gpu_layout_none_for_single_gpu():
     tl = _make_multi_gpu_timeline(200_000)
     assert figure.multi_gpu_layout([tl], PROBE) is None
+
+
+def test_multi_gpu_overview_gate_refuses_single_or_partial_gpu_bypass(tmp_path):
+    """Fail-closed multi-GPU overview gate: neither `figure.write()` nor `figure._draw()`
+    may emit a PNG when `n_gpus > 1`, `capture.kernels`, or `gpu_windows_ns` indicate
+    multiple GPUs without providing timelines for every GPU to draw Panel (A)."""
+    tl = _make_multi_gpu_timeline(200_000)
+    shown = Selection(sms=(0,), ctas=(0,))
+
+    # 1. Single timeline claiming n_gpus=32 (classic single-rank bypass) must fail closed.
+    out1 = tmp_path / "bypass_single.png"
+    with pytest.raises(ValueError, match="Panel \\(A\\) multi-GPU overview"):
+        figure.write([tl], PROBE, None, shown, out1, sm_count=1, n_gpus=32, gpu_index=22)
+    assert not out1.exists()
+
+    # 2. Partial subset (2 timelines claiming n_gpus=4) must fail closed.
+    out2 = tmp_path / "bypass_partial.png"
+    with pytest.raises(ValueError, match="requires timelines for all 4 GPUs"):
+        figure.write(
+            [tl, tl], PROBE, None, shown, out2,
+            sm_count=1, n_gpus=4, gpu_index=0, gpu_labels=["0", "1"],
+        )
+    assert not out2.exists()
+
+    # 3. Lying n_gpus=1 while CaptureData observed 4 GPUs for probe.kernel must fail closed.
+    k_dt = np.dtype([("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")])
+    kerns = np.array([(i, 1000, 201_000, 0) for i in range(4)], dtype=k_dt)
+    cap4 = CaptureData("collector", "0,1,2,3", kerns, (PROBE.kernel,), (PROBE.kernel,))
+    out3 = tmp_path / "bypass_capture.png"
+    with pytest.raises(ValueError, match="Capture observed 4 GPUs"):
+        figure.write([tl], PROBE, cap4, shown, out3, sm_count=1, n_gpus=1, gpu_index=0)
+    assert not out3.exists()
+
+    # 4. More gpu_windows_ns entries than timelines must fail closed.
+    out4 = tmp_path / "bypass_windows.png"
+    with pytest.raises(ValueError, match="gpu_windows_ns"):
+        figure.write(
+            [tl], PROBE, None, shown, out4,
+            sm_count=1, n_gpus=1, gpu_windows_ns={"0": (0, 200_000), "1": (0, 200_000)},
+        )
+    assert not out4.exists()
+
+    # 5. Direct internal `_draw(..., n_gpus=4, multi_gpu=None)` must also fail closed.
+    panels = figure.layout(tl, PROBE, shown, sm_count=1)
+    out5 = tmp_path / "bypass_draw.png"
+    with pytest.raises(ValueError, match="MultiGpuOverview"):
+        figure._draw(panels, tl, PROBE, None, out5, n_gpus=4, gpu_index=0, multi_gpu=None)
+    assert not out5.exists()
 
 
 def test_multi_gpu_layout_skew_chronological_and_strict_axis_alignment(tmp_path, monkeypatch):

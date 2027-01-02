@@ -260,6 +260,26 @@ def _correctness(
     items.append(_row("correctness", "loop_spill_budget", "pass" if ok else "fail",
                       f"<= {cp.max_loop_spill_flags}", cand=f"{spills} loop flags",
                       detail=None if ok else "added register spills inside hot loop"))
+    n_obs_gpus = len(cand.get("per_gpu") or ())
+    if n_obs_gpus > 1:
+        shown = cand.get("shown_in_figure")
+        pg = shown.get("panel_gpus") if isinstance(shown, Mapping) else None
+        drawn_gpus = int(pg.get("n_gpus") or 0) if isinstance(pg, Mapping) else 0
+        ok = drawn_gpus >= n_obs_gpus
+        items.append(
+            _row(
+                "correctness",
+                "multi_gpu_overview",
+                "pass" if ok else "fail",
+                f"Panel (A) covers all {n_obs_gpus} GPUs",
+                cand=f"{drawn_gpus}/{n_obs_gpus} GPUs in Panel (A)",
+                detail=None if ok else (
+                    f"multi-GPU figure omitted Panel (A) overview or covered only "
+                    f"{drawn_gpus}/{n_obs_gpus} GPUs"
+                ),
+                measured={"observed_gpus": n_obs_gpus, "panel_a_gpus": drawn_gpus},
+            )
+        )
     return items, code
 
 
